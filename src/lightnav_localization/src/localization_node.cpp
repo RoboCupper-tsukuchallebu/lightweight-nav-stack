@@ -102,6 +102,7 @@ std::string gyro_consistency_name(GyroConsistencyState state, bool is_inconsiste
 }
 
 constexpr char kUnavailableText[] = "unavailable";
+constexpr char kGyroOutvotedMessage[] = "gyro outvoted by wheel and LiDAR (kept: the gyro is trusted)";
 
 std::string format_number(double value) {
   return std::isfinite(value) ? std::to_string(value) : std::string(kUnavailableText);
@@ -2070,18 +2071,22 @@ DiagnosticStatus LocalizationNode::build_imu_status(bool has_localizer) const {
   const bool is_consistency_warning = consistency != GyroConsistencyState::kUnverified &&
                                       consistency != GyroConsistencyState::kActive;
   const bool is_inconsistent_warning = has_localizer && fusion.is_inconsistent_warning;
+  // The gyro is trusted and stays active; the lost vote is shown so that a person can look at it (Issue #101).
+  const bool is_outvoted_warning = has_localizer && fusion.is_last_interval_outvoted;
 
   DiagnosticStatus status;
   status.name = "localization_node: IMU";
   // The estimate continues without the IMU, so this never reaches ERROR.
   status.level = (is_state_warning || is_consistency_warning || is_inconsistent_warning ||
-                  tracker.is_up_axis_warning)
+                  is_outvoted_warning || tracker.is_up_axis_warning)
                      ? DiagnosticStatus::WARN
                      : DiagnosticStatus::OK;
   if (is_state_warning) {
     status.message = state_text;
   } else if (is_consistency_warning || is_inconsistent_warning) {
     status.message = consistency_text;
+  } else if (is_outvoted_warning) {
+    status.message = kGyroOutvotedMessage;
   } else if (tracker.is_up_axis_warning) {
     status.message = "TF and gravity up axes disagree";
   } else {

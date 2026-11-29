@@ -1169,20 +1169,24 @@ TEST(LocalizerGyro, LocalizationWithAPriorMapIsIdenticalWhenNoGyroIncrementIsGiv
   expect_unchanged_by_missing_gyro_increments(true);
 }
 
+// J5 (Issue #101): the count of lost votes never changes the state, so three or more keep it too.
 TEST(LocalizerGyro, InitializeCarriesOverTheStateAndTheCountOfLostVotes) {
-  for (const GyroConsistencyState state :
-       {GyroConsistencyState::kUnverified, GyroConsistencyState::kActive, GyroConsistencyState::kSuspended,
-        GyroConsistencyState::kDisabledInconsistent}) {
-    LocalizerParameters parameters;
-    parameters.initial_gyro_consistency = state;
-    parameters.initial_gyro_outvoted_total = 2;
-    Localizer localizer(parameters, PointList{}, std::nullopt);
-    EXPECT_EQ(localizer.gyro_fusion_status().consistency, state);
-    EXPECT_EQ(localizer.gyro_fusion_status().consistency_outvoted_total, 2U);
-    for (int rebuild = 0; rebuild < 2; ++rebuild) {
-      localizer.initialize(Eigen::Isometry3d::Identity());
+  for (const std::size_t outvoted_total : {2U, 3U, 5U}) {
+    for (const GyroConsistencyState state :
+         {GyroConsistencyState::kUnverified, GyroConsistencyState::kActive, GyroConsistencyState::kSuspended,
+          GyroConsistencyState::kDisabledInconsistent}) {
+      LocalizerParameters parameters;
+      parameters.initial_gyro_consistency = state;
+      parameters.initial_gyro_outvoted_total = outvoted_total;
+      Localizer localizer(parameters, PointList{}, std::nullopt);
       EXPECT_EQ(localizer.gyro_fusion_status().consistency, state);
-      EXPECT_EQ(localizer.gyro_fusion_status().consistency_outvoted_total, 2U);
+      EXPECT_EQ(localizer.gyro_fusion_status().consistency_outvoted_total, outvoted_total);
+      EXPECT_FALSE(localizer.gyro_fusion_status().is_last_interval_outvoted);
+      for (int rebuild = 0; rebuild < 2; ++rebuild) {
+        localizer.initialize(Eigen::Isometry3d::Identity());
+        EXPECT_EQ(localizer.gyro_fusion_status().consistency, state);
+        EXPECT_EQ(localizer.gyro_fusion_status().consistency_outvoted_total, outvoted_total);
+      }
     }
   }
 }
@@ -1495,75 +1499,161 @@ TEST(GyroConsistencyJudge, ThreeRejectionsRaiseTheWarningAndALaterConfirmationCl
   EXPECT_EQ(judge.state(), GyroConsistencyState::kActive);
 }
 
-TEST(GyroConsistencyJudge, ActiveGyroIsOnlyStoppedWhenWheelAndLidarAgreeAgainstIt) {
+TEST(GyroConsistencyJudge, ActiveGyroOnlyLosesAVoteWhenWheelAndLidarAgreeAgainstIt) {
   GyroConsistencyJudge judge = active_judge();
   // The wheel slipped (disagrees with LiDAR) and the gyro agrees with LiDAR: nothing happens.
   EXPECT_EQ(judge.observe_interval(covered_interval(0.6, 0.3, 0.3)).event, GyroConsistencyEvent::kNone);
   // Both the wheel and the gyro disagree with LiDAR: no majority.
   EXPECT_EQ(judge.observe_interval(covered_interval(0.6, 0.9, 0.3)).event, GyroConsistencyEvent::kNone);
-  // Wheel without a LiDAR value: a wheel alone never stops the gyro (the wheel may spin in place).
+  // Wheel without a LiDAR value: a wheel alone never outvotes the gyro (the wheel may spin in place).
   EXPECT_EQ(judge.observe_interval(covered_interval(0.0, 0.5)).event, GyroConsistencyEvent::kNone);
   EXPECT_EQ(judge.state(), GyroConsistencyState::kActive);
   // An interval the gyro did not cover cannot outvote it.
   GyroIntervalObservation uncovered = covered_interval(0.3, 0.9, 0.3);
   uncovered.is_gyro_covered = false;
   EXPECT_EQ(judge.observe_interval(uncovered).event, GyroConsistencyEvent::kNone);
-  // Wheel and LiDAR agree, the gyro does not.
+  EXPECT_FALSE(judge.was_last_interval_outvoted());
+  // Wheel and LiDAR agree, the gyro does not: the vote is lost and counted, and the gyro stays active.
   EXPECT_EQ(judge.observe_interval(covered_interval(0.3, 0.6, 0.3)).event, GyroConsistencyEvent::kOutvoted);
-  EXPECT_EQ(judge.state(), GyroConsistencyState::kSuspended);
+  EXPECT_EQ(judge.state(), GyroConsistencyState::kActive);
+  EXPECT_EQ(judge.outvoted_total(), 1U);
+  EXPECT_TRUE(judge.was_last_interval_outvoted());
+}
+
+// J1 (Issue #101)
+TEST(GyroConsistencyJudge, J1_ActiveStaysActiveThroughFiveLostVotesAndTheFlagFollowsTheLastInterval) {
+  GyroConsistencyJudge judge = active_judge();
+  EXPECT_FALSE(judge.was_last_interval_outvoted());
+  for (std::size_t lost = 1; lost <= 5; ++lost) {
+    EXPECT_EQ(judge.observe_interval(covered_interval(0.3, 0.6, 0.3)).event, GyroConsistencyEvent::kOutvoted);
+    EXPECT_EQ(judge.state(), GyroConsistencyState::kActive);
+    EXPECT_EQ(judge.outvoted_total(), lost);
+    EXPECT_TRUE(judge.was_last_interval_outvoted());
+  }
+  // The next interval is not lost: the flag goes back to false, the count stays.
+  EXPECT_EQ(judge.observe_interval(covered_interval(0.3, 0.3, 0.3)).event, GyroConsistencyEvent::kNone);
+  EXPECT_FALSE(judge.was_last_interval_outvoted());
+  EXPECT_EQ(judge.outvoted_total(), 5U);
+  EXPECT_EQ(judge.state(), GyroConsistencyState::kActive);
+}
+
+// J2 (Issue #101)
+TEST(GyroConsistencyJudge, J2_AnIntervalWithAGapInTheWheelRecordIsNotCountedAsALostVote) {
+  GyroConsistencyJudge judge = active_judge();
+  GyroIntervalObservation with_gap = covered_interval(0.3, 0.6, 0.3);  // wheel and LiDAR agree against the gyro
+  with_gap.is_wheel_continuous = false;
+  EXPECT_EQ(judge.observe_interval(with_gap).event, GyroConsistencyEvent::kNone);
+  EXPECT_EQ(judge.outvoted_total(), 0U);
+  EXPECT_FALSE(judge.was_last_interval_outvoted());
+  EXPECT_EQ(judge.state(), GyroConsistencyState::kActive);
+  // The same interval without the gap is a lost vote.
+  EXPECT_EQ(judge.observe_interval(covered_interval(0.3, 0.6, 0.3)).event, GyroConsistencyEvent::kOutvoted);
+  EXPECT_EQ(judge.outvoted_total(), 1U);
+  // A gap right after a lost vote clears the flag: the previous interval is the one that counts.
+  EXPECT_EQ(judge.observe_interval(with_gap).event, GyroConsistencyEvent::kNone);
+  EXPECT_FALSE(judge.was_last_interval_outvoted());
   EXPECT_EQ(judge.outvoted_total(), 1U);
 }
 
-TEST(GyroConsistencyJudge, SuspendedGyroComesBackOnlyThroughLidar) {
-  GyroConsistencyJudge judge = active_judge();
-  ASSERT_EQ(judge.observe_interval(covered_interval(0.3, 0.6, 0.3)).event, GyroConsistencyEvent::kOutvoted);
-  // Wheel and gyro agree with each other without LiDAR: not enough after a suspension.
+// J3 (Issue #101)
+TEST(GyroConsistencyJudge, J3_AGapInTheWheelRecordRestartsTheVerificationWhileVerifying) {
+  for (const GyroConsistencyState state : {GyroConsistencyState::kUnverified, GyroConsistencyState::kSuspended}) {
+    GyroConsistencyJudge judge(state);
+    ASSERT_EQ(judge.observe_interval(covered_interval(0.05, 0.05, 0.05)).event, GyroConsistencyEvent::kNone);
+    ASSERT_GT(judge.sums().duration_sec, 0.0);
+    GyroIntervalObservation with_gap = covered_interval(0.05, 0.05, 0.05);
+    with_gap.is_wheel_continuous = false;
+    EXPECT_EQ(judge.observe_interval(with_gap).event, GyroConsistencyEvent::kNone);
+    EXPECT_EQ(judge.sums().wheel_rad, 0.0);
+    EXPECT_EQ(judge.sums().gyro_rad, 0.0);
+    EXPECT_EQ(judge.sums().lidar_rad, 0.0);
+    EXPECT_EQ(judge.sums().duration_sec, 0.0);
+    EXPECT_FALSE(judge.is_accumulating());
+    EXPECT_EQ(judge.state(), state);
+  }
+}
+
+TEST(GyroConsistencyJudge, AGapInTheWheelRecordNeverConfirmsOrRejectsTheGyro) {
+  GyroConsistencyJudge judge;
+  GyroIntervalObservation with_gap = covered_interval(0.3, 0.3, 0.3);  // would confirm without the gap
+  with_gap.is_wheel_continuous = false;
+  EXPECT_EQ(feed(judge, 5, with_gap).event, GyroConsistencyEvent::kNone);
+  EXPECT_EQ(judge.state(), GyroConsistencyState::kUnverified);
+  GyroIntervalObservation wrong_with_gap = covered_interval(0.3, -0.3, 0.3);  // would reject without the gap
+  wrong_with_gap.is_wheel_continuous = false;
+  EXPECT_EQ(feed(judge, 5, wrong_with_gap).event, GyroConsistencyEvent::kNone);
+  EXPECT_EQ(judge.rejected_total(), 0U);
+}
+
+TEST(GyroConsistencyJudge, ASuspendedStartComesBackOnlyThroughLidar) {
+  GyroConsistencyJudge judge(GyroConsistencyState::kSuspended);
+  // Wheel and gyro agree with each other without LiDAR: not enough for a suspended gyro.
   EXPECT_EQ(feed(judge, 5, covered_interval(0.3, 0.3)).event, GyroConsistencyEvent::kNone);
   EXPECT_EQ(judge.state(), GyroConsistencyState::kSuspended);
   EXPECT_EQ(judge.observe_interval(covered_interval(0.3, 0.3, 0.3)).event, GyroConsistencyEvent::kConfirmed);
   EXPECT_EQ(judge.state(), GyroConsistencyState::kActive);
 }
 
-TEST(GyroConsistencyJudge, ThirdOutvoteDisablesTheGyroForGood) {
+TEST(GyroConsistencyJudge, ThreeOrMoreLostVotesNeverDisableAnActiveGyro) {
   GyroConsistencyJudge judge = active_judge();
-  for (int round = 0; round < 2; ++round) {
+  for (int round = 0; round < 3; ++round) {
     ASSERT_EQ(judge.observe_interval(covered_interval(0.3, 0.6, 0.3)).event, GyroConsistencyEvent::kOutvoted);
-    ASSERT_EQ(judge.state(), GyroConsistencyState::kSuspended);
-    ASSERT_EQ(judge.observe_interval(covered_interval(0.3, 0.3, 0.3)).event, GyroConsistencyEvent::kConfirmed);
+    ASSERT_EQ(judge.state(), GyroConsistencyState::kActive);
   }
-  EXPECT_EQ(judge.observe_interval(covered_interval(0.3, 0.6, 0.3)).event, GyroConsistencyEvent::kOutvoted);
-  EXPECT_EQ(judge.state(), GyroConsistencyState::kDisabledInconsistent);
   EXPECT_EQ(judge.outvoted_total(), 3U);
+  // The gyro is still used: a lost vote and a good interval alternate without any state change.
   EXPECT_EQ(judge.observe_interval(covered_interval(0.3, 0.3, 0.3)).event, GyroConsistencyEvent::kNone);
-  EXPECT_EQ(judge.state(), GyroConsistencyState::kDisabledInconsistent);
+  EXPECT_EQ(judge.state(), GyroConsistencyState::kActive);
 }
 
-TEST(GyroConsistencyJudge, ASuspendedGyroIsStillVotedOnAndThreeLossesDisableIt) {
-  GyroConsistencyJudge judge = active_judge();
-  ASSERT_EQ(judge.observe_interval(covered_interval(0.3, 0.6, 0.3)).event, GyroConsistencyEvent::kOutvoted);
-  EXPECT_EQ(judge.observe_interval(covered_interval(0.3, 0.6, 0.3)).event, GyroConsistencyEvent::kOutvoted);
-  EXPECT_EQ(judge.state(), GyroConsistencyState::kSuspended);
-  EXPECT_EQ(judge.observe_interval(covered_interval(0.3, 0.6, 0.3)).event, GyroConsistencyEvent::kOutvoted);
-  EXPECT_EQ(judge.state(), GyroConsistencyState::kDisabledInconsistent);
-  EXPECT_EQ(judge.outvoted_total(), 3U);
+TEST(GyroConsistencyJudge, ASuspendedStartIsStillVotedOnAndLossesAreCountedButNeverDisableIt) {
+  GyroConsistencyJudge judge(GyroConsistencyState::kSuspended);
+  for (std::size_t lost = 1; lost <= 3; ++lost) {
+    EXPECT_EQ(judge.observe_interval(covered_interval(0.3, 0.6, 0.3)).event, GyroConsistencyEvent::kOutvoted);
+    EXPECT_EQ(judge.state(), GyroConsistencyState::kSuspended);
+    EXPECT_EQ(judge.outvoted_total(), lost);
+    EXPECT_TRUE(judge.was_last_interval_outvoted());
+  }
+  EXPECT_EQ(judge.observe_interval(covered_interval(0.3, 0.3, 0.3)).event, GyroConsistencyEvent::kConfirmed);
+  EXPECT_EQ(judge.state(), GyroConsistencyState::kActive);
+  EXPECT_EQ(judge.outvoted_total(), 3U);  // coming back does not reset the count
+  EXPECT_FALSE(judge.was_last_interval_outvoted());
 }
 
 TEST(GyroConsistencyJudge, LostVotesAreCountedInTotalAndNeverStartOver) {
   GyroConsistencyJudge judge = active_judge();
   ASSERT_EQ(judge.observe_interval(covered_interval(0.3, 0.6, 0.3)).event, GyroConsistencyEvent::kOutvoted);
   ASSERT_EQ(judge.observe_interval(covered_interval(0.3, 0.6, 0.3)).event, GyroConsistencyEvent::kOutvoted);
-  ASSERT_EQ(judge.observe_interval(covered_interval(0.3, 0.3, 0.3)).event, GyroConsistencyEvent::kConfirmed);
-  EXPECT_EQ(judge.outvoted_total(), 2U);  // coming back does not reset the count
+  ASSERT_EQ(judge.observe_interval(covered_interval(0.3, 0.3, 0.3)).event, GyroConsistencyEvent::kNone);
+  EXPECT_EQ(judge.outvoted_total(), 2U);  // an interval that is not lost does not reset the count
   EXPECT_EQ(judge.observe_interval(covered_interval(0.3, 0.6, 0.3)).event, GyroConsistencyEvent::kOutvoted);
-  EXPECT_EQ(judge.state(), GyroConsistencyState::kDisabledInconsistent);
+  EXPECT_EQ(judge.outvoted_total(), 3U);
+  EXPECT_EQ(judge.state(), GyroConsistencyState::kActive);
 }
 
-TEST(GyroConsistencyJudge, AStartWithTwoLostVotesIsDisabledByTheNextOne) {
-  GyroConsistencyJudge judge(GyroConsistencyState::kActive, 2);
-  EXPECT_EQ(judge.outvoted_total(), 2U);
+// J5 (Issue #101)
+TEST(GyroConsistencyJudge, J5_AStartWithThreeLostVotesKeepsTheInitialState) {
+  for (const GyroConsistencyState state :
+       {GyroConsistencyState::kUnverified, GyroConsistencyState::kActive, GyroConsistencyState::kSuspended,
+        GyroConsistencyState::kDisabledInconsistent}) {
+    const GyroConsistencyJudge judge(state, 3);
+    EXPECT_EQ(judge.state(), state);
+    EXPECT_EQ(judge.outvoted_total(), 3U);
+    EXPECT_FALSE(judge.was_last_interval_outvoted());
+  }
+  GyroConsistencyJudge judge(GyroConsistencyState::kActive, 3);
   EXPECT_EQ(judge.observe_interval(covered_interval(0.3, 0.6, 0.3)).event, GyroConsistencyEvent::kOutvoted);
+  EXPECT_EQ(judge.state(), GyroConsistencyState::kActive);
+  EXPECT_EQ(judge.outvoted_total(), 4U);
+}
+
+TEST(GyroConsistencyJudge, ADisabledStartDoesNothing) {
+  GyroConsistencyJudge judge(GyroConsistencyState::kDisabledInconsistent);
+  EXPECT_EQ(judge.observe_interval(covered_interval(0.3, 0.6, 0.3)).event, GyroConsistencyEvent::kNone);
+  EXPECT_EQ(judge.observe_interval(covered_interval(0.3, 0.3, 0.3)).event, GyroConsistencyEvent::kNone);
   EXPECT_EQ(judge.state(), GyroConsistencyState::kDisabledInconsistent);
-  EXPECT_EQ(GyroConsistencyJudge(GyroConsistencyState::kActive, 3).state(), GyroConsistencyState::kDisabledInconsistent);
+  EXPECT_EQ(judge.outvoted_total(), 0U);
+  EXPECT_FALSE(judge.was_last_interval_outvoted());
 }
 
 TEST(GyroConsistencyJudge, AJudgeStartedSuspendedComesBackOnlyThroughLidar) {
@@ -1646,7 +1736,7 @@ struct GyroDriveOptions {
   double optimization_failure_sec = -1.0;
   double wheel_time_backwards_sec = -1.0;
   double initialize_sec = -1.0;
-  std::optional<std::size_t> initialize_when_outvoted_total;  // initialize() once the lost votes reach this
+  std::optional<std::size_t> initialize_when_outvoted_total;  // initialize() once the lost votes reach this (while active)
   bool has_prior_map = false;  // false: mapping without a map or GNSS (never reaches TRACKING)
   bool should_save_map = false;  // mapping only: save_map() after the drive and read each stage back
 };
@@ -1662,7 +1752,8 @@ struct GyroDriveResult {
   std::vector<DriveSample> samples;
   GyroFusionStatus status;
   std::optional<double> first_active_sec;
-  bool saw_suspended = false;
+  bool saw_outvote = false;
+  std::optional<GyroFusionStatus> status_at_first_outvote;
   // Yaw error (deg) of every keyframe in trajectory.csv, by save stage ("preliminary", "optimized", "final").
   std::map<std::string, std::vector<double>> saved_yaw_errors_deg;
   std::optional<GyroFusionStatus> status_before_initialize;
@@ -1796,12 +1887,13 @@ GyroDriveResult run_gyro_drive(const GyroDriveOptions& options) {
     if (status.consistency == GyroConsistencyState::kActive && !result.first_active_sec) result.first_active_sec = time_sec;
     if (options.initialize_when_outvoted_total && !result.status_after_initialize &&
         status.consistency_outvoted_total == *options.initialize_when_outvoted_total &&
-        status.consistency == GyroConsistencyState::kSuspended) {
+        status.consistency == GyroConsistencyState::kActive) {
       result.status_before_initialize = status;
       localizer.initialize(truth_at(time_sec));
       result.status_after_initialize = localizer.gyro_fusion_status();
     }
-    result.saw_suspended |= status.consistency_outvoted_total > 0;
+    if (status.consistency_outvoted_total > 0 && !result.saw_outvote) result.status_at_first_outvote = status;
+    result.saw_outvote |= status.consistency_outvoted_total > 0;
     if (output) {
       result.samples.push_back({time_sec, yaw_error_deg(output->map_to_base, truth_at(time_sec)), output->state,
                                 output->map_to_base});
@@ -2033,27 +2125,46 @@ TEST(LocalizerGyroDrive, T8c_TheLimitThatRemainsIsMeasuredNotJudged) {
   EXPECT_TRUE(result.first_active_sec.has_value());
 }
 
-TEST(LocalizerGyroDrive, T9_AGyroThatGoesWrongLaterIsSuspendedAndEventuallyDisabled) {
-  GyroDriveOptions wheel_only;
-  wheel_only.has_gyro = false;
-  const GyroDriveResult reference = run_gyro_drive(wheel_only);
+// T9 and J6 (Issue #101): the gyro is trusted. A gyro that was verified and goes wrong later (here at twice
+// the scale, so wheels and LiDAR agree against it) loses votes that are counted, but it stays active and its
+// rotation factors keep being added.
+TEST(LocalizerGyroDrive, T9_AGyroThatGoesWrongLaterStaysActiveAndTheLostVotesAreCounted) {
   GyroDriveOptions options;
   const double second_turn_begin = options.course.turn_windows()[1].first;
   options.gyro_transform = [=](double time_sec, double standard) {
     return std::optional<double>(time_sec >= second_turn_begin - 2.0 ? 2.0 * standard : standard);
   };
   const GyroDriveResult result = run_gyro_drive(options);
-  EXPECT_TRUE(result.first_active_sec.has_value());
-  EXPECT_TRUE(result.saw_suspended);
+  ASSERT_TRUE(result.first_active_sec.has_value());
+  EXPECT_LT(*result.first_active_sec, second_turn_begin - 2.0);
+  EXPECT_TRUE(result.saw_outvote);
   EXPECT_GE(result.status.consistency_outvoted_total, 1U);
-  const double suspended_after_sec = second_turn_begin;
-  EXPECT_LE(result.max_yaw_error_deg(suspended_after_sec + 5.0, 1.0e9),
-            reference.max_yaw_error_deg(suspended_after_sec + 5.0, 1.0e9) + 1.0);
-  std::printf("[ MEASURED ] T9 outvoted_total=%zu final_state=%d\n", result.status.consistency_outvoted_total,
-              static_cast<int>(result.status.consistency));
+  // Never suspended or disabled, however many votes were lost, and never confirmed again.
+  EXPECT_EQ(result.status.consistency, GyroConsistencyState::kActive);
+  EXPECT_EQ(result.status.consistency_confirmed_total, 1U);
+  EXPECT_EQ(result.status.yaw_increments_wheel_total, 0U);  // the gyro replaced the wheel yaw to the end
+  std::printf("[ MEASURED ] T9 outvoted_total=%zu final_state=%d rotation_factors_added=%zu\n",
+              result.status.consistency_outvoted_total, static_cast<int>(result.status.consistency),
+              result.status.rotation_factors_added_total);
 }
 
-TEST(LocalizerGyroDrive, T9_InitializeInTheMiddleKeepsTheSuspensionAndTheLostVotes) {
+TEST(LocalizerGyroDrive, J6_RotationFactorsAreStillAddedAfterTheGyroLostItsVotes) {
+  GyroDriveOptions options;
+  const double second_turn_begin = options.course.turn_windows()[1].first;
+  options.gyro_transform = [=](double time_sec, double standard) {
+    return std::optional<double>(time_sec >= second_turn_begin - 2.0 ? 2.0 * standard : standard);
+  };
+  const GyroDriveResult result = run_gyro_drive(options);
+  ASSERT_TRUE(result.status_at_first_outvote.has_value());
+  EXPECT_EQ(result.status_at_first_outvote->consistency, GyroConsistencyState::kActive);
+  EXPECT_TRUE(result.status_at_first_outvote->is_last_interval_outvoted);
+  EXPECT_EQ(result.status.consistency, GyroConsistencyState::kActive);
+  EXPECT_GT(result.status.rotation_factors_added_total, result.status_at_first_outvote->rotation_factors_added_total);
+  EXPECT_GT(result.status.yaw_increments_gyro_total, result.status_at_first_outvote->yaw_increments_gyro_total);
+  EXPECT_EQ(result.status.rotation_factors_skipped_total, 0U);
+}
+
+TEST(LocalizerGyroDrive, T9_InitializeInTheMiddleKeepsTheActiveStateAndTheLostVotes) {
   GyroDriveOptions options;
   const double second_turn_begin = options.course.turn_windows()[1].first;
   options.gyro_transform = [=](double time_sec, double standard) {
@@ -2062,10 +2173,10 @@ TEST(LocalizerGyroDrive, T9_InitializeInTheMiddleKeepsTheSuspensionAndTheLostVot
   options.initialize_when_outvoted_total = 2;
   const GyroDriveResult result = run_gyro_drive(options);
   ASSERT_TRUE(result.status_after_initialize.has_value());
-  EXPECT_EQ(result.status_after_initialize->consistency, GyroConsistencyState::kSuspended);
+  EXPECT_EQ(result.status_after_initialize->consistency, GyroConsistencyState::kActive);
   EXPECT_EQ(result.status_after_initialize->consistency_outvoted_total, 2U);
-  // The next lost vote disables the gyro for good.
-  EXPECT_EQ(result.status.consistency, GyroConsistencyState::kDisabledInconsistent);
+  // The count goes on across initialize(), and the third lost vote does not disable the gyro.
+  EXPECT_EQ(result.status.consistency, GyroConsistencyState::kActive);
   EXPECT_GE(result.status.consistency_outvoted_total, 3U);
 }
 
@@ -2210,6 +2321,41 @@ TEST(WheelYawSamples, ASampleOnAKeyframeTimeIsSplitInProportionToTheTimeOnEachSi
   EXPECT_NEAR(before.gyro_yaw_sum_rad, 0.25 * 1.01, 1e-12);
   EXPECT_NEAR(before.gyro_yaw_sum_rad + after.gyro_yaw_sum_rad, 0.25 * 2.0, 1e-12);
   EXPECT_TRUE(before.is_sufficiently_covered());
+}
+
+// J4 (Issue #101)
+TEST(WheelYawSamples, J4_TheLongestSampleIsTheLongestOneThatOverlapsTheInterval) {
+  std::deque<WheelYawSample> samples;
+  for (int index = 1; index <= 50; ++index) samples.push_back({index * 0.02, 0.02, true, 0.005, 0.01});
+  // A gap in the wheel record: the next sample reports 1.08 s after the one at 1.00 s.
+  samples.push_back({2.08, 1.08, true, 0.3, 0.3});
+  for (int index = 1; index <= 25; ++index) samples.push_back({2.08 + index * 0.02, 0.02, true, 0.005, 0.01});
+  const WheelYawInterval before_gap = summarize_wheel_yaw_samples(samples, 0.0, 0.98);
+  EXPECT_NEAR(before_gap.longest_sample_sec, 0.02, 1e-12);
+  EXPECT_TRUE(before_gap.is_wheel_continuous());
+  const WheelYawInterval across_gap = summarize_wheel_yaw_samples(samples, 0.5, 1.5);
+  EXPECT_NEAR(across_gap.longest_sample_sec, 1.08, 1e-12);  // the whole sample counts, not its overlap
+  EXPECT_FALSE(across_gap.is_wheel_continuous());
+  const WheelYawInterval edge_of_gap = summarize_wheel_yaw_samples(samples, 2.0, 2.2);
+  EXPECT_NEAR(edge_of_gap.longest_sample_sec, 1.08, 1e-12);
+  // A sample that ends exactly where the interval begins does not overlap it, so it is not counted.
+  const WheelYawInterval after_gap = summarize_wheel_yaw_samples(samples, 2.08, 2.5);
+  EXPECT_NEAR(after_gap.longest_sample_sec, 0.02, 1e-12);
+  EXPECT_TRUE(after_gap.is_wheel_continuous());
+  // Nothing overlaps: nothing is counted.
+  const WheelYawInterval empty = summarize_wheel_yaw_samples(samples, 10.0, 11.0);
+  EXPECT_EQ(empty.longest_sample_sec, 0.0);
+  // A sample that is not positive in length is skipped like every other sum.
+  std::deque<WheelYawSample> with_zero_length = {{0.5, 0.0, true, 0.0, 0.0}, {1.0, 0.5, true, 0.1, 0.1}};
+  EXPECT_NEAR(summarize_wheel_yaw_samples(with_zero_length, 0.0, 2.0).longest_sample_sec, 0.5, 1e-12);
+}
+
+// The limit is on the sample, not on the interval: exactly 0.2 s still counts as continuous.
+TEST(WheelYawSamples, ASampleOfExactlyTheMaximumGapIsStillContinuous) {
+  std::deque<WheelYawSample> samples = {{1.0, gyro_consistency_constants::kMaximumWheelSampleGapSec, true, 0.0, 0.0}};
+  EXPECT_TRUE(summarize_wheel_yaw_samples(samples, 0.0, 2.0).is_wheel_continuous());
+  samples = {{1.0, gyro_consistency_constants::kMaximumWheelSampleGapSec + 0.001, true, 0.0, 0.0}};
+  EXPECT_FALSE(summarize_wheel_yaw_samples(samples, 0.0, 2.0).is_wheel_continuous());
 }
 
 TEST(WheelYawSamples, AnUncoveredPartOfASplitSampleStaysWithItsSide) {

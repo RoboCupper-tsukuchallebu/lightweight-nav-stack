@@ -552,7 +552,7 @@ struct Localizer::Implementation {
       if (!gyro_judge.is_accumulating()) verification_start_node = last;
       const GyroConsistencyResult verdict = gyro_judge.observe_interval(
           {interval.raw_wheel_yaw_sum_rad, gyro_yaw_rad, lidar_yaw_rad, interval.total_sec,
-           interval.is_sufficiently_covered()});
+           interval.is_sufficiently_covered(), interval.is_wheel_continuous()});
       if (interval.is_sufficiently_covered()) {
         gyro_status.last_yaw_deltas_rad = Eigen::Vector3d(
             interval.raw_wheel_yaw_sum_rad, gyro_yaw_rad,
@@ -754,6 +754,7 @@ GyroFusionStatus Localizer::gyro_fusion_status() const {
   status.consistency_confirmed_total = judge.confirmed_total();
   status.consistency_outvoted_total = judge.outvoted_total();
   status.consistency_rejected_total = judge.rejected_total();
+  status.is_last_interval_outvoted = judge.was_last_interval_outvoted();
   const bool is_verifying = judge.state() == GyroConsistencyState::kUnverified ||
                             judge.state() == GyroConsistencyState::kSuspended;
   if (is_verifying) {

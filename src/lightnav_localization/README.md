@@ -242,9 +242,12 @@ performance は直近のスキャン処理時間とプロセスの CPU・メモ�
 - **バイアスと上下軸**: 車輪オドメトリが止まっている区間（並進 0.01 m/s 未満・回転 0.02 rad/s 未満）の 0.5 秒あとから `imu_stationary_window_s` の間の、角速度の平均をバイアス、加速度の平均の向き（重力の反対）を上下軸とする。最初のバイアスが決まるまでジャイロは使わない（車輪の yaw のまま）。
   TF（`base_frame`→IMU）は**照合にだけ**使い、重力で決めた上下軸との角度の差を診断に出す（`imu_up_axis_warn_deg` を超えたら警告）。TF が無くても動く。
 - **車輪のコールバックの順**: IMU の購読にたまったメッセージを `take()` で空になるまで取り込む → 車輪の姿勢を渡す → 前の車輪のサンプルから今までの yaw の変化を積分 → `Localizer::on_wheel_odom` に渡す。スキャンの処理は車輪のコールバックの中で走るので、先に取り込まないと増分が「無し」になる。
-- **整合を確かめてから使う**: 届いているが誤っているジャイロ（符号が逆、別の軸、倍率の誤り）を使わないため、状態を持つ。`unverified`（`on_configure` の直後。使わない）→ 車輪と LiDAR に合えば `active`（車輪の yaw の増分をジャイロで置き換え、キーフレームの間に yaw の回転係数を足す）。
-  `active` のあと、車輪と LiDAR がそろってジャイロと違う区間が出ると `suspended`（LiDAR で確かめ直すまで使わない）、累計 3 回で `disabled_inconsistent`（`on_configure` し直すまで使わない）。これらの状態と負けの累計は、`~/reload_map`（`Localizer` を作り直す）・`~/set_initial_pose`・LOST の復帰（`Localizer::initialize`）をまたいで持ち越し、`on_cleanup`→`on_configure` で `unverified`・0 に戻す。
-  使わない間は車輪の yaw のまま（IMU が無いときと同じ動き）。
+- **整合を確かめてから使う、使い始めたら切らない（Issue #101）**: 届いているが誤っているジャイロ（符号が逆、別の軸、倍率の誤り）を使い始めないため、最初だけ確かめる。`unverified`（`on_configure` の直後。使わない）→ 車輪と LiDAR に合えば `active`（車輪の yaw の増分をジャイロで置き換え、キーフレームの間に yaw の回転係数を足す）。
+  **基本的に IMU を信頼する**（2026-11-29 のユーザー決定）。一度 `active` になったら切らない。`active` のあと、車輪と LiDAR がそろってジャイロと違う区間（多数決の負け）が出ても、`suspended`・`disabled_inconsistent` にはしない。負けは `consistency_outvoted_total` に数え、直前の区間が負けだったあいだ診断を WARN にするだけ（`is_last_interval_outvoted`。次の区間で負けなければ消える）。
+  `suspended`（LiDAR だけで戻る）と `disabled_inconsistent`（何もしない）は、`Localizer` の `initial_state` に渡したときのためだけに残してあり、負けではこの 2 つに入らない。状態と負けの累計は、`~/reload_map`（`Localizer` を作り直す）・`~/set_initial_pose`・LOST の復帰（`Localizer::initialize`）をまたいで持ち越し、`on_cleanup`→`on_configure` で `unverified`・0 に戻す。累計の大きさは状態を変えない。
+  `unverified` の間は車輪の yaw のまま（IMU が無いときと同じ動き）。
+- **車輪の記録の途切れは整合に数えない（Issue #101）**: キーフレームの区間に重なる車輪のサンプルのうち、`interval_sec` が最も長いものが 0.2 秒（`kMaximumWheelSampleGapSec`。車輪は約 50 Hz、ドライバは 0.1 秒応答が無いとオドメトリを止める）を超える区間は、車輪の yaw が当てにならないので、整合の判定に使わない。`active` では多数決に数えない（負けにならない）。`unverified`・`suspended` では確かめの区間を始め直す（ジャイロで覆われていない区間と同じ）。回転係数は途切れでは省かない（ジャイロが正しい区間なので、覆いだけで決める）。
+- **この決定の根拠（2026-11-28 の屋外走行の記録、数値だけ）**: 走行中に `consistency` が `active` → `disabled_inconsistent`（確かめ 3・負け 3）になり、IMU を使わなくなったあと、地図の曲がり角から先がずれた。記録を調べると、ジャイロ z と車輪の yaw は走行全体で相関 0.95、比 1.006、時刻ずれ 0.05 s で、軸・符号・感度は正しかった。食い違った 1 秒の区間では、点群の 2D の総当たりの回転量はジャイロと一致し、車輪と合わなかった（例: 車輪 −1°、ジャイロ +20°、点群 +20°。車輪の空転・滑り）。車輪のフィードバックが 1.08 s 途切れ、その間にジャイロは約 −90° の旋回を記録していた。間違っていたのは車輪で、ノードの LiDAR の yaw は車輪の予測から始まる照合なので、滑りの間は車輪に引きずられうる。
 - **途絶・遅延**: IMU が止まると車輪の yaw のまま（回転係数は足さない）。スキャンは IMU を待たない。戻れば次の車輪のサンプルから使う。状態は `LocalizationStatus` に出さず、`/diagnostics` だけに出す。
 - **mapping**: 回転係数は `~/save_map` と停止時のバッチ再最適化にも効く。
 
@@ -270,14 +273,14 @@ performance は直近のスキャン処理時間とプロセスの CPU・メモ�
 
 ### `/diagnostics` の `localization_node: IMU`
 
-`imu_topic` が空でないときだけ出る。IMU が無くても推定は続くので、ERROR にはしない。WARN になるのは、`state` が `ready` 以外、`consistency` が `inconsistent`・`suspended`・`disabled_inconsistent`、TF との上下軸の差が上限超えのとき。
+`imu_topic` が空でないときだけ出る。IMU が無くても推定は続くので、ERROR にはしない。WARN になるのは、`state` が `ready` 以外、`consistency` が `inconsistent`・`suspended`・`disabled_inconsistent`、直前の区間が多数決の負けだったとき（`message` は `gyro outvoted by wheel and LiDAR (kept: the gyro is trusted)`。`consistency` は `active` のまま）、TF との上下軸の差が上限超えのとき。`message` は `state` の警告、`consistency` の警告、多数決の負け、TF の差の順に選ぶ。
 3 要素の値は `x,y,z` で、無いものは `unavailable`。
 
 | key | 中身 |
 |---|---|
 | `state` | `waiting_for_data`（まだ 1 つも届かない）/ `waiting_for_stationary`（バイアス未定）/ `ready` / `stale`（途絶） |
-| `consistency` | `unverified` / `inconsistent`（`unverified` のまま「外れ」が 3 回以上）/ `active` / `suspended` / `disabled_inconsistent` |
-| `consistency_confirmed_total` / `consistency_outvoted_total` / `consistency_rejected_total` | 「通る」「多数決で負け」「外れ」の回数（負けは `on_configure` からの累計） |
+| `consistency` | `unverified` / `inconsistent`（`unverified` のまま「外れ」が 3 回以上）/ `active` / `suspended` / `disabled_inconsistent`（この 2 つは多数決の負けでは入らない。`initial_state` で始めたときだけ） |
+| `consistency_confirmed_total` / `consistency_outvoted_total` / `consistency_rejected_total` | 「通る」「多数決で負け」「外れ」の回数（負けは `on_configure` からの累計。負けても `active` のまま） |
 | `last_yaw_deltas_rad` / `verification_sums_rad` | 最後のキーフレーム区間の車輪・ジャイロ・LiDAR の yaw の変化 / 確かめの区間の和 |
 | `sample_rate_hz` / `last_sample_age_s` | 直近 1 秒の頻度 / 車輪の最後の時刻 − IMU の最後の時刻 |
 | `gyro_bias_rad_s` / `yaw_bias_rad_s` / `bias_age_s` / `bias_updates_total` / `bias_rejected_total` | バイアス（3 軸）、上下軸の成分、更新からの秒数、採用・捨てた静止区間 |
@@ -294,7 +297,8 @@ performance は直近のスキャン処理時間とプロセスの CPU・メモ�
 
 - **`unverified` のまま `inconsistent`（WARN）**: 旋回してもジャイロが車輪・LiDAR と合わない。`verification_sums_rad`（W, G, L）と `last_yaw_deltas_rad` を見る。G の符号が W・L と逆なら取り付けの上下軸か、別のトピックを渡している。G が約 0 なら別の軸。倍率が合わないなら感度の誤り。
 - **`up_axis_in_imu` が (0, 0, ±1) から大きく外れている**: 起動時の静止が傾いていた。TF の差（`tf_up_axis_disagreement_deg`）が 10° を超えるなら、URDF の IMU の roll・pitch が実機と違う。`up_axis_in_imu` がそのまま URDF に入れる値の手がかりになる。
-- **`suspended` / `disabled_inconsistent`**: 車輪と LiDAR がそろってジャイロと違った。`consistency_outvoted_total` と `last_yaw_deltas_rad` を記録して、数の決まりを見直す材料にする。`disabled_inconsistent` は `on_configure` し直すまで戻らない。
+- **`active` のまま WARN `gyro outvoted by wheel and LiDAR (kept: the gyro is trusted)`**: 直前の区間で車輪と LiDAR がそろってジャイロと違った。ジャイロは切らない。2026-11-28 の記録では、間違っていたのは車輪の滑りだった。`consistency_outvoted_total` が増え続けるなら、`last_yaw_deltas_rad`（車輪・ジャイロ・LiDAR）を記録して、どれが外れているかを見る。車輪の記録が 0.2 秒を超えて途切れた区間は、この数に入らない。
+- **`suspended` / `disabled_inconsistent`**: 負けではこの 2 つに入らない。`Localizer` の `initial_state` に渡したときだけ出る。`disabled_inconsistent` は何もせず、`suspended` は LiDAR に合えば `active` に戻る。
 - **`stale`**: IMU が止まった。ケーブルとドライバを見る。この間は車輪の yaw のまま。
 
 ### 分かっている限界

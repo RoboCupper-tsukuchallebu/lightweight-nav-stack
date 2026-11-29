@@ -8,11 +8,13 @@
 
 namespace lightnav_localization {
 
-// Whether the gyro yaw increments may replace the wheel yaw increments (Issue #92, section 3.3).
+// Whether the gyro yaw increments may replace the wheel yaw increments (Issue #92, section 3.3; Issue #101).
 //   kUnverified           right after configuration; the gyro is not used until it agrees with LiDAR / wheels
-//   kActive               verified; used for yaw replacement and rotation factors
-//   kSuspended            wheels and LiDAR together outvoted the gyro; not used until verified again
-//   kDisabledInconsistent repeatedly inconsistent; not used until the node is reconfigured
+//   kActive               verified; used for yaw replacement and rotation factors. The gyro is trusted: once
+//                         active it stays active, and a vote lost to wheels and LiDAR is only counted (#101)
+//   kSuspended            not used until verified again by LiDAR. No vote puts the judge here any more; it is
+//                         entered only through `initial_state`
+//   kDisabledInconsistent not used until the node is reconfigured. Entered only through `initial_state`
 // This header is intentionally free of ROS and GTSAM.
 enum class GyroConsistencyState { kUnverified, kActive, kSuspended, kDisabledInconsistent };
 
@@ -28,7 +30,9 @@ constexpr double kMaximumGyroToWheelRatio = 1.2;
 constexpr double kMaximumAccumulationSec = 20.0;
 constexpr double kMinimumGyroCoverageRatio = 0.95;  // share of a keyframe interval the gyro must cover
 constexpr std::size_t kMaximumRejectionsBeforeWarning = 3;
-constexpr std::size_t kMaximumOutvotesBeforeDisabling = 3;
+// A wheel sample longer than this is a gap in the wheel record, not a measurement (the wheels report at about
+// 50 Hz and the driver stops the odometry after 0.1 s without a reply; Issue #101).
+constexpr double kMaximumWheelSampleGapSec = 0.2;
 }  // namespace gyro_consistency_constants
 
 // The yaw changes of one keyframe interval. `lidar_yaw_rad` exists only when the LiDAR match of that
@@ -39,13 +43,16 @@ struct GyroIntervalObservation {
   std::optional<double> lidar_yaw_rad;  // l
   double duration_sec = 0.0;
   bool is_gyro_covered = false;  // at least 95 % of the interval is covered by gyro increments
+  // No wheel sample of the interval is longer than kMaximumWheelSampleGapSec. A gap in the wheel record makes
+  // the wheel yaw of the interval meaningless: the interval is neither voted on nor verified (Issue #101).
+  bool is_wheel_continuous = true;
 };
 
 enum class GyroConsistencyEvent {
   kNone,
   kConfirmed,  // kUnverified / kSuspended -> kActive
   kRejected,   // a check failed (the state stays)
-  kOutvoted,   // kActive -> kSuspended (or kDisabledInconsistent): wheel and LiDAR agree against the gyro
+  kOutvoted,   // wheel and LiDAR agree against the gyro; counted only, the state stays (Issue #101)
 };
 
 struct GyroConsistencyResult {
@@ -68,19 +75,18 @@ struct GyroVerificationSums {
 // Decides when the gyro may be used. Fed once per keyframe interval; knows nothing about ROS or GTSAM.
 class GyroConsistencyJudge {
  public:
-  // `initial_outvoted_total`: the losses counted before (carried over when a Localizer is rebuilt). Three in
-  // total disable the gyro, so a start with three or more is disabled whatever state was asked for.
+  // `initial_outvoted_total`: the losses counted before (carried over when a Localizer is rebuilt). The count
+  // never changes the state: `initial_state` is used as it is (Issue #101).
   explicit GyroConsistencyJudge(GyroConsistencyState initial_state = GyroConsistencyState::kUnverified,
                                 std::size_t initial_outvoted_total = 0)
-      : state_(initial_outvoted_total >= gyro_consistency_constants::kMaximumOutvotesBeforeDisabling
-                   ? GyroConsistencyState::kDisabledInconsistent
-                   : initial_state),
-        outvoted_total_(initial_outvoted_total) {}
+      : state_(initial_state), outvoted_total_(initial_outvoted_total) {}
 
   GyroConsistencyState state() const { return state_; }
   std::size_t confirmed_total() const { return confirmed_total_; }
   std::size_t outvoted_total() const { return outvoted_total_; }
   std::size_t rejected_total() const { return rejected_total_; }
+  // The previous interval was a lost vote (false again after an interval that was not).
+  bool was_last_interval_outvoted() const { return was_last_interval_outvoted_; }
   // Still kUnverified although the check failed at least three times.
   bool is_inconsistent_warning() const {
     return state_ == GyroConsistencyState::kUnverified &&
@@ -93,6 +99,7 @@ class GyroConsistencyJudge {
   void restart_accumulation() { sums_ = GyroVerificationSums(); }
 
   GyroConsistencyResult observe_interval(const GyroIntervalObservation& interval) {
+    was_last_interval_outvoted_ = false;
     switch (state_) {
       case GyroConsistencyState::kDisabledInconsistent:
         return {};
@@ -111,33 +118,33 @@ class GyroConsistencyJudge {
     return std::abs(value - reference) <= std::max(kAgreementFloorRad, kAgreementRatio * std::abs(reference));
   }
 
+  // The gyro is trusted: a lost vote is counted and reported, and the state stays kActive (Issue #101).
   GyroConsistencyResult observe_while_active(const GyroIntervalObservation& interval) {
     if (!is_outvoted(interval)) return {};
+    was_last_interval_outvoted_ = true;
     ++outvoted_total_;
-    state_ = outvoted_total_ >= gyro_consistency_constants::kMaximumOutvotesBeforeDisabling
-                 ? GyroConsistencyState::kDisabledInconsistent
-                 : GyroConsistencyState::kSuspended;
-    restart_accumulation();
     return {GyroConsistencyEvent::kOutvoted, 0.0, 0.0};
   }
 
-  // Wheel and LiDAR agree and the gyro does not (the vote against the gyro).
+  // Wheel and LiDAR agree and the gyro does not (the vote against the gyro). An interval with a gap in the
+  // wheel record does not vote.
   static bool is_outvoted(const GyroIntervalObservation& interval) {
-    return interval.is_gyro_covered && interval.lidar_yaw_rad &&
+    return interval.is_wheel_continuous && interval.is_gyro_covered && interval.lidar_yaw_rad &&
            agrees(interval.wheel_yaw_rad, *interval.lidar_yaw_rad) &&
            !agrees(interval.gyro_yaw_rad, *interval.lidar_yaw_rad);
   }
 
   GyroConsistencyResult observe_while_verifying(const GyroIntervalObservation& interval) {
     using namespace gyro_consistency_constants;
-    // A suspended gyro keeps being voted on: the third loss in total disables it for good.
+    // A suspended gyro (started that way through `initial_state`) keeps being voted on and counted, but a
+    // lost vote only restarts the verification: nothing disables the gyro (Issue #101).
     if (state_ == GyroConsistencyState::kSuspended && is_outvoted(interval)) {
+      was_last_interval_outvoted_ = true;
       ++outvoted_total_;
-      if (outvoted_total_ >= kMaximumOutvotesBeforeDisabling) state_ = GyroConsistencyState::kDisabledInconsistent;
       restart_accumulation();
       return {GyroConsistencyEvent::kOutvoted, 0.0, 0.0};
     }
-    if (!interval.is_gyro_covered) {
+    if (!interval.is_gyro_covered || !interval.is_wheel_continuous) {
       restart_accumulation();
       return {};
     }
@@ -198,6 +205,7 @@ class GyroConsistencyJudge {
   std::size_t confirmed_total_ = 0;
   std::size_t outvoted_total_ = 0;
   std::size_t rejected_total_ = 0;
+  bool was_last_interval_outvoted_ = false;
 };
 
 // What one wheel sample contributed to the yaw: `is_covered` when a gyro increment came with it. The sample
@@ -217,9 +225,15 @@ struct WheelYawInterval {
   double gyro_yaw_sum_rad = 0.0;
   double uncovered_wheel_yaw_sum_rad = 0.0;
   double raw_wheel_yaw_sum_rad = 0.0;
+  // The longest `interval_sec` among the samples that overlap the interval (a gap in the wheel record shows
+  // up as one long sample).
+  double longest_sample_sec = 0.0;
   bool is_sufficiently_covered() const {
     return total_sec > 0.0 &&
            covered_sec >= gyro_consistency_constants::kMinimumGyroCoverageRatio * total_sec;
+  }
+  bool is_wheel_continuous() const {
+    return longest_sample_sec <= gyro_consistency_constants::kMaximumWheelSampleGapSec;
   }
   // Gyro yaw over the covered part plus the raw wheel yaw over the rest.
   double measured_yaw_rad() const { return gyro_yaw_sum_rad + uncovered_wheel_yaw_sum_rad; }
@@ -237,6 +251,7 @@ inline WheelYawInterval summarize_wheel_yaw_samples(const std::deque<WheelYawSam
     if (overlap_sec <= 0.0) continue;
     const double share = overlap_sec / sample.interval_sec;
     interval.total_sec += overlap_sec;
+    interval.longest_sample_sec = std::max(interval.longest_sample_sec, sample.interval_sec);
     interval.raw_wheel_yaw_sum_rad += share * sample.raw_wheel_yaw_rad;
     if (sample.is_covered) {
       interval.covered_sec += overlap_sec;
