@@ -329,7 +329,8 @@ def start_node(arguments, out_directory, log_file):
         command += ["-p", f"map_file:={arguments.map_file}"]
     if arguments.map_yaml:
         command += ["-p", f"map_yaml:={arguments.map_yaml}"]
-    for extra in [*arguments.node_param, *replay_arguments.imu_node_parameters(arguments.imu_topic)]:
+    # The IMU value first, so that an explicit --node-param imu_topic:=... still wins.
+    for extra in [*replay_arguments.imu_node_parameters(arguments.imu_topic), *arguments.node_param]:
         command += ["-p", extra]
     return subprocess.Popen(command, stdout=log_file, stderr=subprocess.STDOUT)
 

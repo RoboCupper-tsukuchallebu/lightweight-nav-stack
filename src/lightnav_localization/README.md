@@ -269,7 +269,7 @@ performance は直近のスキャン処理時間とプロセスの CPU・メモ�
 | `imu_up_axis_warn_deg` | 10.0 | TF と重力の上下軸の差がこれを超えたら警告 |
 | `imu_timeout_s` | 0.5 | 車輪の `header.stamp` が IMU の `header.stamp` よりこの秒数を超えて進むと「途絶」 |
 
-`docker/config/robot.yaml` と `localization_indoor.yaml` は変えていない（既定は無効）。使うときは `imu_topic: /imu/data_raw` を足す。
+コードの既定は無効。ロボットの設定（`docker/config/robot.yaml` と `localization_indoor.yaml`）は `imu_topic: /imu/data_raw` で有効にしてある（2026-11-29、ユーザー決定）。外すときは両方の行を消す。
 
 ### `/diagnostics` の `localization_node: IMU`
 

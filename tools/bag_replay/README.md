@@ -42,7 +42,7 @@ tools/bag_replay/run_replay.sh --build --bag ~/bags/<bag のディレクトリ> 
 | `--hold-seconds` | 0 | 再生後、保存の前にこの秒数だけノードと bridge を生かす（Foxglove で見る時間） |
 | `--extra-topic TOPIC` | | センサー以外に再生する bag のトピック（繰り返し可） |
 | `--record-gnss-topic TOPIC` | | そのトピック（`NavSatFix`）を再生に加え、受け取った測位を `gnss.csv` に書く。ノードがそれを使うかは、ノードの `gps_topic` で決まる |
-| `--imu-topic TOPIC` | 空（IMU なし） | そのトピック（`sensor_msgs/Imu`）を再生に加え、ノードに `imu_topic:=TOPIC` を渡す。`summary.json` の `imu_diagnostics` と `missing_topics` が埋まる |
+| `--imu-topic TOPIC` | 空（IMU なし） | そのトピック（`sensor_msgs/Imu`）を再生に加え、ノードに `imu_topic:=TOPIC` を渡す。空のときはノードに `imu_topic:=''` を明示して渡す（ロボットの設定ファイルは IMU を有効にしているため。`--node-param imu_topic:=...` を書けばそちらが勝つ）。`summary.json` の `imu_diagnostics` と `missing_topics` が埋まる |
 | `--save-map-service` | なし | 再生が終わったら、停止の前に `~/save_map` を呼んで応答を待つ。mapping だけ |
 | `--save-timeout` | 600 | `save_map` の応答と、停止（SIGINT）後の保存を待つ上限（秒） |
 | `--initial-pose X,Y,YAW` | | ノードが active になったら `~/set_initial_pose` を呼ぶ（m・m・rad）。localization だけ |

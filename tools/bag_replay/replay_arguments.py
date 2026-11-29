@@ -89,8 +89,12 @@ def split_by_recorded_topics(sensor_topics, extra_topics, record_gnss_topic, imu
 
 
 def imu_node_parameters(imu_topic):
-    """`-p` arguments (NAME:=VALUE strings) that hand the IMU topic to the node; empty when no IMU topic is asked for."""
-    return [f"imu_topic:={imu_topic}"] if imu_topic else []
+    """`-p` arguments (NAME:=VALUE strings) that hand the IMU topic to the node.
+
+    Without --imu-topic the node gets imu_topic:='' explicitly: docker/config/robot.yaml and localization_indoor.yaml
+    enable the IMU (#92), and a replay without --imu-topic must stay a replay without IMU (#102 review M1).
+    """
+    return [f"imu_topic:={imu_topic}"] if imu_topic else ["imu_topic:=''"]
 
 
 def find_diagnostic_values(statuses, status_name=IMU_DIAGNOSTIC_NAME):
