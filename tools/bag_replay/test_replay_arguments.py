@@ -72,11 +72,11 @@ def make_status(name, **values):
     return SimpleNamespace(name=name, values=[SimpleNamespace(key=key, value=value) for key, value in values.items()])
 
 
-def test_imu_topic_defaults_to_empty_and_gives_the_node_no_parameter():
+def test_imu_topic_defaults_to_empty_and_gives_the_node_an_empty_imu_topic():
     arguments = parse()
 
     assert arguments.imu_topic == ""
-    assert replay_arguments.imu_node_parameters(arguments.imu_topic) == []
+    assert replay_arguments.imu_node_parameters(arguments.imu_topic) == ["imu_topic:=''"]
 
 
 def test_imu_topic_is_played_and_given_to_the_node():
