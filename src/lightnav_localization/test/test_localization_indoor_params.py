@@ -29,3 +29,14 @@ def test_mapping_may_start_without_gps_in_the_shared_map_directory():
     assert parameters["allow_mapping_without_gps"] is True
     assert parameters["map_output_dir"] == "/data/map"
     assert parameters["base_frame"] == "base_footprint"
+
+
+ROBOT_PARAMS_PATH = INDOOR_PARAMS_PATH.with_name("robot.yaml")
+
+
+def test_both_robot_parameter_files_use_the_external_gyro():
+    """Issue #92: the indoor file replaces robot.yaml (not layered), so each must name the IMU topic itself."""
+    for path in (ROBOT_PARAMS_PATH, INDOOR_PARAMS_PATH):
+        with path.open() as params_file:
+            parameters = yaml.safe_load(params_file)["localization_node"]["ros__parameters"]
+        assert parameters["imu_topic"] == "/imu/data_raw", path.name

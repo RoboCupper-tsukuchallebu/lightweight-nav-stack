@@ -18,3 +18,6 @@ localization_node:
     # Same directory as the map that the localization mode reads (/data/map/map.pcd, map.yaml).
     map_output_dir: /data/map
     base_frame: base_footprint
+    # Issue #92, user decision 2026-11-27/29: use the external gyro (Spresense multi-IMU, /imu/data_raw about 966 Hz).
+    # Checked on the robot 2026-11-28: gyro z follows the wheel yaw (ratio 1.006). Start on level ground, still for 3 s.
+    imu_topic: /imu/data_raw
