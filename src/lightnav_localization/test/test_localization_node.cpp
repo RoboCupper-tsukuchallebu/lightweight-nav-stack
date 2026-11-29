@@ -188,6 +188,7 @@ class LocalizationNodeTest : public ::testing::Test {
           for (const auto& status : message->status) {
             names.insert(status.name);
             diagnostics_levels_[status.name] = status.level;
+            diagnostics_messages_[status.name] = status.message;
             if (status.name == "localization_node: performance") {
               std::map<std::string, std::string> sample;
               for (const auto& entry : status.values) sample[entry.key] = entry.value;
@@ -737,6 +738,7 @@ class LocalizationNodeTest : public ::testing::Test {
   bool saw_scan_timing_ = false;
   std::map<std::string, std::map<std::string, std::string>> diagnostics_values_;
   std::map<std::string, uint8_t> diagnostics_levels_;
+  std::map<std::string, std::string> diagnostics_messages_;
   bool all_odom_stamps_matched_ = true;
   std::mt19937 gps_random_{20261106};
   std::normal_distribution<double> gps_normal_{0.0, 1.0};
@@ -2183,11 +2185,46 @@ TEST_F(LocalizationNodeImuTurnTest, AGyroWithTheOppositeSignIsNeverUsed) {
   EXPECT_GE(imu_count("consistency_rejected_total"), 3U);
 }
 
-// Across Localizer rebuilds (reload_map + set_initial_pose), one thing at a time:
-//   active stays active; suspended stays suspended with its outvote count; the count goes on from there
-//   and the third outvote makes it disabled_inconsistent; disabled_inconsistent stays disabled (a good
-//   turn does not make it active); on_cleanup -> on_configure goes back to unverified and 0.
-// The test seams reach every new Localizer.
+constexpr char kGyroOutvotedMessage[] = "gyro outvoted by wheel and LiDAR (kept: the gyro is trusted)";
+
+// J7 (Issue #101): the gyro is trusted. A gyro that wheels and LiDAR outvote stays active; the diagnostics show
+// the lost vote as a WARN with its own message, and go back to OK once an interval is not lost.
+TEST_F(LocalizationNodeImuTurnTest, AnOutvotedGyroStaysActiveAndTheDiagnosticsWarnWhileTheVotesAreLost) {
+  create_imu_node();
+  bring_up();
+  start_and_wait_until_ready();
+  run_phase(kQuickTurnSec, kQuickTurnRateRadPerSec, 1.0);
+  ASSERT_TRUE(run_phase_until([this] { return imu_value_is("consistency", "active"); }, kWaitLimitSec));
+  ASSERT_TRUE(wait_for_fresh_diagnostics(2));
+  ASSERT_EQ(imu_value("consistency"), "active");
+  ASSERT_EQ(imu_count("consistency_outvoted_total"), 0U);
+  EXPECT_EQ(diagnostics_levels_.at(kImuDiagnosticsName), diagnostic_msgs::msg::DiagnosticStatus::OK);
+  EXPECT_EQ(diagnostics_messages_.at(kImuDiagnosticsName), "OK");
+
+  // A slow turn with a gyro of 1.5 times the scale: wheels and LiDAR agree and outvote it. The turn goes on
+  // until a diagnostics array shows the lost vote (the flag only covers the previous keyframe interval).
+  ASSERT_TRUE(run_phase_until(
+      [this] { return diagnostics_messages_[kImuDiagnosticsName] == kGyroOutvotedMessage; },
+      kWaitLimitSec, kSlowTurnRateRadPerSec, kOverScaledGyro));
+  EXPECT_EQ(diagnostics_levels_.at(kImuDiagnosticsName), diagnostic_msgs::msg::DiagnosticStatus::WARN);
+  EXPECT_EQ(imu_value("consistency"), "active");  // not suspended, not disabled
+  EXPECT_GE(imu_count("consistency_outvoted_total"), 1U);
+  const std::size_t outvoted_when_warned = imu_count("consistency_outvoted_total");
+
+  // Standing still with a correct gyro: nothing is lost any more, the WARN goes away, the count stays.
+  ASSERT_TRUE(run_phase_until(
+      [this] { return diagnostics_messages_[kImuDiagnosticsName] == "OK"; }, kWaitLimitSec));
+  ASSERT_TRUE(wait_for_fresh_diagnostics(2));
+  EXPECT_EQ(diagnostics_levels_.at(kImuDiagnosticsName), diagnostic_msgs::msg::DiagnosticStatus::OK);
+  EXPECT_EQ(imu_value("consistency"), "active");
+  EXPECT_GE(imu_count("consistency_outvoted_total"), outvoted_when_warned);
+}
+
+// Across Localizer rebuilds (reload_map + set_initial_pose), one thing at a time (Issue #101):
+//   active stays active; the count of lost votes goes on from where it was, and no number of lost votes
+//   changes the state (the gyro is trusted); on_cleanup -> on_configure goes back to unverified and 0.
+// The test seams reach every new Localizer. (suspended and disabled_inconsistent are no longer reached by
+// votes; the Localizer carries them over, which test_localizer.cpp checks.)
 TEST_F(LocalizationNodeImuTurnTest, TheConsistencyAndTheOutvoteCountSurviveLocalizerRebuilds) {
   create_imu_node();
   std::atomic<int> scan_hook_calls{0};
@@ -2203,38 +2240,41 @@ TEST_F(LocalizationNodeImuTurnTest, TheConsistencyAndTheOutvoteCountSurviveLocal
   EXPECT_EQ(imu_value("consistency"), "active");
   EXPECT_EQ(imu_count("consistency_outvoted_total"), 0U);
 
-  // 2. suspended survives, with its count (1 or 2, below the 3 that disable). A slow turn with a gyro of
-  // 1.5 times the scale: the wheels and LiDAR agree and outvote it. (A gyro of the opposite sign would
-  // move the internal odometry so far that the LiDAR match is refused.)
-  run_phase(1.5, kSlowTurnRateRadPerSec, kOverScaledGyro);
-  ASSERT_TRUE(wait_for_fresh_diagnostics(3));  // the next keyframe (1 s) has judged the last interval
-  ASSERT_EQ(imu_value("consistency"), "suspended");
-  const std::size_t outvoted_when_suspended = imu_count("consistency_outvoted_total");
-  ASSERT_GE(outvoted_when_suspended, 1U);
-  ASSERT_LT(outvoted_when_suspended, 3U);
+  // 2. active survives with its count. A slow turn with a gyro of 1.5 times the scale: the wheels and
+  // LiDAR agree and outvote it. (A gyro of the opposite sign would move the internal odometry so far that
+  // the LiDAR match is refused.)
+  ASSERT_TRUE(run_phase_until([this] { return imu_count("consistency_outvoted_total") >= 1U; }, kWaitLimitSec,
+                              kSlowTurnRateRadPerSec, kOverScaledGyro));
+  ASSERT_TRUE(wait_for_fresh_diagnostics(3));
+  ASSERT_EQ(imu_value("consistency"), "active");
+  const std::size_t outvoted_before_reload = imu_count("consistency_outvoted_total");
+  ASSERT_GE(outvoted_before_reload, 1U);
   const int hook_calls_before_reload = scan_hook_calls.load();
   reload_map_and_set_initial_pose_at_the_current_heading();
-  EXPECT_EQ(imu_value("consistency"), "suspended");
-  EXPECT_EQ(imu_count("consistency_outvoted_total"), outvoted_when_suspended);
+  EXPECT_EQ(imu_value("consistency"), "active");
+  EXPECT_EQ(imu_count("consistency_outvoted_total"), outvoted_before_reload);
   EXPECT_GT(scan_hook_calls.load(), hook_calls_before_reload);
 
-  // 3. The count goes on across the rebuild; the third outvote disables the gyro.
-  ASSERT_TRUE(run_phase_until([this] { return imu_value_is("consistency", "disabled_inconsistent"); },
-                              kWaitLimitSec, kSlowTurnRateRadPerSec, kOverScaledGyro));
+  // 3. The count goes on across the rebuild and passes the 3 that used to disable the gyro.
+  constexpr std::size_t kFormerLimitOfLostVotes = 3;
+  ASSERT_TRUE(run_phase_until(
+      [this] { return imu_count("consistency_outvoted_total") > kFormerLimitOfLostVotes; }, kWaitLimitSec,
+      kSlowTurnRateRadPerSec, kOverScaledGyro));
   ASSERT_TRUE(wait_for_fresh_diagnostics(3));
-  const std::size_t outvoted_when_disabled = imu_count("consistency_outvoted_total");
-  EXPECT_GE(outvoted_when_disabled, 3U);
-  EXPECT_EQ(diagnostics_levels_.at(kImuDiagnosticsName), diagnostic_msgs::msg::DiagnosticStatus::WARN);
+  EXPECT_EQ(imu_value("consistency"), "active");
+  EXPECT_GT(imu_count("consistency_outvoted_total"), kFormerLimitOfLostVotes);
+  EXPECT_GE(imu_count("rotation_factors_added_total"), 1U);
 
-  // 4. disabled_inconsistent survives, and a good turn does not bring the gyro back.
+  // 4. active survives one more rebuild with the larger count, and the gyro is still used.
+  const std::size_t outvoted_before_second_reload = imu_count("consistency_outvoted_total");
   reload_map_and_set_initial_pose_at_the_current_heading();
-  EXPECT_EQ(imu_value("consistency"), "disabled_inconsistent");
-  EXPECT_EQ(imu_count("consistency_outvoted_total"), outvoted_when_disabled);
+  EXPECT_EQ(imu_value("consistency"), "active");
+  EXPECT_EQ(imu_count("consistency_outvoted_total"), outvoted_before_second_reload);
+  const std::size_t gyro_increments_before = imu_count("yaw_increments_gyro_total");
   run_phase(kQuickTurnSec, kQuickTurnRateRadPerSec, 1.0);
   ASSERT_TRUE(wait_for_fresh_diagnostics(3));
-  EXPECT_EQ(imu_value("consistency"), "disabled_inconsistent");
-  EXPECT_EQ(imu_count("rotation_factors_added_total"), 0U);
-  EXPECT_EQ(imu_count("yaw_increments_gyro_total"), 0U);
+  EXPECT_EQ(imu_value("consistency"), "active");
+  EXPECT_GT(imu_count("yaw_increments_gyro_total"), gyro_increments_before);
 
   // 5. on_cleanup -> on_configure goes back to unverified and 0.
   ASSERT_EQ(node_->deactivate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
