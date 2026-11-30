@@ -392,3 +392,152 @@ TEST_F(ControllerNodeAvoidWiring, RuntimeSpeedLimitChangesNextPublishedCommand) 
   ASSERT_TRUE(last_status_.has_value());
   EXPECT_NEAR(last_status_->commanded_linear_mps, 0.3, 1e-5);
 }
+
+TEST_F(ControllerNodeLifecycle, ClearMemoryParametersAreReadOnlyWithDefaults) {
+  EXPECT_TRUE(node_->get_parameter("clear_memory_on_stuck").as_bool());
+  EXPECT_DOUBLE_EQ(node_->get_parameter("clear_memory_min_interval_s").as_double(), 30.0);
+  EXPECT_EQ(node_->get_parameter("clear_memory_service").as_string(), "/obstacle_monitor/clear_memory");
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("clear_memory_on_stuck", false)).successful);
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("clear_memory_min_interval_s", 60.0)).successful);
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("clear_memory_service", "/other")).successful);
+}
+
+TEST_F(ControllerNodeLifecycle, ConfigureRejectsInvalidClearMemoryParameters) {
+  for (const auto& invalid : {rclcpp::Parameter("clear_memory_min_interval_s", 0.0),
+                              rclcpp::Parameter("clear_memory_min_interval_s", -1.0),
+                              rclcpp::Parameter("clear_memory_min_interval_s",
+                                                std::numeric_limits<double>::quiet_NaN()),
+                              rclcpp::Parameter("clear_memory_service", "")}) {
+    SCOPED_TRACE(invalid.get_name() + "=" + invalid.value_to_string());
+    node_ = std::make_shared<lightnav_controller::ControllerNode>(rclcpp::NodeOptions().parameter_overrides(
+        {rclcpp::Parameter("max_path_deviation_m", 2.5), invalid}));
+    EXPECT_EQ(node_->configure().label(), "unconfigured");
+  }
+}
+
+namespace {
+
+// Drives the node into STUCK (blocked path and occupied stop zone) with a fake obstacle_monitor
+// clear_memory service on a helper node.
+class ControllerNodeClearMemoryOnStuck : public ::testing::Test {
+ protected:
+  static void SetUpTestSuite() { rclcpp::init(0, nullptr); }
+  static void TearDownTestSuite() { rclcpp::shutdown(); }
+
+  void startNode(bool is_clear_enabled) {
+    node_ = std::make_shared<lightnav_controller::ControllerNode>(rclcpp::NodeOptions().parameter_overrides(
+        {rclcpp::Parameter("max_path_deviation_m", 2.5), rclcpp::Parameter("stuck_timeout_s", 0.3),
+         rclcpp::Parameter("clear_memory_on_stuck", is_clear_enabled)}));
+    ASSERT_EQ(node_->configure().label(), "inactive");
+    ASSERT_EQ(node_->activate().label(), "active");
+    helper_ = std::make_shared<rclcpp::Node>("controller_clear_memory_test_helper");
+    service_ = helper_->create_service<std_srvs::srv::Trigger>(
+        "/obstacle_monitor/clear_memory",
+        [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
+               std::shared_ptr<std_srvs::srv::Trigger::Response> response) {
+          ++service_call_count_;
+          response->success = true;
+          response->message = "cleared 0 remembered cells";
+        });
+    path_publisher_ = helper_->create_publisher<lightnav_msgs::msg::PathWithId>(
+        "/lightnav/path", rclcpp::QoS(1).reliable().transient_local());
+    pose_publisher_ = helper_->create_publisher<geometry_msgs::msg::PoseStamped>(
+        "/lightnav/pose", rclcpp::QoS(10).reliable());
+    status_publisher_ = helper_->create_publisher<lightnav_msgs::msg::ObstacleStatus>(
+        "/lightnav/obstacle_status", rclcpp::QoS(10).reliable());
+    grid_publisher_ = helper_->create_publisher<nav_msgs::msg::OccupancyGrid>(
+        "/lightnav/local_grid", rclcpp::QoS(1).reliable());
+    follow_subscription_ = helper_->create_subscription<lightnav_msgs::msg::FollowStatus>(
+        "/lightnav/follow_status", rclcpp::QoS(10).reliable(),
+        [this](lightnav_msgs::msg::FollowStatus::ConstSharedPtr message) {
+          stuck_status_count_ += message->is_stuck ? 1 : 0;
+        });
+    executor_.add_node(node_->get_node_base_interface());
+    executor_.add_node(helper_);
+    lightnav_msgs::msg::PathWithId path;
+    path.session_id = 1;
+    path.path_id = 1;
+    for (int index = 0; index <= 100; ++index) {
+      geometry_msgs::msg::PoseStamped pose;
+      pose.pose.position.x = 0.1 * index;
+      pose.pose.orientation.w = 1.0;
+      path.path.poses.push_back(pose);
+    }
+    path_publisher_->publish(path);
+  }
+
+  void TearDown() override {
+    if (helper_) { executor_.remove_node(helper_); }
+    if (node_) { executor_.remove_node(node_->get_node_base_interface()); }
+  }
+
+  // The whole grid is occupied ahead of the robot, and the stop zone is reported occupied.
+  void spinStuckFor(std::chrono::milliseconds duration) {
+    nav_msgs::msg::OccupancyGrid grid;
+    grid.header.frame_id = "base_link";
+    grid.info.origin.orientation.w = 1.0;
+    grid.info.width = 80;
+    grid.info.height = 80;
+    grid.info.resolution = 0.1F;
+    grid.info.origin.position.x = -2.0;
+    grid.info.origin.position.y = -4.0;
+    grid.data.assign(80 * 80, 0);
+    for (int row = 0; row < 80; ++row) {
+      for (int column = 25; column < 80; ++column) {  // x >= 0.5
+        grid.data[row * 80 + column] = 100;
+      }
+    }
+    const auto end = std::chrono::steady_clock::now() + duration;
+    while (std::chrono::steady_clock::now() < end) {
+      geometry_msgs::msg::PoseStamped pose;
+      pose.pose.orientation.w = 1.0;
+      pose_publisher_->publish(pose);
+      lightnav_msgs::msg::ObstacleStatus status;
+      status.is_stop_zone_occupied = true;
+      status_publisher_->publish(status);
+      grid_publisher_->publish(grid);
+      executor_.spin_some(std::chrono::milliseconds(20));
+    }
+  }
+
+  std::shared_ptr<lightnav_controller::ControllerNode> node_;
+  std::shared_ptr<rclcpp::Node> helper_;
+  rclcpp::executors::SingleThreadedExecutor executor_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr service_;
+  rclcpp::Publisher<lightnav_msgs::msg::PathWithId>::SharedPtr path_publisher_;
+  rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr pose_publisher_;
+  rclcpp::Publisher<lightnav_msgs::msg::ObstacleStatus>::SharedPtr status_publisher_;
+  rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr grid_publisher_;
+  rclcpp::Subscription<lightnav_msgs::msg::FollowStatus>::SharedPtr follow_subscription_;
+  int service_call_count_{0};
+  int stuck_status_count_{0};
+};
+
+}  // namespace
+
+TEST_F(ControllerNodeClearMemoryOnStuck, StuckRequestsClearOnceInOneEpisode) {
+  startNode(true);
+  captured_logs.clear();
+  const auto previous_handler = rcutils_logging_get_output_handler();
+  rcutils_logging_set_output_handler(captureLog);
+  // Stuck after 0.3 s, then stays stuck for well over a second.
+  spinStuckFor(std::chrono::milliseconds(2000));
+  rcutils_logging_set_output_handler(previous_handler);
+  EXPECT_GT(stuck_status_count_, 10);
+  EXPECT_EQ(service_call_count_, 1);
+  EXPECT_EQ(node_->clearMemoryRequestCount(), 1);
+  EXPECT_TRUE(std::any_of(captured_logs.begin(), captured_logs.end(), [](const auto& line) {
+    return line.find("STUCK: requesting obstacle memory clear") != std::string::npos;
+  }));
+  EXPECT_TRUE(std::any_of(captured_logs.begin(), captured_logs.end(), [](const auto& line) {
+    return line.find("obstacle memory clear succeeded") != std::string::npos;
+  }));
+}
+
+TEST_F(ControllerNodeClearMemoryOnStuck, DisabledNeverRequestsClear) {
+  startNode(false);
+  spinStuckFor(std::chrono::milliseconds(1500));
+  EXPECT_GT(stuck_status_count_, 10);
+  EXPECT_EQ(service_call_count_, 0);
+  EXPECT_EQ(node_->clearMemoryRequestCount(), 0);
+}
