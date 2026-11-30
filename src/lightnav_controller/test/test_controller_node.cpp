@@ -400,6 +400,8 @@ TEST_F(ControllerNodeLifecycle, ClearMemoryParametersAreReadOnlyWithDefaults) {
   EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("clear_memory_on_stuck", false)).successful);
   EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("clear_memory_min_interval_s", 60.0)).successful);
   EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("clear_memory_service", "/other")).successful);
+  EXPECT_DOUBLE_EQ(node_->get_parameter("clear_memory_hold_s").as_double(), 3.0);
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("clear_memory_hold_s", 5.0)).successful);
 }
 
 TEST_F(ControllerNodeLifecycle, ConfigureRejectsInvalidClearMemoryParameters) {
@@ -407,7 +409,10 @@ TEST_F(ControllerNodeLifecycle, ConfigureRejectsInvalidClearMemoryParameters) {
                               rclcpp::Parameter("clear_memory_min_interval_s", -1.0),
                               rclcpp::Parameter("clear_memory_min_interval_s",
                                                 std::numeric_limits<double>::quiet_NaN()),
-                              rclcpp::Parameter("clear_memory_service", "")}) {
+                              rclcpp::Parameter("clear_memory_service", ""),
+                              rclcpp::Parameter("clear_memory_hold_s", 0.0),
+                              rclcpp::Parameter("clear_memory_hold_s",
+                                                std::numeric_limits<double>::infinity())}) {
     SCOPED_TRACE(invalid.get_name() + "=" + invalid.value_to_string());
     node_ = std::make_shared<lightnav_controller::ControllerNode>(rclcpp::NodeOptions().parameter_overrides(
         {rclcpp::Parameter("max_path_deviation_m", 2.5), invalid}));
@@ -427,6 +432,8 @@ class ControllerNodeClearMemoryOnStuck : public ::testing::Test {
   void startNode(bool is_clear_enabled) {
     node_ = std::make_shared<lightnav_controller::ControllerNode>(rclcpp::NodeOptions().parameter_overrides(
         {rclcpp::Parameter("max_path_deviation_m", 2.5), rclcpp::Parameter("stuck_timeout_s", 0.3),
+         rclcpp::Parameter("stuck_rotate_after_s", kRotateAfterSeconds),
+         rclcpp::Parameter("clear_memory_hold_s", 1.0),
          rclcpp::Parameter("clear_memory_on_stuck", is_clear_enabled)}));
     ASSERT_EQ(node_->configure().label(), "inactive");
     ASSERT_EQ(node_->activate().label(), "active");
@@ -436,6 +443,8 @@ class ControllerNodeClearMemoryOnStuck : public ::testing::Test {
         [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
                std::shared_ptr<std_srvs::srv::Trigger::Response> response) {
           ++service_call_count_;
+          // Like obstacle_monitor: the clear makes ObstacleStatus stale and stops the grid.
+          stale_until_ = std::chrono::steady_clock::now() + kClearStaleDuration;
           response->success = true;
           response->message = "cleared 0 remembered cells";
         });
@@ -451,6 +460,11 @@ class ControllerNodeClearMemoryOnStuck : public ::testing::Test {
         "/lightnav/follow_status", rclcpp::QoS(10).reliable(),
         [this](lightnav_msgs::msg::FollowStatus::ConstSharedPtr message) {
           stuck_status_count_ += message->is_stuck ? 1 : 0;
+          const auto received_at = std::chrono::steady_clock::now();
+          if (message->is_stuck && !first_stuck_at_) { first_stuck_at_ = received_at; }
+          if (message->commanded_angular_rps != 0.0F && !first_rotation_at_) {
+            first_rotation_at_ = received_at;
+          }
         });
     executor_.add_node(node_->get_node_base_interface());
     executor_.add_node(helper_);
@@ -492,10 +506,12 @@ class ControllerNodeClearMemoryOnStuck : public ::testing::Test {
       geometry_msgs::msg::PoseStamped pose;
       pose.pose.orientation.w = 1.0;
       pose_publisher_->publish(pose);
+      const bool is_clear_stale = std::chrono::steady_clock::now() < stale_until_;
       lightnav_msgs::msg::ObstacleStatus status;
       status.is_stop_zone_occupied = true;
+      status.is_input_stale = is_clear_stale;
       status_publisher_->publish(status);
-      grid_publisher_->publish(grid);
+      if (!is_clear_stale) { grid_publisher_->publish(grid); }
       executor_.spin_some(std::chrono::milliseconds(20));
     }
   }
@@ -509,8 +525,19 @@ class ControllerNodeClearMemoryOnStuck : public ::testing::Test {
   rclcpp::Publisher<lightnav_msgs::msg::ObstacleStatus>::SharedPtr status_publisher_;
   rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr grid_publisher_;
   rclcpp::Subscription<lightnav_msgs::msg::FollowStatus>::SharedPtr follow_subscription_;
+  // Seconds from the first STUCK status to the first rotating command.
+  double stuckToRotationSeconds() const {
+    if (!first_stuck_at_ || !first_rotation_at_) { return std::numeric_limits<double>::infinity(); }
+    return std::chrono::duration<double>(*first_rotation_at_ - *first_stuck_at_).count();
+  }
+
+  static constexpr double kRotateAfterSeconds = 0.8;
+  static constexpr std::chrono::milliseconds kClearStaleDuration{500};
   int service_call_count_{0};
   int stuck_status_count_{0};
+  std::chrono::steady_clock::time_point stale_until_{};
+  std::optional<std::chrono::steady_clock::time_point> first_stuck_at_;
+  std::optional<std::chrono::steady_clock::time_point> first_rotation_at_;
 };
 
 }  // namespace
@@ -540,4 +567,27 @@ TEST_F(ControllerNodeClearMemoryOnStuck, DisabledNeverRequestsClear) {
   EXPECT_GT(stuck_status_count_, 10);
   EXPECT_EQ(service_call_count_, 0);
   EXPECT_EQ(node_->clearMemoryRequestCount(), 0);
+}
+
+TEST_F(ControllerNodeClearMemoryOnStuck, ClearDoesNotDelayTheStuckRotation) {
+  // Arrange: the clear stales ObstacleStatus for 0.5 s, shorter than stuck_rotate_after_s
+  // (as on the robot: memory_reset_report_s 2 s, stuck_rotate_after_s 2 s).
+  startNode(true);
+  // Act
+  spinStuckFor(std::chrono::milliseconds(3000));
+  // Assert: one clear, and the rotation starts stuck_rotate_after_s after STUCK as without it.
+  // Without the hold the wait would restart after the stale period: about 0.5 + 0.3 + 0.8 s.
+  EXPECT_EQ(service_call_count_, 1);
+  const double delay_s = stuckToRotationSeconds();
+  EXPECT_GE(delay_s, kRotateAfterSeconds - 0.15);
+  EXPECT_LE(delay_s, kRotateAfterSeconds + 0.3);
+}
+
+TEST_F(ControllerNodeClearMemoryOnStuck, ReferenceRotationDelayWithoutClear) {
+  startNode(false);
+  spinStuckFor(std::chrono::milliseconds(3000));
+  EXPECT_EQ(service_call_count_, 0);
+  const double delay_s = stuckToRotationSeconds();
+  EXPECT_GE(delay_s, kRotateAfterSeconds - 0.15);
+  EXPECT_LE(delay_s, kRotateAfterSeconds + 0.3);
 }

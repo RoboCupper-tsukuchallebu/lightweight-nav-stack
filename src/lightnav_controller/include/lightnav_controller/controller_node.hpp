@@ -53,6 +53,8 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
     declare_parameter("clear_memory_on_stuck", true, structural);
     declare_parameter("clear_memory_min_interval_s", 30.0, structural);
     declare_parameter("clear_memory_service", "/obstacle_monitor/clear_memory", structural);
+    // Longer than obstacle_monitor memory_reset_report_s (2 s) plus the grid's return.
+    declare_parameter("clear_memory_hold_s", 3.0, structural);
     declare_parameter("lookahead_m", 1.0);
     declare_parameter("search_window_m", 5.0);
     declare_parameter("v_max", 0.6);
@@ -114,11 +116,13 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
     }
     const double clear_memory_min_interval_s = get_parameter("clear_memory_min_interval_s").as_double();
     const std::string clear_memory_service = get_parameter("clear_memory_service").as_string();
+    clear_memory_hold_s_ = get_parameter("clear_memory_hold_s").as_double();
     if (!std::isfinite(clear_memory_min_interval_s) || clear_memory_min_interval_s <= 0.0 ||
+        !std::isfinite(clear_memory_hold_s_) || clear_memory_hold_s_ <= 0.0 ||
         clear_memory_service.empty()) {
       RCLCPP_ERROR(get_logger(),
-                   "clear_memory_min_interval_s must be finite and positive and "
-                   "clear_memory_service must not be empty");
+                   "clear_memory_min_interval_s and clear_memory_hold_s must be finite and positive "
+                   "and clear_memory_service must not be empty");
       return CallbackReturn::FAILURE;
     }
     const std::vector<std::string> positive_names = {
@@ -281,7 +285,7 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
       const auto& name = parameter.get_name();
       if (name == "use_sim_time" || name == "grid_frame" || name == "control_hz" || name == "arc_markers_rate_hz" ||
           name == "clear_memory_on_stuck" || name == "clear_memory_min_interval_s" ||
-          name == "clear_memory_service") {
+          name == "clear_memory_service" || name == "clear_memory_hold_s") {
         result.reason = name + ": read-only after construction";
         break;
       }
@@ -377,8 +381,9 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
 
   // Sends ~/clear_memory of obstacle_monitor once per STUCK episode (see StuckMemoryClearPolicy).
   // obstacle_monitor then reports obstacle_memory_reset (stale) for memory_reset_report_s, so
-  // the robot stops and decides again on fresh frames.
-  void requestMemoryClearIfStuck(bool is_stuck) {
+  // the robot stops and decides again on fresh frames. The avoid layer keeps its waiting time
+  // through that stale period, so STUCK and its rotation start as they would without the clear.
+  void requestMemoryClearIfStuck(bool is_stuck, double control_time_s) {
     if (!clear_memory_policy_ || !clear_memory_client_) {
       return;
     }
@@ -394,6 +399,7 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
       }
       return;
     }
+    avoid_layer_->holdWaitingUntil(control_time_s + clear_memory_hold_s_);
     ++clear_memory_request_count_;
     RCLCPP_WARN(get_logger(), "STUCK: requesting obstacle memory clear (%s, request %d)",
                 clear_memory_client_->get_service_name(), clear_memory_request_count_);
@@ -547,7 +553,7 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
     status.commanded_angular_rps = static_cast<float>(result.twist.angular_rps);
     status.is_stuck = result.reason == StopReason::kStuck;
     status_publisher_->publish(status);
-    requestMemoryClearIfStuck(status.is_stuck);
+    requestMemoryClearIfStuck(status.is_stuck, stamp.seconds());
   }
 
   const std::map<std::string, bool> safety_names_ = {
@@ -579,6 +585,7 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
   std::optional<StuckMemoryClearPolicy> clear_memory_policy_;
   rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr clear_memory_client_;
   int clear_memory_request_count_{0};
+  double clear_memory_hold_s_{3.0};
   rclcpp_lifecycle::LifecyclePublisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_publisher_;
   rclcpp::TimerBase::SharedPtr timer_;
   rclcpp::Subscription<lightnav_msgs::msg::PathWithId>::SharedPtr path_subscription_;
