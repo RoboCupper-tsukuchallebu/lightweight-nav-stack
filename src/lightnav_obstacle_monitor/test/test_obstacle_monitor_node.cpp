@@ -19,6 +19,7 @@
 #include <rcutils/logging.h>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/point_cloud2_iterator.hpp>
+#include <std_srvs/srv/trigger.hpp>
 #include <tf2_ros/static_transform_broadcaster.h>
 #include <tf2_ros/transform_broadcaster.h>
 
@@ -169,6 +170,41 @@ protected:
     return cloud;
   }
 
+  sensor_msgs::msg::PointCloud2 makeEmptyCloud()
+  {
+    auto cloud = makeObstacleCloud();
+    sensor_msgs::PointCloud2Modifier modifier(cloud);
+    modifier.resize(0);
+    return cloud;
+  }
+
+  // Keeps publishing empty clouds (fresh input, no returns) until the condition holds.
+  bool waitWithEmptyClouds(const std::function<bool()> & condition)
+  {
+    return waitUntil([this, &condition] {
+      pointsPublisher_->publish(makeEmptyCloud());
+      return condition();
+    }, false);
+  }
+
+  void publishEmptyCloudsFor(milliseconds duration)
+  {
+    const auto end = std::chrono::steady_clock::now() + duration;
+    while (std::chrono::steady_clock::now() < end) {
+      pointsPublisher_->publish(makeEmptyCloud());
+      spinFor(milliseconds(50));
+    }
+  }
+
+  void recreateMonitor(const std::vector<rclcpp::Parameter> & overrides)
+  {
+    executor_.remove_node(monitor_->get_node_base_interface());
+    rclcpp::NodeOptions options;
+    options.parameter_overrides(overrides);
+    monitor_ = std::make_shared<ObstacleMonitorNode>(options);
+    executor_.add_node(monitor_->get_node_base_interface());
+  }
+
   bool isStale(const std::string & sourceName) const
   {
     for (const auto & name : lastStatus_.stale_sources) {
@@ -204,7 +240,7 @@ TEST_F(ObstacleMonitorNodeTest, StructuralParametersAreReadOnly)
 TEST_F(ObstacleMonitorNodeTest, MemoryParametersRespectStartupAndAreApplied)
 {
   bringUp();
-  for (const auto & name : {"blind_radius_m", "memory_max_age_s"}) {
+  for (const auto & name : {"blind_radius_m", "memory_max_age_s", "memory_unobserved_max_age_s"}) {
     const double initial = monitor_->get_parameter(name).as_double();
     EXPECT_TRUE(monitor_->set_parameter(rclcpp::Parameter(name, initial + 1.0)).successful);
     EXPECT_FALSE(monitor_->set_parameter(rclcpp::Parameter(name, initial - 0.1)).successful);
@@ -296,7 +332,7 @@ TEST_F(ObstacleMonitorNodeTest, IncreasedMemoryAgeKeepsObservableCell)
 
 TEST_F(ObstacleMonitorNodeTest, InvalidMemoryStartupValuesFailConfigure)
 {
-  for (const auto & name : {"blind_radius_m", "memory_max_age_s"}) {
+  for (const auto & name : {"blind_radius_m", "memory_max_age_s", "memory_unobserved_max_age_s"}) {
     for (double invalid : {-1.0, std::numeric_limits<double>::quiet_NaN(),
         std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()}) {
       rclcpp::NodeOptions options;
@@ -305,10 +341,12 @@ TEST_F(ObstacleMonitorNodeTest, InvalidMemoryStartupValuesFailConfigure)
       EXPECT_EQ(node->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED);
     }
   }
-  rclcpp::NodeOptions options;
-  options.parameter_overrides({{"memory_max_age_s", 0.0}});
-  auto node = std::make_shared<ObstacleMonitorNode>(options);
-  EXPECT_EQ(node->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED);
+  for (const auto & name : {"memory_max_age_s", "memory_unobserved_max_age_s"}) {
+    rclcpp::NodeOptions options;
+    options.parameter_overrides({rclcpp::Parameter(name, 0.0)});
+    auto node = std::make_shared<ObstacleMonitorNode>(options);
+    EXPECT_EQ(node->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED);
+  }
 }
 
 TEST_F(ObstacleMonitorNodeTest, InvalidStepNeighborOverridesFailConfigure)
@@ -689,6 +727,114 @@ TEST_F(ObstacleMonitorNodeTest, TransformJumpIsReported)
   spinFor(milliseconds(100));
   ASSERT_TRUE(waitUntil([this] {return isStale("obstacle_memory_reset");}, true));
   EXPECT_TRUE(lastStatus_.is_input_stale);
+}
+
+TEST_F(ObstacleMonitorNodeTest, UnobservedBlindMemoryExpiresAndIsRecordedAgain)
+{
+  // Arrange: the obstacle at x = 0.55 m is inside the default blind radius (0.6 m).
+  recreateMonitor({{"points_timeout_s", 0.3}, {"clear_hold_s", 0.2}, {"watchdog_hz", 20.0},
+    {"memory_unobserved_max_age_s", 0.5}});
+  bringUp();
+  publishIdentityTransform();
+  ASSERT_TRUE(waitUntil([this] {return lastStatus_.is_stop_zone_occupied;}, true));
+  // Act / Assert: without returns the memory holds the stop for a while, then expires.
+  publishEmptyCloudsFor(milliseconds(200));
+  EXPECT_FALSE(lastStatus_.is_input_stale);
+  EXPECT_TRUE(lastStatus_.is_stop_zone_occupied);
+  ASSERT_TRUE(waitWithEmptyClouds([this] {
+    return !lastStatus_.is_input_stale && !lastStatus_.is_stop_zone_occupied;
+  }));
+  EXPECT_EQ(lastStatus_.stop_zone_cell_count, 0U);
+  // The real obstacle is seen again and stops the robot again.
+  ASSERT_TRUE(waitUntil([this] {return lastStatus_.is_stop_zone_occupied;}, true));
+}
+
+TEST_F(ObstacleMonitorNodeTest, ClearMemoryServiceForgetsBlindObstacleAndReportsReset)
+{
+  // Arrange: remember the obstacle in the blind radius, then stop seeing it.
+  recreateMonitor({{"points_timeout_s", 0.3}, {"clear_hold_s", 0.2}, {"watchdog_hz", 20.0},
+    {"memory_reset_report_s", 0.5}});
+  bringUp();
+  publishIdentityTransform();
+  ASSERT_TRUE(waitUntil([this] {return lastStatus_.is_stop_zone_occupied;}, true));
+  publishEmptyCloudsFor(milliseconds(500));
+  ASSERT_TRUE(lastStatus_.is_stop_zone_occupied);
+  auto client = helper_->create_client<std_srvs::srv::Trigger>("/obstacle_monitor/clear_memory");
+  ASSERT_TRUE(waitUntil([&client] {return client->service_is_ready();}, false));
+  // Act
+  auto future = client->async_send_request(std::make_shared<std_srvs::srv::Trigger::Request>());
+  ASSERT_TRUE(waitUntil([&future] {
+    return future.wait_for(milliseconds(0)) == std::future_status::ready;
+  }, false));
+  const auto response = future.get();
+  // Assert: success, a stale report like a TF jump, then the zone clears with fresh input.
+  EXPECT_TRUE(response->success);
+  EXPECT_NE(response->message.find("cleared"), std::string::npos);
+  ASSERT_TRUE(waitWithEmptyClouds([this] {return isStale("obstacle_memory_reset");}));
+  EXPECT_TRUE(lastStatus_.is_input_stale);
+  ASSERT_TRUE(waitWithEmptyClouds([this] {
+    return !lastStatus_.is_input_stale && !lastStatus_.is_stop_zone_occupied;
+  }));
+  EXPECT_EQ(lastStatus_.stop_zone_cell_count, 0U);
+}
+
+TEST_F(ObstacleMonitorNodeTest, ClearMemoryServiceExistsOnlyWhileConfigured)
+{
+  auto client = helper_->create_client<std_srvs::srv::Trigger>("/obstacle_monitor/clear_memory");
+  spinFor(milliseconds(300));
+  EXPECT_FALSE(client->service_is_ready());
+  ASSERT_EQ(monitor_->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  EXPECT_TRUE(waitUntil([&client] {return client->service_is_ready();}, false));
+  ASSERT_EQ(monitor_->cleanup().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED);
+  EXPECT_TRUE(waitUntil([&client] {return !client->service_is_ready();}, false));
+}
+
+TEST_F(ObstacleMonitorNodeTest, BodyBoxDropsOwnPointsFromStopZoneAndGrid)
+{
+  // Arrange: the obstacle columns at x = 0.55 m fall inside the body box.
+  recreateMonitor({{"points_timeout_s", 0.3}, {"clear_hold_s", 0.2}, {"watchdog_hz", 20.0},
+    {"body_box_enabled", true}, {"body_box_min_x_m", -0.3}, {"body_box_max_x_m", 0.6},
+    {"body_box_min_y_m", -0.3}, {"body_box_max_y_m", 0.3}, {"body_box_min_z_m", -0.1},
+    {"body_box_max_z_m", 1.0}});
+  bringUp();
+  publishIdentityTransform();
+  // Act
+  ASSERT_TRUE(waitUntil([this] {return gridCount_ >= 5 && !lastStatus_.is_input_stale;}, true));
+  // Assert
+  EXPECT_FALSE(lastStatus_.is_stop_zone_occupied);
+  EXPECT_EQ(lastStatus_.stop_zone_cell_count, 0U);
+  EXPECT_TRUE(std::none_of(lastGrid_.data.begin(), lastGrid_.data.end(),
+    [](auto value) {return value > 0;}));
+}
+
+TEST_F(ObstacleMonitorNodeTest, BodyBoxParametersAreReadOnlyAndValidated)
+{
+  for (const auto & name : {"body_box_enabled", "body_box_min_x_m", "body_box_max_x_m",
+      "body_box_min_y_m", "body_box_max_y_m", "body_box_min_z_m", "body_box_max_z_m"})
+  {
+    EXPECT_TRUE(monitor_->describe_parameter(name).read_only) << name;
+  }
+  EXPECT_FALSE(monitor_->get_parameter("body_box_enabled").as_bool());
+  EXPECT_FALSE(monitor_->set_parameter(rclcpp::Parameter("body_box_max_x_m", 1.0)).successful);
+  const std::vector<rclcpp::Parameter> validBox = {{"body_box_enabled", true},
+    {"body_box_min_x_m", -0.3}, {"body_box_max_x_m", 0.3}, {"body_box_min_y_m", -0.2},
+    {"body_box_max_y_m", 0.2}, {"body_box_min_z_m", 0.0}, {"body_box_max_z_m", 0.8}};
+  // Enabled with the zero defaults (an empty box) is rejected.
+  for (const auto & overrides : std::vector<std::vector<rclcpp::Parameter>>{
+      {{"body_box_enabled", true}},
+      {validBox[0], validBox[1], {"body_box_max_x_m", -0.3}, validBox[3], validBox[4], validBox[5], validBox[6]},
+      {validBox[0], validBox[1], validBox[2], validBox[3], validBox[4],
+        {"body_box_min_z_m", std::numeric_limits<double>::quiet_NaN()}, validBox[6]}})
+  {
+    rclcpp::NodeOptions options;
+    options.parameter_overrides(overrides);
+    auto node = std::make_shared<ObstacleMonitorNode>(options);
+    EXPECT_EQ(node->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED);
+  }
+  rclcpp::NodeOptions options;
+  options.parameter_overrides(validBox);
+  auto node = std::make_shared<ObstacleMonitorNode>(options);
+  EXPECT_EQ(node->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
 }
 
 TEST_F(ObstacleMonitorNodeTest, ShutdownFromActiveStopsPublishing)
