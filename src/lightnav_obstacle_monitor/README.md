@@ -76,6 +76,8 @@ LiDAR 高さ 0.7 m、80×80 セル、`step_neighbor_radius_m = 0.5`。ctest の�
 
 `body_box_enabled` が真のとき、`base_frame` での箱（境界を含む）の中にある 3D 点と 2D スキャンの点を、占有・地面のどちらの判定にも使わない（自車の点群対策）。既定は無効。箱を広げると本物の障害物を隠す方向に働き、保守方向を決められないので、すべて read_only。有効なのに各軸で min < max（有限値）でなければ configure で拒否する。
 
+**LiDAR ドライバの `min_range` を下げたら、この箱を設定すること。** 今のドライバ（tsukuchalle_drivers）は `min_range` 0.9 m なので、LiDAR から 0.9 m 以内にある車体からは点が来ず、箱は無くてよい。`min_range` を 0.1 m などに下げると車体自身の点が入り、車体の位置が常に占有になって stop zone が立ち続ける。そのときは `base_frame` 基準の車体寸法で `body_box_*` を robot.yaml に入れて有効にする。寸法は未定なので、既定は無効のままにしている。
+
 | パラメータ | 既定値 | 意味 |
 |---|---|---|
 | `body_box_enabled` | false | 車体の箱で点を除くか |
