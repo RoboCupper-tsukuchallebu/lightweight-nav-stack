@@ -17,6 +17,22 @@ multiple Compose projects, so the script checks `docker ps`, image names and Com
 before invoking `fastdds shm clean`. It conservatively refuses cleanup if any Compose container is running. Stop ROS
 processes outside containers too, and do not start ROS during cleanup.
 
+## Outdoors (user decision 2026-11-30)
+
+`config/robot.yaml` is the setting used for the outdoor mapping and the waypoint runs on 2026-11-30 (X13).
+
+- GNSS: `gps_topic: /gnss/merged`, which the `gnss_merge` service publishes from `config/gnss_merge_relay.py`: RTK
+  (`/rtk/fix_all`, Float/Fix) while it arrives, the receiver's single point (`/fix_all`) when no Float/Fix came for 3 s.
+  Start it once with `docker compose up -d gnss_merge` (`restart: unless-stopped`; it publishes no `/cmd_vel`).
+  Weights `gps_std_m_by_status: [15.0, 1.0, 0.3]` (single very weak), GNSS height ignored.
+- Obstacle memory: `memory_frame: map`, `memory_max_age_s: 5`, `blind_radius_m: 0`, `memory_max_range_m: 0.1`.
+  The last one turns the memory practically off: cells in the blind spot (about 1.1 m around the body) were never
+  cleared and the robot spun in place (STUCK).
+- `config/localization_outdoor_nognss.yaml` is `robot.yaml` without GNSS, for localizing on a map whose GNSS fit is
+  poor: `LIGHTNAV_LOCALIZATION_PARAMS=/config/localization_outdoor_nognss.yaml docker compose up -d localization`, then
+  `set_initial_pose` with x, y, **z** and yaw of the start pose on the map (with z 0 the yaw match found no inliers).
+  Keep its values in step with `robot.yaml`.
+
 ## Indoors, without GNSS (Issue #43 section 12)
 
 `config/localization_indoor.yaml` is the params file of `localization_node` for a room: it listens to no GNSS topic, so
