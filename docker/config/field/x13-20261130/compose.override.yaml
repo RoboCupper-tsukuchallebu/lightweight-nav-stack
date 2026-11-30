@@ -1,0 +1,27 @@
+services:
+  nav:
+    pid: host
+    volumes:
+      - /home/nyanziba/dds/fastdds_udp_only.xml:/fastdds_profiles.xml:ro
+  localization:
+    pid: host
+    volumes:
+      - /home/nyanziba/dds/fastdds_udp_only.xml:/fastdds_profiles.xml:ro
+      - ./config/localization_outdoor_nognss.yaml:/config/localization_outdoor_nognss.yaml:ro
+  # Robot-local (2026-11-30): /gnss/merged = RTK (/rtk/fix_all, Float/Fix) while it is there, else single point (/fix_all).
+  # Script: config/gnss_merge_relay.py (from ~/orchestration/results/20261129_x13-outdoor-rtk/tools on the Mac).
+  # Used by robot.yaml gps_topic. Start: docker compose up -d gnss_merge
+  gnss_merge:
+    image: lightnav:latest
+    network_mode: host
+    ipc: host
+    pid: host
+    init: true
+    restart: unless-stopped
+    user: "${TSUKUCHALLE_UID}:${TSUKUCHALLE_GID}"
+    environment:
+      TSUKUCHALLE_UID: "${TSUKUCHALLE_UID}"
+    command: [python3, /config/gnss_merge_relay.py, --ros-args, -p, blend_seconds:=0.0]
+    volumes:
+      - /home/nyanziba/dds/fastdds_udp_only.xml:/fastdds_profiles.xml:ro
+      - ./config/gnss_merge_relay.py:/config/gnss_merge_relay.py:ro
