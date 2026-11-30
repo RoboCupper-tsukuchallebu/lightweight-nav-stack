@@ -337,7 +337,6 @@ std::optional<BodyBox> ObstacleMonitorNode::readBodyBox() const
     get_parameter("body_box_max_x_m").as_double(), get_parameter("body_box_min_y_m").as_double(),
     get_parameter("body_box_max_y_m").as_double(), get_parameter("body_box_min_z_m").as_double(),
     get_parameter("body_box_max_z_m").as_double()};
-  // Written so that NaN also fails the comparison.
   const auto isValidRange = [](double minimum, double maximum) {
       return std::isfinite(minimum) && std::isfinite(maximum) && minimum < maximum;
     };
