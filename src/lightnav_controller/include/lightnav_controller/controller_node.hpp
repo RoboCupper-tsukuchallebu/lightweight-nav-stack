@@ -65,6 +65,8 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
     declare_parameter("arc_candidate_count", 15);
     declare_parameter("arc_length_m", 2.0);
     declare_parameter("arc_step_m", 0.1);
+    declare_parameter("arc_second_segment_enabled", false);
+    declare_parameter("arc_second_segment_length_m", 0.4);
     declare_parameter("max_path_deviation_m", std::numeric_limits<double>::quiet_NaN());
     declare_parameter("w_path", 1.0);
     declare_parameter("w_heading", 0.5);
@@ -147,6 +149,16 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
     }
     avoid_parameters.arc_length_m = get_parameter("arc_length_m").as_double();
     avoid_parameters.arc_step_m = get_parameter("arc_step_m").as_double();
+    avoid_parameters.arc_second_segment_enabled = get_parameter("arc_second_segment_enabled").as_bool();
+    avoid_parameters.arc_second_segment_length_m = get_parameter("arc_second_segment_length_m").as_double();
+    if (avoid_parameters.arc_second_segment_enabled &&
+        !(std::isfinite(avoid_parameters.arc_second_segment_length_m) &&
+          avoid_parameters.arc_second_segment_length_m > 0.0 &&
+          avoid_parameters.arc_second_segment_length_m < avoid_parameters.arc_length_m)) {
+      RCLCPP_ERROR(get_logger(),
+                   "parameter arc_second_segment_length_m must be positive and less than arc_length_m");
+      return CallbackReturn::FAILURE;
+    }
     avoid_parameters.max_path_deviation_m = max_path_deviation_m;
     avoid_parameters.w_path = get_parameter("w_path").as_double();
     avoid_parameters.w_heading = get_parameter("w_heading").as_double();
@@ -255,7 +267,8 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
     Values changes;
     for (const auto& parameter : parameters) {
       const auto& name = parameter.get_name();
-      if (name == "use_sim_time" || name == "grid_frame" || name == "control_hz" || name == "arc_markers_rate_hz") {
+      if (name == "use_sim_time" || name == "grid_frame" || name == "control_hz" || name == "arc_markers_rate_hz" ||
+          name == "arc_second_segment_enabled" || name == "arc_second_segment_length_m") {
         result.reason = name + ": read-only after construction";
         break;
       }
@@ -307,6 +320,8 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
       avoid.arc_candidate_count = static_cast<int>(get_parameter("arc_candidate_count").as_int());
       avoid.arc_length_m = get_parameter("arc_length_m").as_double();
       avoid.arc_step_m = get_parameter("arc_step_m").as_double();
+      avoid.arc_second_segment_enabled = get_parameter("arc_second_segment_enabled").as_bool();
+      avoid.arc_second_segment_length_m = get_parameter("arc_second_segment_length_m").as_double();
       avoid.max_path_deviation_m = get_parameter("max_path_deviation_m").as_double();
       avoid.w_path = get_parameter("w_path").as_double();
       avoid.w_heading = get_parameter("w_heading").as_double();
