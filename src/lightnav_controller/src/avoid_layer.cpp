@@ -15,9 +15,38 @@ Point2D arcPointInBody(double curvature_per_m, double arc_length_m) {
                  (1.0 - std::cos(curvature_per_m * arc_length_m)) / curvature_per_m};
 }
 
+Point2D candidatePointInBody(const ArcCandidate& candidate, double travelled_m) {
+  if (!candidate.has_second_segment || travelled_m <= candidate.first_segment_length_m) {
+    return arcPointInBody(candidate.curvature_per_m, travelled_m);
+  }
+  const Point2D first_end =
+      arcPointInBody(candidate.curvature_per_m, candidate.first_segment_length_m);
+  const double first_end_yaw_rad = candidate.curvature_per_m * candidate.first_segment_length_m;
+  const Point2D second = arcPointInBody(candidate.second_curvature_per_m,
+                                        travelled_m - candidate.first_segment_length_m);
+  return Point2D{first_end.x_m + std::cos(first_end_yaw_rad) * second.x_m -
+                     std::sin(first_end_yaw_rad) * second.y_m,
+                 first_end.y_m + std::sin(first_end_yaw_rad) * second.x_m +
+                     std::cos(first_end_yaw_rad) * second.y_m};
+}
+
+double candidateLengthM(const ArcCandidate& candidate, double single_arc_length_m) {
+  return candidate.has_second_segment
+             ? candidate.first_segment_length_m + candidate.second_segment_length_m
+             : single_arc_length_m;
+}
+
+bool isSameCandidate(const ArcCandidate& first, const ArcCandidate& second) {
+  return first.has_second_segment == second.has_second_segment &&
+         first.curvature_per_m == second.curvature_per_m &&
+         (!first.has_second_segment ||
+          first.second_curvature_per_m == second.second_curvature_per_m);
+}
+
 namespace {
 
 constexpr std::int8_t kOccupiedThreshold = 50;
+constexpr double kStraightCurvatureThreshold = 1e-6;
 
 double distanceBetween(const Point2D& first, const Point2D& second) {
   return std::hypot(first.x_m - second.x_m, first.y_m - second.y_m);
@@ -124,6 +153,81 @@ bool LocalGrid::isOccupiedInBody(double body_x_m, double body_y_m) const {
   return cell_index < cells.size() && cells[cell_index] >= kOccupiedThreshold;
 }
 
+namespace {
+
+// Same rule for every sample of every candidate: occupied cell or too far from
+// the path. Returns nullptr when all samples pass.
+const char* findRejectionReason(const LocalGrid& grid, const Pose2D& pose,
+                                const std::vector<Point2D>& path_points, std::size_t first_index,
+                                std::size_t last_index, const AvoidParameters& parameters,
+                                const ArcCandidate& candidate) {
+  const double length_m = candidateLengthM(candidate, parameters.arc_length_m);
+  for (double travelled_m = parameters.arc_step_m; travelled_m <= length_m + 1e-9;
+       travelled_m += parameters.arc_step_m) {
+    const Point2D sample = candidatePointInBody(candidate, travelled_m);
+    if (grid.isOccupiedInBody(sample.x_m, sample.y_m)) {
+      return "collision";
+    }
+    if (distanceToPath(toWorld(pose, sample), path_points, first_index, last_index) >
+        parameters.max_path_deviation_m) {
+      return "deviation";
+    }
+  }
+  return nullptr;
+}
+
+double scoreCandidate(const Pose2D& pose, const std::vector<Point2D>& path_points,
+                      std::size_t first_index, std::size_t last_index, const Point2D& target,
+                      double previous_curvature_per_m, const AvoidParameters& parameters,
+                      const ArcCandidate& candidate) {
+  const double length_m = candidateLengthM(candidate, parameters.arc_length_m);
+  const Point2D end_world = toWorld(pose, candidatePointInBody(candidate, length_m));
+  const double deviation_m = distanceToPath(end_world, path_points, first_index, last_index);
+  const double turned_rad =
+      candidate.has_second_segment
+          ? candidate.curvature_per_m * candidate.first_segment_length_m +
+                candidate.second_curvature_per_m * candidate.second_segment_length_m
+          : candidate.curvature_per_m * length_m;
+  const double end_yaw_rad = pose.yaw_rad + turned_rad;
+  const double bearing_rad = std::atan2(target.y_m - end_world.y_m, target.x_m - end_world.x_m);
+  return parameters.w_path * deviation_m +
+         parameters.w_heading * std::fabs(wrapAngle(bearing_rad - end_yaw_rad)) +
+         parameters.w_smooth * std::fabs(candidate.curvature_per_m - previous_curvature_per_m);
+}
+
+bool canUseSecondSegment(const AvoidParameters& parameters) {
+  return parameters.arc_second_segment_enabled &&
+         std::isfinite(parameters.arc_second_segment_length_m) &&
+         parameters.arc_second_segment_length_m > 0.0 &&
+         parameters.arc_second_segment_length_m < parameters.arc_length_m;
+}
+
+// Straight and opposite-curvature second segments for every curved single arc;
+// a straight single arc has nothing new to add.
+std::vector<ArcCandidate> makeSecondSegmentCandidates(const std::vector<ArcCandidate>& singles,
+                                                      const AvoidParameters& parameters) {
+  std::vector<ArcCandidate> compounds;
+  compounds.reserve(2 * singles.size());
+  for (const ArcCandidate& single : singles) {
+    if (std::fabs(single.curvature_per_m) < kStraightCurvatureThreshold) {
+      continue;
+    }
+    for (const double second_curvature_per_m : {0.0, -single.curvature_per_m}) {
+      ArcCandidate compound;
+      compound.curvature_per_m = single.curvature_per_m;
+      compound.has_second_segment = true;
+      compound.first_segment_length_m =
+          parameters.arc_length_m - parameters.arc_second_segment_length_m;
+      compound.second_curvature_per_m = second_curvature_per_m;
+      compound.second_segment_length_m = parameters.arc_second_segment_length_m;
+      compounds.push_back(compound);
+    }
+  }
+  return compounds;
+}
+
+}  // namespace
+
 std::vector<ArcCandidate> evaluateArcCandidates(const LocalGrid& grid, const Pose2D& pose,
                                                 const std::vector<Point2D>& path_points,
                                                 std::size_t closest_index,
@@ -150,49 +254,38 @@ std::vector<ArcCandidate> evaluateArcCandidates(const LocalGrid& grid, const Pos
                                    static_cast<double>(parameters.arc_candidate_count - 1);
     ArcCandidate candidate;
     candidate.curvature_per_m = -curvature_limit + 2.0 * curvature_limit * ratio;
-
-    candidate.is_feasible = true;
-    for (double travelled_m = parameters.arc_step_m;
-         travelled_m <= parameters.arc_length_m + 1e-9; travelled_m += parameters.arc_step_m) {
-      const Point2D sample = arcPointInBody(candidate.curvature_per_m, travelled_m);
-      if (grid.isOccupiedInBody(sample.x_m, sample.y_m)) {
-        candidate.is_feasible = false;
-        candidate.rejection_reason = "collision";
-        break;
-      }
-      if (distanceToPath(toWorld(pose, sample), path_points, first_index, last_index) >
-          parameters.max_path_deviation_m) {
-        candidate.is_feasible = false;
-        candidate.rejection_reason = "deviation";
-        break;
-      }
-    }
-    if (candidate.is_feasible) {
-      const Point2D end_world =
-          toWorld(pose, arcPointInBody(candidate.curvature_per_m, parameters.arc_length_m));
-      const double deviation_m = distanceToPath(end_world, path_points, first_index, last_index);
-      {
-        const double end_yaw_rad = pose.yaw_rad + candidate.curvature_per_m * parameters.arc_length_m;
-        const double bearing_rad = std::atan2(target.y_m - end_world.y_m, target.x_m - end_world.x_m);
-        candidate.score = parameters.w_path * deviation_m +
-                          parameters.w_heading * std::fabs(wrapAngle(bearing_rad - end_yaw_rad)) +
-                          parameters.w_smooth *
-                              std::fabs(candidate.curvature_per_m - previous_curvature_per_m);
-      }
-    }
     candidates.push_back(candidate);
+  }
+  if (canUseSecondSegment(parameters)) {
+    const std::vector<ArcCandidate> compounds = makeSecondSegmentCandidates(candidates, parameters);
+    candidates.insert(candidates.end(), compounds.begin(), compounds.end());
+  }
+
+  for (ArcCandidate& candidate : candidates) {
+    const char* rejection_reason = findRejectionReason(grid, pose, path_points, first_index,
+                                                       last_index, parameters, candidate);
+    candidate.is_feasible = rejection_reason == nullptr;
+    if (!candidate.is_feasible) {
+      candidate.rejection_reason = rejection_reason;
+      continue;
+    }
+    candidate.score = scoreCandidate(pose, path_points, first_index, last_index, target,
+                                     previous_curvature_per_m, parameters, candidate);
   }
   return candidates;
 }
 
 std::optional<ArcCandidate> selectBestCandidate(const std::vector<ArcCandidate>& candidates) {
-  std::optional<ArcCandidate> best;
+  std::optional<ArcCandidate> best_single;
+  std::optional<ArcCandidate> best_second_segment;
   for (const ArcCandidate& candidate : candidates) {
+    std::optional<ArcCandidate>& best =
+        candidate.has_second_segment ? best_second_segment : best_single;
     if (candidate.is_feasible && (!best.has_value() || candidate.score < best->score)) {
       best = candidate;
     }
   }
-  return best;
+  return best_single.has_value() ? best_single : best_second_segment;
 }
 
 bool ArcAvoidLayer::isPathEndOccupied(const LocalGrid& grid, const AvoidContext& context) const {

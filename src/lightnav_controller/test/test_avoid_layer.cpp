@@ -574,6 +574,45 @@ void runClearInterruption(ArcAvoidLayer& layer, const std::vector<Point2D>& path
     stale.is_obstacle_status_fresh = false;
     layer.compute(stale);
   }
+
+void occupyCellAt(LocalGrid& grid, const Point2D& sample) {
+  const auto column = static_cast<std::size_t>(std::floor((sample.x_m - grid.origin_x_m) / grid.resolution_m));
+  const auto row = static_cast<std::size_t>(std::floor((sample.y_m - grid.origin_y_m) / grid.resolution_m));
+  grid.cells[row * grid.width_cells + column] = 100;
+}
+
+// Blocks every single arc after its first 0.4 m, except where the compound
+// candidate (strongest left arc for 0.4 m, then straight) passes.
+LocalGrid makeGridBlockingEverySingleArcButOneTwoSegmentCandidate(const AvoidParameters& parameters) {
+  LocalGrid grid = makeEmptyGrid();
+  ArcCandidate corridor;
+  corridor.curvature_per_m = parameters.w_max_rps / parameters.v_avoid_mps;
+  corridor.has_second_segment = true;
+  corridor.first_segment_length_m = 0.4;
+  corridor.second_segment_length_m = 0.4;
+  const double curvature_limit = parameters.w_max_rps / parameters.v_avoid_mps;
+  for (int index = 0; index < parameters.arc_candidate_count; ++index) {
+    ArcCandidate single;
+    single.curvature_per_m = -curvature_limit + 2.0 * curvature_limit * index / (parameters.arc_candidate_count - 1);
+    for (double travelled_m = 0.5; travelled_m <= 0.8 + 1e-9; travelled_m += 0.1) {
+      occupyCellAt(grid, candidatePointInBody(single, travelled_m));
+    }
+  }
+  for (double travelled_m = 0.1; travelled_m <= 0.8 + 1e-9; travelled_m += 0.1) {
+    const Point2D sample = candidatePointInBody(corridor, travelled_m);
+    const auto column = static_cast<std::size_t>(std::floor((sample.x_m - grid.origin_x_m) / grid.resolution_m));
+    const auto row = static_cast<std::size_t>(std::floor((sample.y_m - grid.origin_y_m) / grid.resolution_m));
+    grid.cells[row * grid.width_cells + column] = 0;
+  }
+  return grid;
+}
+
+AvoidParameters makeShortArcParameters(bool is_second_segment_enabled) {
+  AvoidParameters parameters = makeAvoidParameters();
+  parameters.arc_length_m = 0.8;
+  parameters.arc_second_segment_enabled = is_second_segment_enabled;
+  parameters.arc_second_segment_length_m = 0.4;
+  return parameters;
 }
 
 }  // namespace
@@ -643,4 +682,87 @@ TEST(ArcAvoidLayer, HoldWithoutWaitDoesNothing) {
   layer.holdWaitingUntil(100.0);
   layer.compute(makeContext(path, &wall, 50.0));
   EXPECT_EQ(layer.compute(makeContext(path, &wall, 59.9)).reason, StopReason::kBlocked);
+
+TEST(TwoSegmentCandidates, DisabledKeepsOnlySingleArcsAndNoneIsFeasibleWhenAllAreBlocked) {
+  const auto parameters = makeShortArcParameters(false);
+  const auto grid = makeGridBlockingEverySingleArcButOneTwoSegmentCandidate(parameters);
+  const auto candidates = evaluateArcCandidates(grid, kOrigin, makeStraightPath(), 0, 0.0, parameters);
+  ASSERT_EQ(candidates.size(), 15u);
+  EXPECT_FALSE(selectBestCandidate(candidates).has_value());
+}
+
+TEST(TwoSegmentCandidates, EnabledFindsTheCompoundCandidateWhenEverySingleArcIsBlocked) {
+  const auto parameters = makeShortArcParameters(true);
+  const auto grid = makeGridBlockingEverySingleArcButOneTwoSegmentCandidate(parameters);
+  const auto candidates = evaluateArcCandidates(grid, kOrigin, makeStraightPath(), 0, 0.0, parameters);
+  ASSERT_EQ(candidates.size(), 15u + 2u * 14u);
+  for (std::size_t index = 0; index < 15; ++index) {
+    EXPECT_FALSE(candidates[index].has_second_segment);
+    EXPECT_FALSE(candidates[index].is_feasible) << index;
+  }
+  const auto best = selectBestCandidate(candidates);
+  ASSERT_TRUE(best.has_value());
+  EXPECT_TRUE(best->has_second_segment);
+  EXPECT_NEAR(best->curvature_per_m, 1.6, 1e-9);
+  EXPECT_NEAR(best->second_curvature_per_m, 0.0, 1e-9);
+}
+
+TEST(TwoSegmentCandidates, SingleArcWinsWhenOneIsFeasible) {
+  const auto parameters = makeShortArcParameters(true);
+  const auto candidates = evaluateArcCandidates(makeEmptyGrid(), kOrigin, makeStraightPath(), 0, 0.0, parameters);
+  const auto best = selectBestCandidate(candidates);
+  ASSERT_TRUE(best.has_value());
+  EXPECT_FALSE(best->has_second_segment);
+}
+
+TEST(TwoSegmentCandidates, InvalidSecondSegmentLengthAddsNoCandidates) {
+  auto parameters = makeShortArcParameters(true);
+  parameters.arc_second_segment_length_m = 0.8;  // not shorter than arc_length_m
+  EXPECT_EQ(evaluateArcCandidates(makeEmptyGrid(), kOrigin, makeStraightPath(), 0, 0.0, parameters).size(), 15u);
+}
+
+TEST(TwoSegmentCandidates, CompoundPointsContinueFromTheFirstSegmentEnd) {
+  ArcCandidate candidate;
+  candidate.curvature_per_m = 1.0;
+  candidate.has_second_segment = true;
+  candidate.first_segment_length_m = 0.5;
+  candidate.second_curvature_per_m = -1.0;
+  candidate.second_segment_length_m = 0.5;
+  const Point2D first_end = candidatePointInBody(candidate, 0.5);
+  EXPECT_NEAR(first_end.x_m, arcPointInBody(1.0, 0.5).x_m, 1e-9);
+  const Point2D end = candidatePointInBody(candidate, 1.0);
+  // Opposite curvature of the same length restores the heading: the end point
+  // lies on the mirrored S curve, 2 * first_end in x only for the symmetric case.
+  EXPECT_NEAR(end.x_m, 2.0 * first_end.x_m, 1e-9);
+  EXPECT_NEAR(end.y_m, 2.0 * first_end.y_m, 1e-9);
+}
+
+TEST(ArcAvoidLayer, TwoSegmentCandidateCommandsTheFirstSegmentCurvatureAtAvoidSpeed) {
+  const auto parameters = makeShortArcParameters(true);
+  const auto grid = makeGridBlockingEverySingleArcButOneTwoSegmentCandidate(parameters);
+  LocalGrid blocked = grid;
+  fillRectangle(blocked, 1.0, 1.4, -0.3, 0.3);  // makes the path-trigger fire
+  ArcAvoidLayer layer{parameters};
+  const auto output = layer.compute(makeContext(makeStraightPath(), &blocked, 0.0));
+  ASSERT_TRUE(output.is_asserted);
+  ASSERT_TRUE(layer.selectedCandidate().has_value());
+  EXPECT_TRUE(layer.selectedCandidate()->has_second_segment);
+  EXPECT_EQ(output.reason, StopReason::kOk);
+  EXPECT_NEAR(output.twist.linear_mps, parameters.v_avoid_mps, 1e-9);
+  EXPECT_NEAR(output.twist.angular_rps, parameters.v_avoid_mps * layer.selectedCandidate()->curvature_per_m, 1e-9);
+}
+
+TEST(TwoSegmentCandidates, CycleWithSecondSegmentsOnEightyByEightyGridIsFast) {
+  const auto parameters = makeShortArcParameters(true);
+  const auto grid = makeGridBlockingEverySingleArcButOneTwoSegmentCandidate(parameters);
+  const auto path = makeStraightPath();
+  const int iterations = 1000;
+  const auto start = std::chrono::steady_clock::now();
+  std::size_t sink = 0;
+  for (int iteration = 0; iteration < iterations; ++iteration) {
+    sink += evaluateArcCandidates(grid, kOrigin, path, 0, 0.0, parameters).size();
+  }
+  const double mean_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() / iterations;
+  std::cout << "two-segment evaluate mean_ms=" << mean_ms << " sink=" << sink << std::endl;
+  EXPECT_LT(mean_ms, 10.0);
 }

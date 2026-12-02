@@ -50,25 +50,27 @@ inline visualization_msgs::msg::MarkerArray makeArcMarkers(
     Marker marker;
     marker.header = clear.header;
     marker.lifetime = clear.lifetime;
-    marker.ns = candidate.is_feasible ? "feasible" : candidate.rejection_reason;
+    const std::string base_namespace = candidate.is_feasible ? "feasible" : candidate.rejection_reason;
+    marker.ns = candidate.has_second_segment ? base_namespace + "_two_segment" : base_namespace;
     marker.id = static_cast<int>(index);
     marker.type = Marker::LINE_STRIP;
     marker.action = Marker::ADD;
     marker.pose.orientation.w = 1.0;
-    marker.scale.x = selected && candidate.is_feasible &&
-                     candidate.curvature_per_m == selected->curvature_per_m ? 0.08 : 0.025;
+    marker.scale.x = selected && candidate.is_feasible && isSameCandidate(candidate, *selected)
+                         ? 0.08 : 0.025;
     marker.color.a = 1.0;
     marker.color.g = candidate.is_feasible ? 1.0 : 0.0;
     marker.color.r = candidate.is_feasible ? 0.0 : 1.0;
-    for (double distance = 0.0; distance < length_m; distance += step_m) {
+    const double candidate_length_m = candidateLengthM(candidate, length_m);
+    for (double distance = 0.0; distance < candidate_length_m; distance += step_m) {
       geometry_msgs::msg::Point point;
-      const auto sample = arcPointInBody(candidate.curvature_per_m, distance);
+      const auto sample = candidatePointInBody(candidate, distance);
       point.x = sample.x_m;
       point.y = sample.y_m;
       marker.points.push_back(point);
     }
     geometry_msgs::msg::Point end;
-    const auto sample = arcPointInBody(candidate.curvature_per_m, length_m);
+    const auto sample = candidatePointInBody(candidate, candidate_length_m);
     end.x = sample.x_m;
     end.y = sample.y_m;
     marker.points.push_back(end);

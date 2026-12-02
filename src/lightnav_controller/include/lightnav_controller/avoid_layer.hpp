@@ -44,6 +44,13 @@ struct AvoidParameters {
   double w_rotate_rps{0.3};
   double goal_tolerance_m{0.3};
   double k_end_per_s{0.5};
+  // Two-segment candidates (read-only after construction). When enabled and no
+  // single arc is feasible, candidates whose first segment is the arc prefix of
+  // length arc_length_m - arc_second_segment_length_m and whose second segment
+  // is straight or has the opposite curvature are tried. The total length stays
+  // arc_length_m. Requires 0 < arc_second_segment_length_m < arc_length_m.
+  bool arc_second_segment_enabled{false};
+  double arc_second_segment_length_m{0.4};
 };
 
 struct ArcCandidate {
@@ -51,12 +58,29 @@ struct ArcCandidate {
   bool is_feasible{false};
   double score{0.0};
   const char* rejection_reason{""};
+  // Two-segment candidate: curvature_per_m applies for first_segment_length_m,
+  // then second_curvature_per_m for second_segment_length_m. The command always
+  // uses the first curvature. Single arcs keep has_second_segment false.
+  bool has_second_segment{false};
+  double first_segment_length_m{0.0};
+  double second_curvature_per_m{0.0};
+  double second_segment_length_m{0.0};
 };
 
 // Position on an arc in the robot body frame.
 Point2D arcPointInBody(double curvature_per_m, double arc_length_m);
 
-// Pure function: scores every candidate arc. Infeasible when a sample hits an
+// Position travelled_m along the candidate (single arc or two segments).
+Point2D candidatePointInBody(const ArcCandidate& candidate, double travelled_m);
+
+// Length of the candidate; single arcs use single_arc_length_m.
+double candidateLengthM(const ArcCandidate& candidate, double single_arc_length_m);
+
+// True when both describe the same single arc or the same two-segment shape.
+bool isSameCandidate(const ArcCandidate& first, const ArcCandidate& second);
+
+// Pure function: scores every candidate arc. Single arcs come first, followed by
+// the two-segment candidates when arc_second_segment_enabled. Infeasible when a sample hits an
 // occupied cell or the end point is farther than max_path_deviation_m from the
 // path. The grid is in the body frame, the path and pose in the map frame.
 std::vector<ArcCandidate> evaluateArcCandidates(const LocalGrid& grid, const Pose2D& pose,
@@ -65,7 +89,8 @@ std::vector<ArcCandidate> evaluateArcCandidates(const LocalGrid& grid, const Pos
                                                 double previous_curvature_per_m,
                                                 const AvoidParameters& parameters);
 
-// Lowest-score feasible candidate; nullopt when none is feasible.
+// Lowest-score feasible single arc; when none is feasible, the lowest-score
+// feasible two-segment candidate; nullopt when none is feasible.
 std::optional<ArcCandidate> selectBestCandidate(const std::vector<ArcCandidate>& candidates);
 
 struct AvoidContext {
