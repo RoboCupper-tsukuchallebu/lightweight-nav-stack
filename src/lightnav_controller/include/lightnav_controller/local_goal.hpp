@@ -42,13 +42,21 @@ struct LocalGoal {
 //   4. The goal lies inside the grid with a margin of one cell. Otherwise the
 //      nearest earlier path point inside the grid is used.
 //   5. An occupied goal cell moves the goal forward to the first free in-grid
-//      point within search_ahead_m (this ignores the rule 2 limit, so the robot
-//      can pass a waypoint that lies inside an obstacle).
+//      point within search_ahead_m, measured from the goal of rules 1 to 4 (so
+//      from the moved back goal when rule 4 applied; points outside the grid are
+//      skipped, hence an occupied goal moved back by rule 4 usually gives
+//      nullopt). This ignores the rule 2 limit, so the robot can pass a
+//      waypoint that lies inside an obstacle.
 //   6. nullopt when no goal exists. This includes an occupied path end.
 //
-// Segments of zero length (repeated points) carry no direction and are skipped
-// when looking for reversals. Invalid parameters, an empty path or an unusable
-// grid also give nullopt. A closest_index past the end is clamped to the last
+// Only the first reversal counts (as in the specification). After the limit is
+// lifted, a later reversal closer than goal_distance_m can still be passed by
+// the goal; a short out-and-back-and-out path is not handled specially.
+//
+// Segments shorter than 1 mm (repeated points) carry no direction and are
+// skipped when looking for reversals. Only the path up to the base goal is read,
+// so the cost does not depend on the path length.
+// Invalid parameters, an empty path or an unusable grid also give nullopt. A closest_index past the end is clamped to the last
 // point, like the avoid layer does.
 std::optional<LocalGoal> selectLocalGoal(const std::vector<Point2D>& path_points,
                                          std::size_t closest_index, const Pose2D& pose,

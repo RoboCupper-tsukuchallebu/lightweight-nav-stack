@@ -149,16 +149,44 @@ TEST(LocalGoalReversal, ReleasesTheLimitWhenTheReversalPointIsCloserThanTheLooka
   EXPECT_NEAR(goal->point_in_map.x_m, 8.3, 1e-6);
 }
 
-TEST(LocalGoalReversal, KeepsTheLimitWhenTheReversalPointIsExactlyTheReleaseDistanceAway) {
-  const auto path = outAndBackPath();
-  const Pose2D pose{9.0, 0.0, 0.0};
+// Out and back path whose points are summed with += 0.1, so the path length to
+// the reversal point (index 10) is 1.0 only up to floating point error.
+std::vector<Point2D> accumulatedOutAndBackPath() {
+  std::vector<Point2D> points;
+  double x_m = 0.0;
+  points.push_back(Point2D{x_m, 0.0});
+  for (int step = 1; step <= 10; ++step) {
+    x_m += 0.1;
+    points.push_back(Point2D{x_m, 0.0});
+  }
+  for (int step = 1; step <= 10; ++step) {
+    x_m -= 0.1;
+    points.push_back(Point2D{x_m, 0.0});
+  }
+  return points;
+}
+
+TEST(LocalGoalReversal, KeepsTheLimitWhenTheReversalPointIsAtTheReleaseDistanceWithinTolerance) {
+  const auto path = accumulatedOutAndBackPath();
   LocalGoalParameters parameters;
   parameters.reversal_release_m = 1.0;
 
-  const auto goal = selectLocalGoal(path, indexOfX(path, 9.0), pose, freeGrid(), parameters);
-
+  // The distance to the reversal point is 1.0 +- 1e-15: the result must not
+  // depend on the sign of that error.
+  const auto goal = selectLocalGoal(path, 0, Pose2D{}, freeGrid(), parameters);
   ASSERT_TRUE(goal.has_value());
-  EXPECT_EQ(goal->path_index, kReversalIndex);
+  EXPECT_EQ(goal->path_index, 10u);
+
+  // Clearly closer than the release distance (0.9 m): the limit is lifted.
+  const auto released = selectLocalGoal(path, 1, Pose2D{0.1, 0.0, 0.0}, freeGrid(), parameters);
+  ASSERT_TRUE(released.has_value());
+  EXPECT_GT(released->path_index, 10u);
+
+  // The same 0.9 m is clearly farther than a release distance of 0.8 m: limited.
+  parameters.reversal_release_m = 0.8;
+  const auto limited = selectLocalGoal(path, 1, Pose2D{0.1, 0.0, 0.0}, freeGrid(), parameters);
+  ASSERT_TRUE(limited.has_value());
+  EXPECT_EQ(limited->path_index, 10u);
 }
 
 TEST(LocalGoalReversal, ThresholdAbovePiTurnsTheReversalRuleOff) {
@@ -253,31 +281,33 @@ TEST(LocalGoalOccupied, SearchDistanceIsTheLimit) {
 }
 
 // C-6
-TEST(LocalGoalGrid, MovesBackIntoTheGridWhenTheGoalIsOutside) {
-  // The path runs behind the robot; the grid reaches only 2 m behind.
+TEST(LocalGoalGrid, MovesBackToTheLastPointInsideTheGridWhenTheGoalIsOutside) {
+  // The path runs behind the robot; the grid reaches 2 m behind the body origin.
+  // The robot is 0.05 m ahead of the path start, so the path points lie at the
+  // cell centres (body x = -0.05 - 0.1 * index): index 18 is in the second
+  // column (the first column is the margin), index 19 in the first one.
   const auto path = pathThrough({{0.0, 0.0}, {-10.0, 0.0}});
-  const Pose2D pose{0.0, 0.0, 0.0};
+  const Pose2D pose{0.05, 0.0, 0.0};
 
   const auto goal = selectLocalGoal(path, 0, pose, freeGrid(), LocalGoalParameters{});
 
   ASSERT_TRUE(goal.has_value());
-  EXPECT_LT(goal->path_index, 25u);
-  EXPECT_GT(goal->point_in_map.x_m, -2.0);
-  EXPECT_LT(goal->point_in_map.x_m, -1.7);
+  EXPECT_EQ(goal->path_index, 18u);
 }
 
 TEST(LocalGoalGrid, KeepsOneCellMarginToTheGridEdge) {
-  // The grid ends at x = 6.0. A goal at the path end (6.5 m) steps back to a
-  // point at least one cell (0.1 m) inside.
+  // The grid ends at body x = 6.0. The points are at the cell centres (body x =
+  // 0.1 * index - 0.05), so index 59 is in the last allowed column and index 60
+  // in the margin column. A goal at 6.5 m steps back to index 59.
   const auto path = pathThrough({{0.0, 0.0}, {10.0, 0.0}});
+  const Pose2D pose{0.05, 0.0, 0.0};
   LocalGoalParameters parameters;
   parameters.goal_distance_m = 6.5;
 
-  const auto goal = selectLocalGoal(path, 0, Pose2D{}, freeGrid(), parameters);
+  const auto goal = selectLocalGoal(path, 0, pose, freeGrid(), parameters);
 
   ASSERT_TRUE(goal.has_value());
-  EXPECT_LE(goal->point_in_map.x_m, 5.9 + 1e-6);
-  EXPECT_GT(goal->point_in_map.x_m, 5.7);
+  EXPECT_EQ(goal->path_index, 59u);
 }
 
 TEST(LocalGoalGrid, UsesThePoseToPlaceThePathInTheGrid) {
@@ -290,14 +320,14 @@ TEST(LocalGoalGrid, UsesThePoseToPlaceThePathInTheGrid) {
   ASSERT_TRUE(goal.has_value());
   EXPECT_NEAR(goal->point_in_map.x_m, 5.5, 1e-6);
 
-  // 2.5 m to the right is inside the grid but 3.5 m goes beyond the -4 m edge only after 4 m.
+  // The grid reaches 4 m to the right; with the one cell margin the goal may be
+  // up to 3.9 m along the path (x <= 6.9). A goal 5 m ahead steps back to there.
   LocalGoalParameters far_parameters;
   far_parameters.goal_distance_m = 5.0;
-  const auto far_goal =
-      selectLocalGoal(path, indexOfX(path, 3.0), pose, freeGrid(), far_parameters);
+  const auto far_goal = selectLocalGoal(path, indexOfX(path, 3.0), pose, freeGrid(), far_parameters);
   ASSERT_TRUE(far_goal.has_value());
-  EXPECT_LT(far_goal->point_in_map.x_m, 8.0);
-  EXPECT_GE(far_goal->point_in_map.x_m, 6.8);
+  EXPECT_LE(far_goal->point_in_map.x_m, 6.9 + 1e-6);
+  EXPECT_GE(far_goal->point_in_map.x_m, 6.8 - 1e-6);
 }
 
 TEST(LocalGoalGrid, ReturnsNothingWhenEvenTheClosestPointIsOutsideTheGrid) {
@@ -382,4 +412,106 @@ TEST(LocalGoalInput, RejectsAnUnusableGrid) {
   zero_resolution_grid.resolution_m = 0.0;
   EXPECT_FALSE(
       selectLocalGoal(path, 0, Pose2D{}, zero_resolution_grid, LocalGoalParameters{}).has_value());
+}
+
+TEST(LocalGoalReversal, NoLimitWhenTheClosestPointIsTheReversalPoint) {
+  // At the reversal point the reference direction is the return direction.
+  const auto path = outAndBackPath();
+  const Pose2D pose{10.0, 0.0, 3.141592653589793};
+
+  const auto goal = selectLocalGoal(path, kReversalIndex, pose, freeGrid(), LocalGoalParameters{});
+
+  ASSERT_TRUE(goal.has_value());
+  EXPECT_EQ(goal->path_index, kReversalIndex + 25);
+  EXPECT_NEAR(goal->point_in_map.x_m, 7.5, 1e-6);
+}
+
+TEST(LocalGoalReversal, NearlyRepeatedPointsDoNotMakeAFalseReversal) {
+  // A point 1e-5 m behind its predecessor has a reversed direction, but no real length.
+  auto path = pathThrough({{0.0, 0.0}, {10.0, 0.0}});
+  path.insert(path.begin() + 11, Point2D{path[10].x_m - 1e-5, 0.0});
+  path.insert(path.begin() + 12, Point2D{path[10].x_m, 0.0});
+
+  const auto goal = selectLocalGoal(path, 0, Pose2D{0.0, 0.0, 0.0}, freeGrid(), LocalGoalParameters{});
+
+  ASSERT_TRUE(goal.has_value());
+  EXPECT_NEAR(goal->point_in_map.x_m, 2.5, 1e-6);
+}
+
+TEST(LocalGoalPath, ASinglePointPathGivesThatPoint) {
+  const std::vector<Point2D> path{Point2D{1.0, 0.5}};
+  const Pose2D pose{1.0, 0.5, 0.0};
+
+  const auto goal = selectLocalGoal(path, 0, pose, freeGrid(), LocalGoalParameters{});
+  ASSERT_TRUE(goal.has_value());
+  EXPECT_EQ(goal->path_index, 0u);
+
+  auto grid = freeGrid();
+  occupyMapRectangle(grid, pose, 0.9, 1.1, 0.4, 0.6);
+  EXPECT_FALSE(selectLocalGoal(path, 0, pose, grid, LocalGoalParameters{}).has_value());
+}
+
+TEST(LocalGoalGrid, ClosestPointOutsideTheGridButTheGoalInside) {
+  // The robot is far to the side of the path start: the closest point is 6 m to
+  // its left (outside the 4 m grid) and the goal, 2.5 m along the path, is inside.
+  const auto path = pathThrough({{2.0, 6.0}, {2.0, -6.0}});
+  const Pose2D pose{0.0, 0.0, 0.0};
+
+  const auto goal = selectLocalGoal(path, 0, pose, freeGrid(), LocalGoalParameters{});
+
+  ASSERT_TRUE(goal.has_value());
+  EXPECT_NEAR(goal->point_in_map.y_m, 3.5, 1e-6);
+  EXPECT_EQ(goal->path_index, 25u);
+}
+
+TEST(LocalGoalGrid, RobotFarFromThePathWithEverythingOutsideTheGrid) {
+  const auto path = pathThrough({{0.0, 0.0}, {20.0, 0.0}});
+
+  EXPECT_FALSE(
+      selectLocalGoal(path, 0, Pose2D{3.0, 5.0, 0.0}, freeGrid(), LocalGoalParameters{}).has_value());
+}
+
+TEST(LocalGoalOccupied, AnOccupiedGoalMovedBackIntoTheGridHasNoFreePointAhead) {
+  // Rule 4 moves the goal back to index 18 (see MovesBackToTheLastPoint...). When
+  // that cell is occupied, the points after it are outside the grid and skipped
+  // within the search distance, so there is no goal.
+  const auto path = pathThrough({{0.0, 0.0}, {-10.0, 0.0}});
+  const Pose2D pose{0.05, 0.0, 0.0};
+  auto grid = freeGrid();
+  occupyMapRectangle(grid, pose, -1.95, -1.75, -4.0, 4.0);
+  ASSERT_TRUE(isOccupiedInMap(grid, pose, path[18]));
+
+  EXPECT_FALSE(selectLocalGoal(path, 0, pose, grid, LocalGoalParameters{}).has_value());
+}
+
+// The cost does not depend on the path beyond the goal: points past the range
+// that can matter (here poisoned with NaN and a reversal) change nothing.
+TEST(LocalGoalCost, PathPointsBeyondTheSearchRangeAreNotRead) {
+  auto path = pathThrough({{0.0, 0.0}, {2000.0, 0.0}});  // 20001 points
+  const Pose2D pose{0.0, 0.0, 0.0};
+  auto grid = freeGrid();
+  occupyMapRectangle(grid, pose, 2.3, 3.0, -4.0, 4.0);  // forces the forward search
+  const auto reference = selectLocalGoal(path, 0, pose, grid, LocalGoalParameters{});
+  ASSERT_TRUE(reference.has_value());
+
+  const std::size_t last_needed_index = 60;  // 2.5 m + 1.5 m of search, with margin
+  for (std::size_t index = last_needed_index; index < path.size(); ++index) {
+    path[index] = Point2D{std::numeric_limits<double>::quiet_NaN(), -1.0e9};
+  }
+  const auto poisoned = selectLocalGoal(path, 0, pose, grid, LocalGoalParameters{});
+
+  ASSERT_TRUE(poisoned.has_value());
+  EXPECT_EQ(poisoned->path_index, reference->path_index);
+  EXPECT_EQ(poisoned->point_in_map.x_m, reference->point_in_map.x_m);
+}
+
+TEST(LocalGoalCost, ADeepClosestIndexOnALongPathStillWorks) {
+  const auto path = pathThrough({{0.0, 0.0}, {5000.0, 0.0}});  // 50001 points
+  const std::size_t closest_index = 40000;
+  const Pose2D pose{path[closest_index].x_m, 0.0, 0.0};
+
+  const auto goal = selectLocalGoal(path, closest_index, pose, freeGrid(), LocalGoalParameters{});
+
+  ASSERT_TRUE(goal.has_value());
+  EXPECT_EQ(goal->path_index, closest_index + 25);
 }

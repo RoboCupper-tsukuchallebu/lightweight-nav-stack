@@ -11,7 +11,9 @@ constexpr double kPi = 3.14159265358979323846;
 // Absorbs the floating point error of summed segment lengths so that a point
 // exactly goal_distance_m away is picked.
 constexpr double kArcLengthToleranceM = 1e-6;
-constexpr double kZeroLengthSegmentM = 1e-9;
+// Shorter segments (nearly repeated waypoints) have a noisy direction and could
+// look like a reversal. 1 mm is far below the 0.1 m path spacing.
+constexpr double kZeroLengthSegmentM = 1e-3;
 constexpr double kGridEdgeMarginCells = 1.0;
 
 bool isFinitePositive(double value) { return std::isfinite(value) && value > 0.0; }
@@ -74,46 +76,45 @@ double absoluteHeadingDifferenceRad(double first_rad, double second_rad) {
   return std::fabs(difference_rad);
 }
 
-// First point at or after first_index whose outgoing direction differs from the
-// direction at first_index (the first segment with a direction) by more than
-// max_difference_rad.
-std::optional<std::size_t> findReversalIndex(const std::vector<Point2D>& path_points,
-                                             std::size_t first_index, double max_difference_rad) {
+struct Reversal {
+  std::size_t index{0};
+  double arc_length_m{0.0};  // path length from the first point to the reversal point
+};
+
+// First point in [first_index, end_index) whose outgoing direction differs from
+// the direction at first_index (the first segment with a direction) by more than
+// max_difference_rad. Stops at end_index so the cost does not grow with the path.
+std::optional<Reversal> findReversal(const std::vector<Point2D>& path_points, std::size_t first_index,
+                                     std::size_t end_index, double max_difference_rad) {
   std::optional<double> reference_heading_rad;
-  for (std::size_t index = first_index; index + 1 < path_points.size(); ++index) {
+  double arc_length_m = 0.0;
+  for (std::size_t index = first_index; index < end_index && index + 1 < path_points.size(); ++index) {
     const std::optional<double> heading_rad = segmentHeading(path_points, index);
-    if (!heading_rad) {
-      continue;
+    if (heading_rad) {
+      if (!reference_heading_rad) {
+        reference_heading_rad = heading_rad;
+      } else if (absoluteHeadingDifferenceRad(*heading_rad, *reference_heading_rad) >
+                 max_difference_rad) {
+        return Reversal{index, arc_length_m};
+      }
     }
-    if (!reference_heading_rad) {
-      reference_heading_rad = heading_rad;
-      continue;
-    }
-    if (absoluteHeadingDifferenceRad(*heading_rad, *reference_heading_rad) > max_difference_rad) {
-      return index;
-    }
+    arc_length_m += distanceBetween(path_points[index], path_points[index + 1]);
   }
   return std::nullopt;
 }
 
-// arc_length_m[index] is the path length from first_index to index (0 before).
-std::vector<double> arcLengthsFrom(const std::vector<Point2D>& path_points, std::size_t first_index) {
-  std::vector<double> arc_length_m(path_points.size(), 0.0);
-  for (std::size_t index = first_index + 1; index < path_points.size(); ++index) {
-    arc_length_m[index] =
-        arc_length_m[index - 1] + distanceBetween(path_points[index - 1], path_points[index]);
-  }
-  return arc_length_m;
-}
-
-std::size_t firstIndexAtDistance(const std::vector<double>& arc_length_m, std::size_t first_index,
+// First point at least distance_m of arc length after first_index, or the last
+// point when the path is shorter. Stops there, so it never reads further.
+std::size_t firstIndexAtDistance(const std::vector<Point2D>& path_points, std::size_t first_index,
                                  double distance_m) {
-  for (std::size_t index = first_index; index < arc_length_m.size(); ++index) {
-    if (arc_length_m[index] + kArcLengthToleranceM >= distance_m) {
+  double arc_length_m = 0.0;
+  for (std::size_t index = first_index; index + 1 < path_points.size(); ++index) {
+    if (arc_length_m + kArcLengthToleranceM >= distance_m) {
       return index;
     }
+    arc_length_m += distanceBetween(path_points[index], path_points[index + 1]);
   }
-  return arc_length_m.size() - 1;
+  return path_points.size() - 1;
 }
 
 }  // namespace
@@ -126,15 +127,16 @@ std::optional<LocalGoal> selectLocalGoal(const std::vector<Point2D>& path_points
     return std::nullopt;
   }
   const std::size_t first_index = std::min(closest_index, path_points.size() - 1);
-  const std::vector<double> arc_length_m = arcLengthsFrom(path_points, first_index);
 
-  // Rules 1 to 3: the base goal.
-  std::size_t goal_index = firstIndexAtDistance(arc_length_m, first_index, parameters.goal_distance_m);
-  const std::optional<std::size_t> reversal_index =
-      findReversalIndex(path_points, first_index, parameters.max_heading_difference_rad);
-  if (reversal_index &&
-      arc_length_m[*reversal_index] - arc_length_m[first_index] >= parameters.reversal_release_m) {
-    goal_index = std::min(goal_index, *reversal_index);
+  // Rules 1 to 3: the base goal. Only the path up to the base goal is read: a
+  // reversal beyond it cannot lower the goal.
+  std::size_t goal_index = firstIndexAtDistance(path_points, first_index, parameters.goal_distance_m);
+  const std::optional<Reversal> reversal =
+      findReversal(path_points, first_index, goal_index, parameters.max_heading_difference_rad);
+  // A reversal closer than the release distance is no limit (within the tolerance
+  // the limit stays, so the result does not flip on floating point noise).
+  if (reversal && reversal->arc_length_m + kArcLengthToleranceM >= parameters.reversal_release_m) {
+    goal_index = std::min(goal_index, reversal->index);
   }
 
   // Rule 4: keep the goal inside the grid by moving back toward closest_index.
@@ -148,9 +150,13 @@ std::optional<LocalGoal> selectLocalGoal(const std::vector<Point2D>& path_points
     return LocalGoal{goal_index, path_points[goal_index]};
   }
 
-  // Rules 5 and 6: an occupied goal moves forward to the first free point in the grid.
+  // Rules 5 and 6: an occupied goal moves forward to the first free point in the
+  // grid, measured from this (possibly moved back) goal. Points outside the grid
+  // are skipped.
+  double searched_length_m = 0.0;
   for (std::size_t index = goal_index + 1; index < path_points.size(); ++index) {
-    if (arc_length_m[index] - arc_length_m[goal_index] > parameters.search_ahead_m + kArcLengthToleranceM) {
+    searched_length_m += distanceBetween(path_points[index - 1], path_points[index]);
+    if (searched_length_m > parameters.search_ahead_m + kArcLengthToleranceM) {
       break;
     }
     if (isInsideGridWithMargin(grid, pose, path_points[index]) &&
