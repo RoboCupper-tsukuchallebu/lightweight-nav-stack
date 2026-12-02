@@ -2,6 +2,7 @@
 
 import bisect
 import csv
+import errno
 import math
 import os
 import tempfile
@@ -13,6 +14,8 @@ import yaml
 EXPECTED_FRAME_ID = "map"
 FLAG_LARGE_CORRECTION = "large_correction"
 FLAG_NO_TRAJECTORY = "no_trajectory"
+# ディレクトリの fsync を受け付けないファイルシステム（一部のネットワーク・FUSE）の errno。
+_DIRECTORY_FSYNC_UNSUPPORTED = frozenset({errno.EINVAL, errno.ENOTSUP, errno.EBADF})
 TRAJECTORY_COLUMNS = (
     "stamp_sec", "x", "y", "z", "roll", "pitch", "yaw", "position_std_m",
 )
@@ -237,14 +240,39 @@ def refine_waypoints(
 
 # ---- 書き出し ----
 
+def _fsync_directory(directory: str) -> None:
+    """置き換え（rename）自体をディスクに残す。未対応のファイルシステムでは諦める。"""
+    try:
+        directory_descriptor = os.open(directory, os.O_RDONLY)
+    except OSError as error:
+        if error.errno in _DIRECTORY_FSYNC_UNSUPPORTED:
+            return
+        raise
+    try:
+        os.fsync(directory_descriptor)
+    except OSError as error:
+        if error.errno not in _DIRECTORY_FSYNC_UNSUPPORTED:
+            raise
+    finally:
+        os.close(directory_descriptor)
+
+
 def write_yaml_atomically(path: str, document: dict) -> None:
-    """同一ディレクトリの一時ファイルに書いてから os.replace する（中断しても部分ファイルが残らない）。"""
+    """同一ディレクトリの一時ファイルに書き、fsync してから os.replace する。
+
+    中断しても半端なファイルは残らない。電源が切れても、置き換えたファイルが空になる
+    ことはなく、置き換え前の内容か新しい内容のどちらかが残る（一時ファイルと
+    ディレクトリを fsync するため。Issue #109 のレビュー M-1）。
+    """
     directory = os.path.dirname(os.path.abspath(path))
     file_descriptor, temporary_path = tempfile.mkstemp(dir=directory, suffix=".tmp")
     try:
         with os.fdopen(file_descriptor, "w", encoding="utf-8") as file:
             yaml.safe_dump(document, file, sort_keys=False)
+            file.flush()
+            os.fsync(file.fileno())
         os.replace(temporary_path, path)
+        _fsync_directory(directory)
     except BaseException:
         if os.path.exists(temporary_path):
             os.unlink(temporary_path)
