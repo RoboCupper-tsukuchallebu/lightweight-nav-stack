@@ -49,6 +49,7 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
     declare_parameter("arc_markers_rate_hz", 2.0, structural);
     declare_parameter("lookahead_m", 1.0);
     declare_parameter("search_window_m", 5.0);
+    declare_parameter("nearest_max_heading_difference_rad", 2.0);
     declare_parameter("v_max", 0.6);
     declare_parameter("v_min", 0.1);
     declare_parameter("v_slow", 0.25);
@@ -107,7 +108,8 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
       return CallbackReturn::FAILURE;
     }
     const std::vector<std::string> positive_names = {
-        "control_hz", "lookahead_m", "search_window_m", "v_max", "v_min", "v_slow",
+        "control_hz", "lookahead_m", "search_window_m", "nearest_max_heading_difference_rad",
+        "v_max", "v_min", "v_slow",
         "w_max", "w_rotate", "k_end", "goal_tolerance_m", "rotate_in_place_heading_threshold_rad",
         "pose_timeout_s", "obstacle_status_timeout_s", "grid_timeout_s",
         "v_avoid", "arc_length_m", "arc_step_m", "w_path", "w_heading",
@@ -124,6 +126,8 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
     FollowParameters follow_parameters;
     follow_parameters.lookahead_m = get_parameter("lookahead_m").as_double();
     follow_parameters.search_window_m = get_parameter("search_window_m").as_double();
+    follow_parameters.nearest_max_heading_difference_rad =
+        get_parameter("nearest_max_heading_difference_rad").as_double();
     follow_parameters.v_max_mps = get_parameter("v_max").as_double();
     follow_parameters.v_min_mps = get_parameter("v_min").as_double();
     follow_parameters.v_slow_mps = get_parameter("v_slow").as_double();
@@ -293,6 +297,8 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
       FollowParameters follow;
       follow.lookahead_m = get_parameter("lookahead_m").as_double();
       follow.search_window_m = get_parameter("search_window_m").as_double();
+      follow.nearest_max_heading_difference_rad =
+          get_parameter("nearest_max_heading_difference_rad").as_double();
       follow.v_max_mps = get_parameter("v_max").as_double();
       follow.v_min_mps = get_parameter("v_min").as_double();
       follow.v_slow_mps = get_parameter("v_slow").as_double();
@@ -492,7 +498,8 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
       {"avoid_trigger_m", true}, {"avoid_release_m", true}, {"arc_step_m", false},
       {"arc_length_m", true}, {"rejoin_distance_m", false}, {"avoid_release_hold_s", true}};
   const std::map<std::string, bool> positive_names_ = {
-      {"lookahead_m", true}, {"search_window_m", true}, {"v_max", true}, {"v_min", true},
+      {"lookahead_m", true}, {"search_window_m", true},
+      {"nearest_max_heading_difference_rad", true}, {"v_max", true}, {"v_min", true},
       {"v_slow", true}, {"w_max", true}, {"w_rotate", true}, {"k_end", true},
       {"goal_tolerance_m", true}, {"rotate_in_place_heading_threshold_rad", true},
       {"pose_timeout_s", true}, {"obstacle_status_timeout_s", true}, {"grid_timeout_s", true},

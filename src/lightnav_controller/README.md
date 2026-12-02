@@ -32,7 +32,7 @@ Runtime parameters are applied between control cycles without resetting the held
 
 | Class | Parameters |
 |---|---|
-| Tuning (both directions) | `lookahead_m`, `search_window_m`, `v_max`, `v_slow`, `w_max`, `w_rotate`, `v_avoid`, `k_end`, `goal_tolerance_m`, `rotate_in_place_heading_threshold_rad`, `w_path`, `w_heading`, `w_smooth`, `arc_candidate_count`, `stuck_timeout_s` |
+| Tuning (both directions) | `lookahead_m`, `search_window_m`, `nearest_max_heading_difference_rad`, `v_max`, `v_slow`, `w_max`, `w_rotate`, `v_avoid`, `k_end`, `goal_tolerance_m`, `rotate_in_place_heading_threshold_rad`, `w_path`, `w_heading`, `w_smooth`, `arc_candidate_count`, `stuck_timeout_s` |
 | Safety (at most startup value) | `v_min`, `max_path_deviation_m`, `pose_timeout_s`, `obstacle_status_timeout_s`, `grid_timeout_s`, `arc_step_m`, `rejoin_distance_m` |
 | Safety (at least startup value) | `avoid_trigger_m`, `avoid_release_m`, `arc_length_m`, `avoid_release_hold_s` |
 | Read-only after construction | `grid_frame`, `control_hz`, `arc_markers_rate_hz`, `use_sim_time` |
@@ -45,6 +45,17 @@ The user decision in Issue #1 (2026-11-09) permits rotation without checking the
 The existing safety gate still stops all commands when its forward stop zone is occupied. Its acceleration limits can leave a temporary forward output while transitioning from driving to an in-place rotation command.
 
 Avoidance takes priority over heading alignment, including during STUCK rotation. If the stop zone is occupied, the unchanged safety gate stops even an in-place rotation; recovery can therefore remain blocked until the zone clears. A change to that gate requires user confirmation.
+
+### Nearest point search and path direction
+
+The nearest point is searched forward from the previous index within `search_window_m`. Points whose path direction (the direction of the segment starting at the point; the last point uses the previous segment) differs from the vehicle heading by more than `nearest_max_heading_difference_rad` (default 2.0 rad, tuning in both directions) are skipped. This keeps the index from jumping to a return leg that runs over the same ground as the outbound leg: `closest_index` then stays at or before the turnaround waypoint instead of passing it, so mission's `has_passed` (`closest_index > waypoint index + pass_index_margin`) does not skip the waypoint (observed on 2026-12-02).
+
+- The previous index is always a candidate whatever its direction, so the index never moves backward and is never lost.
+- A single right-angle corner (about 1.57 rad) is not skipped. A turn sharper than the limit, such as a U-turn, is skipped until the vehicle has rotated toward the new direction; the existing in-place rotation does that.
+- When a path starts behind the vehicle (just after a replan), `closest_index` stays 0 and the vehicle rotates in place; once it faces the path the points become candidates again.
+- A duplicated waypoint takes the direction of the next real segment. A path without any real segment is not filtered.
+- Any value above pi (for example 3.15) disables the filter and restores the previous behavior. This is the default of the code from Issue #113 (user decision S2=a on 2026-12-02, which changes the behavior of outdoor runs too); a course that needs the previous behavior can set 3.15 in its YAML.
+- While the vehicle faces away from the path direction (for example after an avoidance detour that leaves it heading opposite to the path), `closest_index`, `remaining_distance_m` and `path_deviation_m` hold the value of the last accepted point until the heading comes back within the limit.
 
 ### Avoidance arc visualization
 

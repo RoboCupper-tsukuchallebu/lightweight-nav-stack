@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -242,4 +243,162 @@ TEST(FollowLayer, CoincidentLookaheadDoesNotClaimPathEnd) {
   const auto result = layer.compute(Pose2D{0.0, 0.0, 0.0}, freshInputs());
   EXPECT_GT(result.remaining_distance_m, parameters.goal_tolerance_m);
   EXPECT_EQ(result.output.reason, StopReason::kBlocked);
+}
+
+// ---------------------------------------------------------------------------
+// Nearest point search with the heading condition (Issue #113, section 3.1).
+// ---------------------------------------------------------------------------
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+constexpr std::size_t kTurnaroundIndex = 50;  // (10, 0) of outAndBackPath
+constexpr std::size_t kPassIndexMargin = 5;   // default pass_index_margin of lightnav_mission
+
+// Outbound (0,0) -> (10,0) and back, sampled every 0.2 m (indices 0..100). The return leg is
+// shifted sideways by return_leg_offset_m, as a taught path never retraces itself exactly.
+std::vector<Point2D> outAndBackPath(double return_leg_offset_m) {
+  std::vector<Point2D> points;
+  for (int step = 0; step <= 50; ++step) {
+    points.push_back(Point2D{0.2 * step, 0.0});
+  }
+  for (int step = 49; step >= 0; --step) {
+    points.push_back(Point2D{0.2 * step, return_leg_offset_m});
+  }
+  return points;
+}
+
+// Drives the vehicle along the outbound leg with heading 0 (0.05 m per cycle) and records the
+// closest index of every cycle. The lateral position cycles through values on both sides of the
+// path, so the return leg is nearer than the outbound leg in some cycles.
+std::vector<std::size_t> driveOutboundAndCollectIndices(FollowLayer& layer, double from_x_m,
+                                                        double to_x_m) {
+  const double lateral_positions_m[] = {0.0, 0.05, -0.03};
+  std::vector<std::size_t> indices;
+  int cycle = 0;
+  for (double x_m = from_x_m; x_m <= to_x_m + 1e-9; x_m += 0.05, ++cycle) {
+    const double y_m = lateral_positions_m[cycle % 3];
+    indices.push_back(layer.compute(Pose2D{x_m, y_m, 0.0}, freshInputs()).closest_index);
+  }
+  return indices;
+}
+
+}  // namespace
+
+// A-1 / A-3: the reproduction of 2026-12-02. Facing away from the return leg, the nearest point
+// must not jump over the turnaround, and mission's has_passed must not become true.
+TEST(NearestPointHeading, OutboundVehicleDoesNotJumpToReturnLeg) {
+  FollowLayer layer{FollowParameters{}};
+  layer.tryAcceptPath(1, 1, outAndBackPath(0.06));
+  const auto indices = driveOutboundAndCollectIndices(layer, 0.0, 9.8);
+  ASSERT_FALSE(indices.empty());
+  for (const std::size_t index : indices) {
+    EXPECT_LE(index, kTurnaroundIndex);
+    EXPECT_LE(index, kTurnaroundIndex + kPassIndexMargin);
+  }
+  EXPECT_GE(indices.back(), 47u);  // the index still follows the vehicle along the outbound leg
+}
+
+// The same scene with legs that overlap exactly (the literal form of the issue).
+TEST(NearestPointHeading, OutboundVehicleOnExactlyOverlappingLegsDoesNotJump) {
+  FollowLayer layer{FollowParameters{}};
+  layer.tryAcceptPath(1, 1, outAndBackPath(0.0));
+  for (const std::size_t index : driveOutboundAndCollectIndices(layer, 0.0, 9.8)) {
+    EXPECT_LE(index, kTurnaroundIndex);
+  }
+}
+
+// A-2: after turning around (heading pi) the index moves on to the return leg.
+TEST(NearestPointHeading, IndexAdvancesToReturnLegAfterTurningAround) {
+  FollowLayer layer{FollowParameters{}};
+  layer.tryAcceptPath(1, 1, outAndBackPath(0.06));
+  driveOutboundAndCollectIndices(layer, 0.0, 9.8);
+  std::size_t index = 0;
+  for (double x_m = 9.5; x_m >= 9.0 - 1e-9; x_m -= 0.05) {
+    index = layer.compute(Pose2D{x_m, 0.05, kPi}, freshInputs()).closest_index;
+    EXPECT_GT(index, kTurnaroundIndex);
+  }
+  // x = 9.0 on the return leg is index 55.
+  EXPECT_GE(index, 54u);
+  EXPECT_LE(index, 56u);
+}
+
+// A-4: a limit above pi disables the filter, which restores the previous behaviour (the index jumps).
+TEST(NearestPointHeading, LimitAbovePiRestoresPreviousBehavior) {
+  FollowParameters parameters;
+  parameters.nearest_max_heading_difference_rad = 3.15;
+  FollowLayer layer{parameters};
+  layer.tryAcceptPath(1, 1, outAndBackPath(0.06));
+  const auto indices = driveOutboundAndCollectIndices(layer, 0.0, 9.8);
+  EXPECT_GT(*std::max_element(indices.begin(), indices.end()), kTurnaroundIndex + kPassIndexMargin);
+}
+
+// A-5: a path whose first segment points straight behind the vehicle (just after a replan).
+// The index stays at 0 and the vehicle rotates in place.
+TEST(NearestPointHeading, PathStartingBehindVehicleKeepsIndexZeroAndRotates) {
+  for (const double vehicle_x_m : {0.0, -0.5}) {
+    SCOPED_TRACE(vehicle_x_m);
+    FollowLayer layer{FollowParameters{}};
+    std::vector<Point2D> backward_path;
+    for (int step = 0; step <= 25; ++step) {
+      backward_path.push_back(Point2D{-0.2 * step, 0.0});
+    }
+    layer.tryAcceptPath(1, 1, backward_path);
+    const FollowResult result = layer.compute(Pose2D{vehicle_x_m, 0.0, 0.0}, freshInputs());
+    EXPECT_EQ(result.closest_index, 0u);
+    ASSERT_TRUE(result.output.is_asserted);
+    EXPECT_DOUBLE_EQ(result.output.twist.linear_mps, 0.0);
+    EXPECT_DOUBLE_EQ(std::fabs(result.output.twist.angular_rps), 0.3);
+  }
+}
+
+// Once the vehicle has rotated to face the path, the excluded points become candidates again.
+TEST(NearestPointHeading, IndexAdvancesAfterRotatingToFacePath) {
+  FollowLayer layer{FollowParameters{}};
+  std::vector<Point2D> backward_path;
+  for (int step = 0; step <= 25; ++step) {
+    backward_path.push_back(Point2D{-0.2 * step, 0.0});
+  }
+  layer.tryAcceptPath(1, 1, backward_path);
+  EXPECT_EQ(layer.compute(Pose2D{-0.6, 0.0, 0.0}, freshInputs()).closest_index, 0u);
+  // x = -0.6 on the path is index 3.
+  EXPECT_EQ(layer.compute(Pose2D{-0.6, 0.0, kPi}, freshInputs()).closest_index, 3u);
+}
+
+// A single right-angle corner must not be excluded (the vehicle follows it with its heading
+// changing by pi/2, below the 2.0 rad default).
+TEST(NearestPointHeading, SingleRightAngleCornerIsNotExcluded) {
+  FollowLayer layer{FollowParameters{}};
+  std::vector<Point2D> corner_path;
+  for (int step = 0; step <= 25; ++step) {
+    corner_path.push_back(Point2D{0.2 * step, 0.0});
+  }
+  for (int step = 1; step <= 25; ++step) {
+    corner_path.push_back(Point2D{5.0, 0.2 * step});
+  }
+  layer.tryAcceptPath(1, 1, corner_path);
+  std::size_t index = 0;
+  for (double x_m = 0.0; x_m <= 5.0 + 1e-9; x_m += 0.05) {
+    index = layer.compute(Pose2D{x_m, 0.0, 0.0}, freshInputs()).closest_index;
+  }
+  EXPECT_EQ(index, 25u);  // the corner point itself is reachable while still facing +x
+  for (double y_m = 0.05; y_m <= 5.0 + 1e-9; y_m += 0.05) {
+    index = layer.compute(Pose2D{5.0, y_m, kPi / 2.0}, freshInputs()).closest_index;
+  }
+  EXPECT_EQ(index, 50u);
+}
+
+// A duplicated point at the turnaround gets the heading of the next real segment, not atan2(0, 0).
+TEST(NearestPointHeading, DuplicatedPointUsesHeadingOfNextRealSegment) {
+  FollowLayer layer{FollowParameters{}};
+  ASSERT_TRUE(layer.tryAcceptPath(1, 1, {{0.0, 0.0}, {1.0, 0.0}, {1.0, 0.0}, {0.0, 0.0}}));
+  const FollowResult result = layer.compute(Pose2D{1.0, 0.0, 0.0}, freshInputs());
+  EXPECT_EQ(result.closest_index, 0u);
+  EXPECT_NEAR(result.path_deviation_m, 1.0, 1e-9);
+}
+
+// A path without any real segment has no heading: the filter must not exclude its points.
+TEST(NearestPointHeading, PathWithoutRealSegmentIsNotFiltered) {
+  FollowLayer layer{FollowParameters{}};
+  ASSERT_TRUE(layer.tryAcceptPath(1, 1, {{0.0, 0.0}, {0.0, 0.0}, {0.0, 0.0}}));
+  EXPECT_NEAR(layer.compute(Pose2D{0.0, 0.0, kPi}, freshInputs()).path_deviation_m, 0.0, 1e-9);
 }
