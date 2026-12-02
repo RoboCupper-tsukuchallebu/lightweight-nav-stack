@@ -14,7 +14,7 @@ from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus
 from lightnav_mission.gamepad_waypoints import DIAGNOSTIC_NAME, GamepadWaypointsNode
 from lightnav_mission.gamepad_waypoints_logic import GamepadConfigurationError
 from nav_msgs.msg import Odometry, Path
-from rclpy.executors import MultiThreadedExecutor
+from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
@@ -105,6 +105,10 @@ class Harness(Node):
     def last_value(self, key: str) -> str:
         return {entry.key: entry.value for entry in self.last_diagnostic().values}[key]
 
+    def has_rejected_the_press(self) -> bool:
+        """押した結果の拒否を待つ。1 s ごとの定期の /diagnostics も WARN なので、level だけでは押す前に満たされる。"""
+        return self.last_diagnostic() is not None and self.last_value("last_event") == "rejected"
+
 
 def read_waypoints(path) -> list:
     document = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -119,7 +123,9 @@ def only_waypoint_file(directory):
 
 @contextlib.contextmanager
 def running_nodes(*nodes):
-    executor = MultiThreadedExecutor(num_threads=4)
+    # 本番の main() は rclpy.spin（単一スレッド）で回す。試験も同じにする。apt の jazzy では MultiThreadedExecutor が
+    # 試験用ノードと被試験ノードのタイマ・購読を最大 1 s 止める（20 Hz のタイマが 6 s で 33 回しか動かない）ことを確かめた。
+    executor = SingleThreadedExecutor()
     for node in nodes:
         executor.add_node(node)
     thread = threading.Thread(target=executor.spin, daemon=True)
@@ -195,7 +201,8 @@ def test_register_is_rejected_in_states_that_are_not_allowed(rig_factory, tmp_pa
         harness.localization_state = state
         time.sleep(0.4)
         harness.press(REGISTER_BUTTON)
-        assert wait_until(lambda: harness.last_diagnostic().level == DiagnosticStatus.WARN)
+        assert wait_until(harness.has_rejected_the_press)
+        assert harness.last_diagnostic().level == DiagnosticStatus.WARN
         assert state_name in harness.last_diagnostic().message
         assert state_name in harness.last_value("last_event_detail")
     assert read_waypoints(only_waypoint_file(tmp_path)) == []
@@ -217,7 +224,7 @@ def test_allowed_states_parameter_narrows_what_is_accepted(rig_factory, tmp_path
         harness.localization_state = LocalizationStatus.ODOM_ONLY
         time.sleep(0.4)
         harness.press(REGISTER_BUTTON)
-        assert wait_until(lambda: harness.last_diagnostic().level == DiagnosticStatus.WARN)
+        assert wait_until(harness.has_rejected_the_press)
     assert read_waypoints(only_waypoint_file(tmp_path)) == []
 
 
@@ -226,12 +233,12 @@ def test_stale_pose_or_status_is_rejected(rig_factory, tmp_path):
         harness.is_pose_published = False
         time.sleep(0.6)
         harness.press(REGISTER_BUTTON)
-        assert wait_until(lambda: "位置が古い" in harness.last_diagnostic().message)
+        assert wait_until(lambda: "位置が古い" in harness.last_value("last_event_detail"))
         harness.is_pose_published = True
         harness.is_status_published = False
         time.sleep(0.8)
         harness.press(REGISTER_BUTTON)
-        assert wait_until(lambda: "状態が古い" in harness.last_diagnostic().message)
+        assert wait_until(lambda: "状態が古い" in harness.last_value("last_event_detail"))
     assert read_waypoints(only_waypoint_file(tmp_path)) == []
 
 
