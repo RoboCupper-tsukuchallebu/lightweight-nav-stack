@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <vector>
 
@@ -25,6 +26,7 @@ constexpr double kStopZoneForwardM = 0.3;
 constexpr double kDefaultStopZoneHalfWidthM = 0.25;
 constexpr double kMaxPathDeviationM = 2.5;
 constexpr double kVelocityAvoidMps = 0.25;
+constexpr double kVelocityMaxMps = 0.6;  // K14 was withdrawn: the local plan may reach v_max
 constexpr int kGateOccupiedMinFrames = 2;
 constexpr double kGateClearHoldS = 1.0;
 
@@ -184,6 +186,7 @@ struct ClosedLoopResult {
   bool did_report_stuck{false};
   bool did_violate_invariant{false};
   bool did_use_avoid_layer_for_local_plan{false};
+  double max_local_plan_speed_mps{0.0};
   bool did_see_search_failure{false};
   bool did_see_no_path{false};
   int local_plan_cycle_count{0};
@@ -199,7 +202,7 @@ struct ClosedLoopResult {
 ClosedLoopResult runClosedLoop(const Scenario& scenario) {
   const World& world = scenario.world;
   FollowParameters follow_parameters;
-  follow_parameters.v_max_mps = 0.3;
+  follow_parameters.v_max_mps = kVelocityMaxMps;
   FollowLayer follow_layer{follow_parameters};
   follow_layer.tryAcceptPath(1, 1, scenario.path);
   ArcAvoidLayer avoid_layer{makeAvoidParameters()};
@@ -249,10 +252,12 @@ ClosedLoopResult runClosedLoop(const Scenario& scenario) {
     }
     if (local_plan_command.has_value()) {
       ++result.local_plan_cycle_count;
+      result.max_local_plan_speed_mps =
+          std::max(result.max_local_plan_speed_mps, command.twist.linear_mps);
       result.did_use_avoid_layer_for_local_plan =
           result.did_use_avoid_layer_for_local_plan || command.source_layer == Layer::kAvoid;
       result.did_violate_invariant =
-          result.did_violate_invariant || command.twist.linear_mps > kVelocityAvoidMps + 1e-9 ||
+          result.did_violate_invariant || command.twist.linear_mps > kVelocityMaxMps + 1e-9 ||
           command.twist.linear_mps < 0.0 || std::fabs(command.twist.angular_rps) > 0.4 + 1e-9;
     }
     result.did_enter_stop_zone = result.did_enter_stop_zone || is_stop_zone_occupied;
@@ -307,6 +312,7 @@ TEST(LocalPlanClosedLoop, FollowsOpenFloorWithCornerAtOrBelowAvoidSpeed) {
   EXPECT_FALSE(result.did_violate_invariant);
   EXPECT_LE(result.max_lateral_offset_before_corner_m, 0.15);
   EXPECT_LT(result.max_cycle_ms, 100.0);
+  EXPECT_GE(result.max_local_plan_speed_mps, 0.5);  // an open floor is driven near v_max, not at v_avoid
   std::cout << "[ MEASURED ] max cycle with A* (open floor, corner): " << result.max_cycle_ms << " ms\n";
 }
 
@@ -461,6 +467,92 @@ TEST(GridLine, ReportsBlockedCellTouchedOnlyAtCorner) {
   EXPECT_FALSE(isAnyCellOnSegmentBlocked(grid, Point2D{5.0, 0.0}, Point2D{6.0, 0.0}, false, isOccupied));
   EXPECT_TRUE(isAnyCellOnSegmentBlocked(grid, Point2D{5.0, 0.0}, Point2D{6.0, 0.0}, true, isOccupied));
   EXPECT_TRUE(isAnyCellOnSegmentBlocked(grid, Point2D{0.0, 0.0}, Point2D{std::nan(""), 0.0}, false, isOccupied));
+}
+
+// Speed by clearance (K14 withdrawn): v_avoid at the hard clearance, v_max from the full speed
+// clearance, linear and monotone in between.
+TEST(LocalPlanSpeed, LimitFromClearanceHasTheBoundariesAndIsMonotone) {
+  constexpr double kMinimum = 0.25;
+  constexpr double kFull = 0.8;
+  EXPECT_DOUBLE_EQ(speedLimitFromClearance(0.0, kMinimum, kFull, 0.25, 0.6), 0.25);
+  EXPECT_DOUBLE_EQ(speedLimitFromClearance(kMinimum, kMinimum, kFull, 0.25, 0.6), 0.25);
+  EXPECT_DOUBLE_EQ(speedLimitFromClearance(kFull, kMinimum, kFull, 0.25, 0.6), 0.6);
+  EXPECT_DOUBLE_EQ(speedLimitFromClearance(5.0, kMinimum, kFull, 0.25, 0.6), 0.6);
+  EXPECT_DOUBLE_EQ(speedLimitFromClearance(std::numeric_limits<double>::infinity(), kMinimum, kFull, 0.25, 0.6),
+                   0.6);
+  EXPECT_NEAR(speedLimitFromClearance(0.525, kMinimum, kFull, 0.25, 0.6), 0.425, 1e-12);
+  double previous_mps = 0.0;
+  for (double clearance_m = 0.0; clearance_m <= 1.2; clearance_m += 0.01) {
+    const double limit_mps = speedLimitFromClearance(clearance_m, kMinimum, kFull, 0.25, 0.6);
+    EXPECT_GE(limit_mps, previous_mps - 1e-12);
+    EXPECT_GE(limit_mps, 0.25 - 1e-12);
+    EXPECT_LE(limit_mps, 0.6 + 1e-12);
+    previous_mps = limit_mps;
+  }
+  // Degenerate settings: a full speed clearance not above the minimum is a step; v_max below v_avoid
+  // caps the low speed.
+  EXPECT_DOUBLE_EQ(speedLimitFromClearance(0.3, 0.25, 0.25, 0.25, 0.6), 0.6);
+  EXPECT_DOUBLE_EQ(speedLimitFromClearance(0.1, 0.25, 0.8, 0.25, 0.2), 0.2);
+}
+
+// A box beside a straight path: the nearer it is, the slower the layer drives; far away it drives at
+// v_max, close to the hard clearance at v_avoid. The path is the shortest one (weight 0), so the
+// clearance on it is the distance of the box.
+TEST(LocalPlanSpeed, CommandSpeedFallsAsTheBoxGetsCloser) {
+  const std::vector<Point2D> path = makeStraightPath(8.0);
+  double previous_mps = 0.0;
+  double nearest_mps = 0.0;
+  double farthest_mps = 0.0;
+  for (const double box_edge_y_m : {0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0}) {
+    LocalGrid grid = makeEmptyGrid();
+    fillRectangle(grid, Rectangle{0.4, 0.7, box_edge_y_m, box_edge_y_m + 0.4});
+    LocalPlanParameters parameters = makeLocalPlanParameters();
+    parameters.search.clearance_weight = 0.0;
+    LocalPlanLayer layer{parameters};
+    const std::optional<Twist2D> command = layer.compute(makeContext(path, &grid, 0.0));
+    ASSERT_TRUE(command.has_value()) << box_edge_y_m;
+    EXPECT_GE(command->linear_mps, previous_mps - 1e-9) << box_edge_y_m;
+    EXPECT_GE(command->linear_mps, kVelocityAvoidMps - 1e-9) << box_edge_y_m;
+    EXPECT_LE(command->linear_mps, kVelocityMaxMps + 1e-9) << box_edge_y_m;
+    if (box_edge_y_m == 0.3) {
+      nearest_mps = command->linear_mps;
+    }
+    farthest_mps = command->linear_mps;
+    previous_mps = command->linear_mps;
+  }
+  EXPECT_NEAR(nearest_mps, kVelocityAvoidMps, 0.1);  // d = 0.3 is just outside the hard clearance
+  EXPECT_NEAR(farthest_mps, kVelocityMaxMps, 1e-9);  // d = 1.0 is beyond the full speed clearance
+}
+
+// The open floor is driven at v_max; the slow zone still limits to v_slow.
+TEST(LocalPlanSpeed, OpenFloorReachesVMaxAndSlowZoneStillLimits) {
+  const std::vector<Point2D> path = makeStraightPath(8.0);
+  const LocalGrid grid = makeEmptyGrid();
+  LocalPlanLayer layer{makeLocalPlanParameters()};
+  const std::optional<Twist2D> open_command = layer.compute(makeContext(path, &grid, 0.0));
+  ASSERT_TRUE(open_command.has_value());
+  EXPECT_NEAR(open_command->linear_mps, kVelocityMaxMps, 1e-9);
+  EXPECT_NEAR(layer.diagnostics().speed_limit_mps, kVelocityMaxMps, 1e-9);
+
+  LocalPlanContext slow_context = makeContext(path, &grid, 0.05);
+  slow_context.is_slow_zone_occupied = true;
+  const std::optional<Twist2D> slow_command = layer.compute(slow_context);
+  ASSERT_TRUE(slow_command.has_value());
+  EXPECT_LE(slow_command->linear_mps, 0.25 + 1e-9);  // v_slow
+}
+
+// The full speed clearance beyond the check distance is not seen: an obstacle farther than
+// speed_check_m along the path does not slow the layer down.
+TEST(LocalPlanSpeed, ObstacleBeyondSpeedCheckDistanceDoesNotSlowDown) {
+  const std::vector<Point2D> path = makeStraightPath(8.0);
+  LocalGrid grid = makeEmptyGrid();
+  fillRectangle(grid, Rectangle{2.4, 2.7, 0.3, 0.7});  // more than speed_check_m + full clearance ahead
+  LocalPlanParameters parameters = makeLocalPlanParameters();
+  parameters.search.clearance_weight = 0.0;
+  LocalPlanLayer layer{parameters};
+  const std::optional<Twist2D> command = layer.compute(makeContext(path, &grid, 0.0));
+  ASSERT_TRUE(command.has_value());
+  EXPECT_NEAR(command->linear_mps, kVelocityMaxMps, 1e-9);
 }
 
 // D-8: the premises.
