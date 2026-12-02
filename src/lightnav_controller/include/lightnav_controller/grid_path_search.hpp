@@ -65,6 +65,11 @@ class GridPathSearch {
                               const std::vector<std::uint8_t>& forbidden_cells,
                               const GridPathSearchParameters& parameters);
 
+  // True when the cell containing the body-frame point was passable in the last search() (not
+  // occupied, not forbidden, not inside the hard clearance; the start cell is exempt from the
+  // clearance). False outside the grid, for a grid of another size, or before any search.
+  bool wasPassableInLastSearch(const LocalGrid& grid, const Point2D& point_in_body) const;
+
  private:
   struct OpenEntry {
     double estimated_total_cost;

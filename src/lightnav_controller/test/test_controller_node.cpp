@@ -607,3 +607,59 @@ TEST_F(ControllerNodeClearMemoryOnStuck, ReferenceRotationDelayWithoutClear) {
   EXPECT_GE(delay_s, kRotateAfterSeconds - 0.15);
   EXPECT_LE(delay_s, kRotateAfterSeconds + 0.3);
 }
+
+// Local plan parameters (issue #113). The layer is off by default.
+TEST_F(ControllerNodeLifecycle, LocalPlanParametersHaveSafeDefaultsAndRuntimeClasses) {
+  EXPECT_FALSE(node_->get_parameter("local_plan_enabled").as_bool());
+  EXPECT_DOUBLE_EQ(node_->get_parameter("local_plan_min_clearance_m").as_double(), 0.25);
+  EXPECT_DOUBLE_EQ(node_->get_parameter("local_goal_distance_m").as_double(), 2.5);
+  EXPECT_EQ(node_->get_parameter("local_plan_max_expanded_cells").as_int(), 6400);
+  EXPECT_DOUBLE_EQ(node_->get_parameter("local_plan_full_speed_clearance_m").as_double(), 0.8);
+  EXPECT_DOUBLE_EQ(node_->get_parameter("local_plan_speed_check_m").as_double(), 1.0);
+  configureAndActivate();
+
+  // Full speed clearance: safety (only larger); speed check distance: tuning.
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("local_plan_full_speed_clearance_m", 0.5)).successful);
+  EXPECT_TRUE(node_->set_parameter(rclcpp::Parameter("local_plan_full_speed_clearance_m", 1.0)).successful);
+  EXPECT_TRUE(node_->set_parameter(rclcpp::Parameter("local_plan_speed_check_m", 0.5)).successful);
+  EXPECT_TRUE(node_->set_parameter(rclcpp::Parameter("local_plan_speed_check_m", 2.0)).successful);
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("local_plan_speed_check_m", 0.0)).successful);
+
+  // Read-only after construction.
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("local_plan_enabled", true)).successful);
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("local_plan_max_expanded_cells", 100)).successful);
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("local_plan_publish_rate_hz", 1.0)).successful);
+
+  // Tuning: both directions. The clearance weight may be 0 (shortest path).
+  EXPECT_TRUE(node_->set_parameter(rclcpp::Parameter("local_goal_distance_m", 2.0)).successful);
+  EXPECT_TRUE(node_->set_parameter(rclcpp::Parameter("local_goal_distance_m", 3.0)).successful);
+  EXPECT_TRUE(node_->set_parameter(rclcpp::Parameter("local_plan_clearance_weight", 0.0)).successful);
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("local_plan_clearance_weight", -1.0)).successful);
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("local_plan_lookahead_m", 0.0)).successful);
+
+  // Safety: only to the conservative side of the startup value (larger).
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("local_plan_min_clearance_m", 0.1)).successful);
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("local_plan_min_clearance_m", 0.0)).successful);
+  EXPECT_TRUE(node_->set_parameter(rclcpp::Parameter("local_plan_min_clearance_m", 0.4)).successful);
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("local_plan_command_check_m", 0.3)).successful);
+  EXPECT_TRUE(node_->set_parameter(rclcpp::Parameter("local_plan_command_check_m", 0.8)).successful);
+}
+
+TEST_F(ControllerNodeLifecycle, ConfigureActivateAndShutdownWorkWithLocalPlanEnabled) {
+  auto enabled_node = std::make_shared<lightnav_controller::ControllerNode>(
+      rclcpp::NodeOptions().parameter_overrides({rclcpp::Parameter("max_path_deviation_m", 2.5),
+                                                 rclcpp::Parameter("local_plan_enabled", true)}));
+  ASSERT_EQ(enabled_node->configure().label(), "inactive");
+  ASSERT_EQ(enabled_node->activate().label(), "active");
+  // A runtime change reaches the live layer without error.
+  EXPECT_TRUE(enabled_node->set_parameter(rclcpp::Parameter("local_goal_distance_m", 2.0)).successful);
+  EXPECT_EQ(enabled_node->shutdown().label(), "finalized");
+  EXPECT_TRUE(enabled_node->isReleased());
+}
+
+TEST_F(ControllerNodeLifecycle, ConfigureFailsOnInvalidLocalPlanParameters) {
+  auto invalid_node = std::make_shared<lightnav_controller::ControllerNode>(
+      rclcpp::NodeOptions().parameter_overrides({rclcpp::Parameter("max_path_deviation_m", 2.5),
+                                                 rclcpp::Parameter("local_plan_min_clearance_m", -0.1)}));
+  EXPECT_EQ(invalid_node->configure().label(), "unconfigured");
+}
