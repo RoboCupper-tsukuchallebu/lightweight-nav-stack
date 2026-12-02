@@ -15,8 +15,8 @@ double distanceBetween(const Point2D& first, const Point2D& second) {
   return std::hypot(first.x_m - second.x_m, first.y_m - second.y_m);
 }
 
-// Segments shorter than this have no usable direction (duplicated waypoints).
-constexpr double kMinimumSegmentLengthM = 1e-9;
+// Segments shorter than this (1 mm) have no usable direction (duplicated waypoints).
+constexpr double kMinimumSegmentLengthM = 1e-3;
 
 double normalizeAngleRad(double angle_rad) { return std::atan2(std::sin(angle_rad), std::cos(angle_rad)); }
 

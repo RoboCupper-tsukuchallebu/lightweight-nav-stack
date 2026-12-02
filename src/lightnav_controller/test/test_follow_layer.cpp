@@ -291,9 +291,9 @@ TEST(NearestPointHeading, OutboundVehicleDoesNotJumpToReturnLeg) {
   layer.tryAcceptPath(1, 1, outAndBackPath(0.06));
   const auto indices = driveOutboundAndCollectIndices(layer, 0.0, 9.8);
   ASSERT_FALSE(indices.empty());
+  // A-3 (index <= turnaround + pass_index_margin, so has_passed stays false) follows from this.
   for (const std::size_t index : indices) {
     EXPECT_LE(index, kTurnaroundIndex);
-    EXPECT_LE(index, kTurnaroundIndex + kPassIndexMargin);
   }
   EXPECT_GE(indices.back(), 47u);  // the index still follows the vehicle along the outbound leg
 }
@@ -347,7 +347,8 @@ TEST(NearestPointHeading, PathStartingBehindVehicleKeepsIndexZeroAndRotates) {
     EXPECT_EQ(result.closest_index, 0u);
     ASSERT_TRUE(result.output.is_asserted);
     EXPECT_DOUBLE_EQ(result.output.twist.linear_mps, 0.0);
-    EXPECT_DOUBLE_EQ(std::fabs(result.output.twist.angular_rps), 0.3);
+    EXPECT_DOUBLE_EQ(std::fabs(result.output.twist.angular_rps),
+                     FollowParameters{}.w_rotate_rps);
   }
 }
 
@@ -401,4 +402,78 @@ TEST(NearestPointHeading, PathWithoutRealSegmentIsNotFiltered) {
   FollowLayer layer{FollowParameters{}};
   ASSERT_TRUE(layer.tryAcceptPath(1, 1, {{0.0, 0.0}, {0.0, 0.0}, {0.0, 0.0}}));
   EXPECT_NEAR(layer.compute(Pose2D{0.0, 0.0, kPi}, freshInputs()).path_deviation_m, 0.0, 1e-9);
+}
+
+namespace {
+
+constexpr double kYawStepRad = 0.05;
+constexpr double kNearestHeadingLimitRad = 2.0;  // the default of FollowParameters
+
+// Facing yaw above this (pi - limit), the return leg (direction pi) becomes a candidate.
+constexpr double kReturnLegVisibleYawRad = kPi - kNearestHeadingLimitRad;
+
+// Index after driving the outbound leg with heading 0 and y = 0 up to x_m.
+std::size_t driveOutboundStraightTo(FollowLayer& layer, double x_m) {
+  std::size_t index = 0;
+  for (double position_m = 0.0; position_m <= x_m + 1e-9; position_m += 0.05) {
+    index = layer.compute(Pose2D{position_m, 0.0, 0.0}, freshInputs()).closest_index;
+  }
+  return index;
+}
+
+}  // namespace
+
+// M2: turning around at the end of the outbound leg. The index stops at 49 (the turnaround point
+// 50 faces pi), does not move while the vehicle still faces the outbound direction, never goes
+// back while it rotates, and reaches the return leg once the vehicle drives back facing pi.
+TEST(NearestPointHeading, TurnAroundByRotatingInPlaceMovesToReturnLeg) {
+  FollowLayer layer{FollowParameters{}};
+  layer.tryAcceptPath(1, 1, outAndBackPath(0.06));
+  ASSERT_EQ(driveOutboundStraightTo(layer, 9.8), 49u);
+
+  std::size_t previous_index = 49;
+  for (double yaw_rad = kYawStepRad; yaw_rad <= kPi + 1e-9; yaw_rad += kYawStepRad) {
+    SCOPED_TRACE(yaw_rad);
+    const std::size_t index = layer.compute(Pose2D{9.8, 0.0, yaw_rad}, freshInputs()).closest_index;
+    EXPECT_GE(index, previous_index);
+    if (yaw_rad < kReturnLegVisibleYawRad) {
+      EXPECT_EQ(index, 49u);
+    }
+    previous_index = index;
+  }
+
+  std::size_t index = previous_index;
+  for (double x_m = 9.75; x_m >= 9.0 - 1e-9; x_m -= 0.05) {
+    const std::size_t next_index = layer.compute(Pose2D{x_m, 0.05, kPi}, freshInputs()).closest_index;
+    EXPECT_GE(next_index, index);
+    index = next_index;
+  }
+  EXPECT_GT(index, kTurnaroundIndex);
+  EXPECT_GE(index, 54u);  // x = 9.0 on the return leg is index 55
+  EXPECT_LE(index, 56u);
+}
+
+// M1: the limit of the protection. Once the heading of a vehicle on the outbound leg swings beyond
+// pi - 2.0 (about 65 degrees) away from the outbound direction, the return leg (direction pi)
+// becomes a candidate again and the index can jump to it. Only the heading is checked, not which
+// leg is nearer, so a vehicle that is nearer to the return leg then jumps (an avoidance arc, a
+// STUCK rotation or a yaw jump of the pose can cause such a swing within 2.5 m of the turnaround).
+TEST(NearestPointHeading, ProtectionEndsWhenHeadingSwingsBeyondPiMinusLimit) {
+  FollowLayer layer{FollowParameters{}};
+  layer.tryAcceptPath(1, 1, outAndBackPath(0.06));
+  ASSERT_EQ(driveOutboundStraightTo(layer, 9.0), 45u);
+
+  double first_jump_yaw_rad = -1.0;
+  for (double yaw_rad = 0.0; yaw_rad <= kPi + 1e-9; yaw_rad += kYawStepRad) {
+    // Nearer to the return leg (y = 0.05 against 0.06 offset) than to the outbound leg.
+    const std::size_t index = layer.compute(Pose2D{9.0, 0.05, yaw_rad}, freshInputs()).closest_index;
+    if (yaw_rad < kReturnLegVisibleYawRad) {
+      EXPECT_EQ(index, 45u) << "yaw " << yaw_rad;
+    }
+    if (first_jump_yaw_rad < 0.0 && index > kTurnaroundIndex) {
+      first_jump_yaw_rad = yaw_rad;
+    }
+  }
+  EXPECT_GE(first_jump_yaw_rad, kReturnLegVisibleYawRad);
+  EXPECT_LT(first_jump_yaw_rad, kReturnLegVisibleYawRad + kYawStepRad + 1e-9);
 }
