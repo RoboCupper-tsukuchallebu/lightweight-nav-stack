@@ -19,6 +19,9 @@ struct FollowParameters {
   double k_end_per_s{0.5};
   double goal_tolerance_m{0.3};
   double rotate_in_place_heading_rad{1.2};
+  // Nearest point candidates whose path direction differs from the vehicle heading by more than
+  // this are skipped (Issue #113). A value above pi (3.15) disables the filter.
+  double nearest_max_heading_difference_rad{2.0};
 };
 
 struct FollowInputs {
@@ -53,12 +56,17 @@ class FollowLayer {
   const std::vector<Point2D>& pathPoints() const { return path_points_; }
 
  private:
+  // True when the path direction at the point differs from the vehicle heading by more than
+  // nearest_max_heading_difference_rad. False when the point has no direction.
+  bool isOpposedToHeading(std::size_t index, double vehicle_yaw_rad) const;
+
   FollowParameters parameters_;
   bool is_aligning_{false};
   std::uint32_t session_id_{0};
   std::uint32_t path_id_{0};
   std::vector<Point2D> path_points_;
   std::vector<double> cumulative_length_m_;  // arc length from index 0
+  std::vector<double> path_heading_rad_;     // path direction at each point (NaN: none)
   std::size_t closest_index_{0};
 };
 

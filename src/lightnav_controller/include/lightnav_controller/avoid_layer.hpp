@@ -6,6 +6,7 @@
 #include <optional>
 #include <vector>
 
+#include "lightnav_controller/occupancy_threshold.hpp"
 #include "lightnav_controller/types.hpp"
 
 namespace lightnav_controller {

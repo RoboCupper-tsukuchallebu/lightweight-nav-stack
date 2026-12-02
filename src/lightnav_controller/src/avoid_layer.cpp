@@ -17,8 +17,6 @@ Point2D arcPointInBody(double curvature_per_m, double arc_length_m) {
 
 namespace {
 
-constexpr std::int8_t kOccupiedThreshold = 50;
-
 double distanceBetween(const Point2D& first, const Point2D& second) {
   return std::hypot(first.x_m - second.x_m, first.y_m - second.y_m);
 }
@@ -121,7 +119,7 @@ bool LocalGrid::isOccupiedInBody(double body_x_m, double body_y_m) const {
     return false;
   }
   const std::size_t cell_index = static_cast<std::size_t>(row) * width_cells + static_cast<std::size_t>(column);
-  return cell_index < cells.size() && cells[cell_index] >= kOccupiedThreshold;
+  return cell_index < cells.size() && cells[cell_index] >= kOccupiedCellThreshold;
 }
 
 std::vector<ArcCandidate> evaluateArcCandidates(const LocalGrid& grid, const Pose2D& pose,

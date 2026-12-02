@@ -32,7 +32,7 @@ Runtime parameters are applied between control cycles without resetting the held
 
 | Class | Parameters |
 |---|---|
-| Tuning (both directions) | `lookahead_m`, `search_window_m`, `v_max`, `v_slow`, `w_max`, `w_rotate`, `v_avoid`, `k_end`, `goal_tolerance_m`, `rotate_in_place_heading_threshold_rad`, `w_path`, `w_heading`, `w_smooth`, `arc_candidate_count`, `stuck_timeout_s` |
+| Tuning (both directions) | `lookahead_m`, `search_window_m`, `nearest_max_heading_difference_rad`, `v_max`, `v_slow`, `w_max`, `w_rotate`, `v_avoid`, `k_end`, `goal_tolerance_m`, `rotate_in_place_heading_threshold_rad`, `w_path`, `w_heading`, `w_smooth`, `arc_candidate_count`, `stuck_timeout_s` |
 | Safety (at most startup value) | `v_min`, `max_path_deviation_m`, `pose_timeout_s`, `obstacle_status_timeout_s`, `grid_timeout_s`, `arc_step_m`, `rejoin_distance_m` |
 | Safety (at least startup value) | `avoid_trigger_m`, `avoid_release_m`, `arc_length_m`, `avoid_release_hold_s` |
 | Read-only after construction | `grid_frame`, `control_hz`, `arc_markers_rate_hz`, `clear_memory_on_stuck`, `clear_memory_min_interval_s`, `clear_memory_service`, `clear_memory_hold_s`, `use_sim_time` |
@@ -62,6 +62,23 @@ User decision 2026-11-30 (Issue #79): when the controller reports STUCK it calls
 - Each call is logged as a warning (`STUCK: requesting obstacle memory clear`), and the response as info (success) or warning (failure). `FollowStatus` has no field for it (adding one changes the message contract of Issue #1).
 - The clear does not delay STUCK or its rotation (user decision 2026-11-30). The stale report stops the robot (`OBSTACLE_STALE`) and the grid is missing for a while, which normally restarts the wait of the avoid layer. After a call the avoid layer keeps the waiting start for `clear_memory_hold_s`: if the path is still blocked when the inputs return, the wait resumes from the original start with the same rotation direction. With the defaults: BLOCKED at 0 s, STUCK and the call at 10 s, stale until about 12 s, rotation at about 12 s as without the call. If `memory_reset_report_s` is longer than `stuck_rotate_after_s`, the rotation starts when the stale report ends (the safety gate stops every command while ObstacleStatus is stale). If the clear freed the path, the robot moves on and a later block is a new wait. `is_stuck` is false during the stale report.
 - Risk: the clear also forgets real obstacles that only the memory holds, such as a low object within the LiDAR minimum range in front of the robot. After the stale period the robot can drive towards it. Set `clear_memory_on_stuck: false` where that is not acceptable.
+
+### Nearest point search and path direction
+
+The nearest point is searched forward from the previous index within `search_window_m`. Points whose path direction (the direction of the segment starting at the point; the last point uses the previous segment) differs from the vehicle heading by more than `nearest_max_heading_difference_rad` (default 2.0 rad, tuning in both directions) are skipped. This keeps the index from jumping to a return leg that runs over the same ground as the outbound leg: `closest_index` then stays at or before the turnaround waypoint instead of passing it, so mission's `has_passed` (`closest_index > waypoint index + pass_index_margin`) does not skip the waypoint (observed on 2026-12-02).
+
+- The previous index is always a candidate whatever its direction, so the index never moves backward and is never lost.
+- A single right-angle corner (about 1.57 rad) is not skipped. A turn sharper than the limit, such as a U-turn, is skipped until the vehicle has rotated toward the new direction; the existing in-place rotation does that.
+- When a path starts behind the vehicle (just after a replan), `closest_index` stays 0 and the vehicle rotates in place; once it faces the path the points become candidates again.
+- A duplicated waypoint takes the direction of the next real segment. A path without any real segment is not filtered.
+- The filter is enabled by default (2.0 rad; user decision S2=a of Issue #113), so it also affects outdoor runs. Any value above pi (for example 3.15) disables it and restores the previous behavior; a course that needs that sets 3.15 in its YAML.
+- While the vehicle faces away from the path direction (for example after an avoidance detour that leaves it heading opposite to the path), `closest_index`, `remaining_distance_m` and `path_deviation_m` hold the value of the last accepted point until the heading comes back within the limit.
+
+Limits of the protection (fixed by tests in `test_follow_layer.cpp`):
+
+- The filter only looks at the vehicle heading, not at which leg is nearer. Within `search_window_m` (5 m, i.e. 2.5 m before a turnaround) of a turnaround, once the heading swings more than `pi - nearest_max_heading_difference_rad` (about 65 degrees for 2.0 rad) away from the outbound direction, the return leg becomes a candidate again and the index can jump to it when it is nearer. An avoidance arc, a STUCK rotation or a jump of the pose yaw can cause such a swing. The turnaround waypoint can then be skipped as before.
+- At a turnaround the index stops one point before the turnaround point (index 49 for a turnaround at 50, because the point itself faces the return direction) while the vehicle faces the outbound direction. It moves on to the return leg only after the vehicle has rotated in place to about 65 degrees or more from the outbound direction (yaw above `pi - 2.0` rad = 1.14 rad for a 180 degree turn) and then drives back. The waypoint is reached by the distance condition (`arrival_radius_m`) or, after the rotation, by mission's pass-index condition.
+- A corner sharper than the limit (about 115 degrees for 2.0 rad; a right angle is not affected) hides its corner point until the vehicle has rotated toward the new direction. If the yaw estimate is wrong by more than the limit (for example with an unreliable heading, as in `localization_outdoor_nognss.yaml`), the index stays at the previous point and `closest_index`, `remaining_distance_m` and `path_deviation_m` stop updating while the error lasts. Check the sharpest corner of a course before using the default (see the pull request of Issue #113).
 
 ### Avoidance arc visualization
 
