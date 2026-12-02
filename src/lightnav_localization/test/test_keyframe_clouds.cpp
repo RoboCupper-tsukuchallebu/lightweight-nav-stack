@@ -23,8 +23,6 @@ namespace {
 // keeps only 0.01 s of it.
 constexpr double kEpochStampSec = 1764000000.123456;
 constexpr double kTrajectoryCsvStampResolutionSec = 0.01;
-// Half the resolution of trajectory.csv plus a margin for the double rounding of an epoch stamp.
-constexpr double kStampToleranceSec = 0.006;
 
 std::filesystem::path unique_directory(const std::string& name) {
   const auto unique = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
@@ -146,16 +144,61 @@ TEST(KeyframeClouds, NoTemporaryFileRemainsAfterASuccessfulSave) {
   std::filesystem::remove_all(directory);
 }
 
-// Saving without keyframes (the later stages of Localizer::save_map) leaves the keyframes.bin of the first one.
-TEST(KeyframeClouds, ASaveWithoutKeyframesKeepsTheExistingFile) {
+// A save without keyframes.bin deletes the one of an older map: it would sit next to a trajectory.csv that
+// it no longer belongs to.
+TEST(KeyframeClouds, ASaveWithoutKeyframesDeletesAnOldKeyframesBin) {
+  const std::filesystem::path directory = unique_directory("delete_stale");
+  const std::vector<KeyframeCloud> keyframes = make_keyframes({0, 1, 2}, 10.0);
+  write_map_outputs(make_output_parameters(directory, true), keyframes, make_trajectory_rows(keyframes));
+  ASSERT_TRUE(std::filesystem::exists(directory / "keyframes.bin"));
+
+  write_map_outputs(make_output_parameters(directory, false), keyframes, make_trajectory_rows(keyframes));
+
+  EXPECT_FALSE(std::filesystem::exists(directory / "keyframes.bin"));
+  for (const char* name : {"map.pcd", "trajectory.csv", "map.yaml"}) {
+    EXPECT_TRUE(std::filesystem::exists(directory / name)) << name;
+  }
+  std::filesystem::remove_all(directory);
+}
+
+// The later stages of one Localizer::save_map ask to keep the file the first stage wrote.
+TEST(KeyframeClouds, ALaterStageOfTheSameSaveKeepsTheFileTheFirstStageWrote) {
   const std::filesystem::path directory = unique_directory("keep_existing");
   const std::vector<KeyframeCloud> keyframes = make_keyframes({0, 1, 2}, 10.0);
   write_map_outputs(make_output_parameters(directory, true), keyframes, make_trajectory_rows(keyframes));
   const std::string before = read_whole_file(directory / "keyframes.bin");
+  MapOutputParameters later_stage = make_output_parameters(directory, false);
+  later_stage.should_keep_existing_keyframe_clouds = true;
 
-  write_map_outputs(make_output_parameters(directory, false), keyframes, make_trajectory_rows(keyframes));
+  write_map_outputs(later_stage, keyframes, make_trajectory_rows(keyframes));
 
   EXPECT_EQ(before, read_whole_file(directory / "keyframes.bin"));
+  std::filesystem::remove_all(directory);
+}
+
+TEST(KeyframeClouds, ASaveWithKeyframesOverwritesAnOldKeyframesBin) {
+  const std::filesystem::path directory = unique_directory("overwrite");
+  const std::vector<KeyframeCloud> first_keyframes = make_keyframes({0, 1, 2}, 10.0);
+  write_map_outputs(make_output_parameters(directory, true), first_keyframes, make_trajectory_rows(first_keyframes));
+  const std::vector<KeyframeCloud> second_keyframes = make_keyframes({0, 1, 2, 3, 4}, 20.0);
+
+  write_map_outputs(make_output_parameters(directory, true), second_keyframes, make_trajectory_rows(second_keyframes));
+
+  expect_same_keyframes(second_keyframes, read_keyframe_clouds((directory / "keyframes.bin").string()));
+  std::filesystem::remove_all(directory);
+}
+
+// Deleting the old keyframes.bin comes after the new map is in place: a failed save keeps the old one.
+TEST(KeyframeClouds, AFailedSaveWithoutKeyframesKeepsTheOldKeyframesBin) {
+  const std::filesystem::path directory = unique_directory("delete_after_failure");
+  const std::vector<KeyframeCloud> keyframes = make_keyframes({0, 1, 2}, 10.0);
+  write_map_outputs(make_output_parameters(directory, true), keyframes, make_trajectory_rows(keyframes));
+  std::filesystem::create_directory(temporary_path(directory, "map.yaml"));
+
+  EXPECT_THROW(write_map_outputs(make_output_parameters(directory, false), keyframes, make_trajectory_rows(keyframes)),
+               std::runtime_error);
+
+  EXPECT_TRUE(std::filesystem::exists(directory / "keyframes.bin"));
   std::filesystem::remove_all(directory);
 }
 
@@ -242,7 +285,7 @@ TEST(TrajectoryMatch, MatchesByStampAndTakesTheNodeIndexFromTheKeyframe) {
   write_trajectory_csv((directory / "trajectory.csv").string(), make_trajectory_rows(keyframes));
   const std::vector<TrajectoryPoint> read_back = read_trajectory_csv((directory / "trajectory.csv").string());
 
-  const TrajectoryMatch match = match_trajectory_to_keyframes(keyframes, read_back, kStampToleranceSec);
+  const TrajectoryMatch match = match_trajectory_to_keyframes(keyframes, read_back, kDefaultStampToleranceSec);
 
   EXPECT_TRUE(match.is_complete()) << describe_trajectory_mismatch(match);
   ASSERT_EQ(match.trajectory.size(), 4U);
@@ -261,7 +304,7 @@ TEST(TrajectoryMatch, DoesNotDependOnTheOrderOfTheRowsOrTheKeyframes) {
   std::swap(trajectory[0], trajectory[3]);
   std::swap(keyframes[1], keyframes[2]);
 
-  const TrajectoryMatch match = match_trajectory_to_keyframes(keyframes, trajectory, kStampToleranceSec);
+  const TrajectoryMatch match = match_trajectory_to_keyframes(keyframes, trajectory, kDefaultStampToleranceSec);
 
   EXPECT_TRUE(match.is_complete());
   ASSERT_EQ(match.trajectory.size(), 4U);
@@ -277,7 +320,7 @@ TEST(TrajectoryMatch, ASkippedRowIsDetectedAndLaterKeyframesKeepTheirOwnPose) {
   std::vector<TrajectoryPoint> trajectory = make_trajectory_rows(keyframes);
   trajectory.erase(trajectory.begin() + 2);
 
-  const TrajectoryMatch match = match_trajectory_to_keyframes(keyframes, trajectory, kStampToleranceSec);
+  const TrajectoryMatch match = match_trajectory_to_keyframes(keyframes, trajectory, kDefaultStampToleranceSec);
 
   EXPECT_FALSE(match.is_complete());
   EXPECT_EQ(match.unmatched_keyframe_positions, (std::vector<std::size_t>{2}));
@@ -297,7 +340,7 @@ TEST(TrajectoryMatch, ARowWithoutAKeyframeIsDetected) {
   stray.stamp_sec = 500.0;
   trajectory.push_back(stray);
 
-  const TrajectoryMatch match = match_trajectory_to_keyframes(keyframes, trajectory, kStampToleranceSec);
+  const TrajectoryMatch match = match_trajectory_to_keyframes(keyframes, trajectory, kDefaultStampToleranceSec);
 
   EXPECT_FALSE(match.is_complete());
   EXPECT_TRUE(match.unmatched_keyframe_positions.empty());
@@ -310,7 +353,7 @@ TEST(TrajectoryMatch, ATrajectoryOfAnotherDriveMatchesNothing) {
   const std::vector<KeyframeCloud> keyframes = make_keyframes({0, 1, 2}, 10.0);
   const std::vector<TrajectoryPoint> other = make_trajectory_rows(make_keyframes({0, 1, 2}, 7000.0));
 
-  const TrajectoryMatch match = match_trajectory_to_keyframes(keyframes, other, kStampToleranceSec);
+  const TrajectoryMatch match = match_trajectory_to_keyframes(keyframes, other, kDefaultStampToleranceSec);
 
   EXPECT_FALSE(match.is_complete());
   EXPECT_EQ(match.unmatched_keyframe_positions.size(), 3U);
@@ -323,7 +366,7 @@ TEST(TrajectoryMatch, KeyframesCloserThanTheToleranceAreNeverGuessed) {
   keyframes[1].stamp_sec = keyframes[0].stamp_sec + 0.004;
   std::vector<TrajectoryPoint> trajectory = make_trajectory_rows(keyframes);
 
-  const TrajectoryMatch match = match_trajectory_to_keyframes(keyframes, trajectory, kStampToleranceSec);
+  const TrajectoryMatch match = match_trajectory_to_keyframes(keyframes, trajectory, kDefaultStampToleranceSec);
 
   EXPECT_FALSE(match.is_complete());
   EXPECT_TRUE(match.trajectory.empty());
@@ -336,7 +379,7 @@ TEST(TrajectoryMatch, TwoRowsOfTheSameKeyframeAreBothRejected) {
   std::vector<TrajectoryPoint> trajectory = make_trajectory_rows(keyframes);
   trajectory.push_back(trajectory[1]);
 
-  const TrajectoryMatch match = match_trajectory_to_keyframes(keyframes, trajectory, kStampToleranceSec);
+  const TrajectoryMatch match = match_trajectory_to_keyframes(keyframes, trajectory, kDefaultStampToleranceSec);
 
   EXPECT_FALSE(match.is_complete());
   EXPECT_EQ(match.unmatched_keyframe_positions, (std::vector<std::size_t>{1}));
@@ -349,15 +392,50 @@ TEST(TrajectoryMatch, NonFiniteStampsNeverMatch) {
   keyframes[0].stamp_sec = std::numeric_limits<double>::quiet_NaN();
   trajectory[2].stamp_sec = std::numeric_limits<double>::infinity();
 
-  const TrajectoryMatch match = match_trajectory_to_keyframes(keyframes, trajectory, kStampToleranceSec);
+  const TrajectoryMatch match = match_trajectory_to_keyframes(keyframes, trajectory, kDefaultStampToleranceSec);
 
   EXPECT_FALSE(match.is_complete());
   EXPECT_EQ(match.unmatched_keyframe_positions, (std::vector<std::size_t>{0, 2}));
   EXPECT_EQ(match.unmatched_trajectory_rows, (std::vector<std::size_t>{0, 2}));
 }
 
+// The tolerance is inclusive, and the default (0.01 s) is the resolution of trajectory.csv for Unix-time stamps.
+TEST(TrajectoryMatch, TheToleranceIsInclusiveAndTheDefaultIsTheCsvResolution) {
+  EXPECT_DOUBLE_EQ(kDefaultStampToleranceSec, kTrajectoryCsvStampResolutionSec);
+  const std::vector<KeyframeCloud> keyframes = make_keyframes({0}, 100.0);
+  std::vector<TrajectoryPoint> trajectory = make_trajectory_rows(keyframes);
+
+  trajectory[0].stamp_sec = 100.0 + 0.0099;
+  EXPECT_TRUE(match_trajectory_to_keyframes(keyframes, trajectory).is_complete());
+  trajectory[0].stamp_sec = 100.0 - 0.0099;
+  EXPECT_TRUE(match_trajectory_to_keyframes(keyframes, trajectory).is_complete());
+  trajectory[0].stamp_sec = 100.0 + 0.0101;
+  EXPECT_FALSE(match_trajectory_to_keyframes(keyframes, trajectory).is_complete());
+  trajectory[0].stamp_sec = 100.0 - 0.0101;
+  EXPECT_FALSE(match_trajectory_to_keyframes(keyframes, trajectory).is_complete());
+  // Exactly representable in binary, so that the difference is exactly the tolerance.
+  trajectory[0].stamp_sec = 100.0 + 0.0625;
+  EXPECT_TRUE(match_trajectory_to_keyframes(keyframes, trajectory, 0.0625).is_complete());
+  EXPECT_FALSE(match_trajectory_to_keyframes(keyframes, trajectory, 0.0624).is_complete());
+}
+
+// Keyframes one second apart (the least the time trigger gives) are never confused at the default tolerance.
+TEST(TrajectoryMatch, KeyframesOneSecondApartAreNotConfusedAtTheDefaultTolerance) {
+  const std::vector<KeyframeCloud> keyframes = make_keyframes({0, 1, 2}, 100.0);
+  std::vector<TrajectoryPoint> trajectory = make_trajectory_rows(keyframes);
+  for (TrajectoryPoint& point : trajectory) point.stamp_sec += 0.009;
+
+  const TrajectoryMatch match = match_trajectory_to_keyframes(keyframes, trajectory);
+
+  EXPECT_TRUE(match.is_complete());
+  ASSERT_EQ(match.trajectory.size(), 3U);
+  for (const TrajectoryPoint& point : match.trajectory) {
+    EXPECT_DOUBLE_EQ(point.map_to_base.translation().x(), 10.0 * point.node_index);
+  }
+}
+
 TEST(TrajectoryMatch, EmptyInputsMatchCompletely) {
-  EXPECT_TRUE(match_trajectory_to_keyframes({}, {}, kStampToleranceSec).is_complete());
+  EXPECT_TRUE(match_trajectory_to_keyframes({}, {}, kDefaultStampToleranceSec).is_complete());
 }
 
 TEST(TrajectoryMatch, InvalidToleranceIsRejected) {
@@ -383,6 +461,6 @@ TEST(TrajectoryMatch, EpochStampsMoveByHalfTheCsvResolutionSoTheToleranceNeedsAM
   const double difference_sec = std::abs(read_back[0].stamp_sec - keyframe.stamp_sec);
 
   EXPECT_NEAR(difference_sec, kTrajectoryCsvStampResolutionSec / 2.0, 1e-6);
-  EXPECT_TRUE(match_trajectory_to_keyframes(keyframes, read_back, kStampToleranceSec).is_complete());
+  EXPECT_TRUE(match_trajectory_to_keyframes(keyframes, read_back, kDefaultStampToleranceSec).is_complete());
   std::filesystem::remove_all(directory);
 }

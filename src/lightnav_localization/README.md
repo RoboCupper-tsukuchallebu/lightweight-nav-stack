@@ -36,7 +36,7 @@ LiDAR・車輪オドメトリ・GPSをGTSAMの固定長窓の姿勢グラフで�
 
 `read_trajectory_csv` が返す `node_index` は行番号であり、そのまま `keyframes.bin` と組み合わせると、再起動より後のキーフレームが隣の行の姿勢で地図に置かれる。突き合わせには `match_trajectory_to_keyframes(keyframes, rows, stamp_tolerance_s)` を使う。`stamp` が許容差以内の組を 1 対 1 で対応づけて `node_index` をキーフレームのものに直し、対応しない行・キーフレームは一覧にして返す（近すぎて 1 つに決まらない組も推測せず不一致にする）。`loop_closure_probe` もこれを使い、不一致なら終了コード 1 で止まる。
 
-`trajectory.csv` の `stamp_sec` は有効数字 12 桁で書かれるので、Unix 時間の stamp（整数部 10 桁）は 0.01 s に丸められ、`keyframes.bin`（float64 のまま）との差は最大 0.005 s になる（double の表現誤差でわずかに超える: 1764000000.125 で 0.0050001 s）。許容差はちょうど 0.005 s ではなく、余裕をもたせた値（`loop_closure_probe` は 0.006 s）にする。
+`trajectory.csv` の `stamp_sec` は有効数字 12 桁で書かれるので、Unix 時間の stamp（整数部 10 桁）は 0.01 s に丸められ、`keyframes.bin`（float64 のまま）との差は最大 0.005 s になる（double の表現誤差でわずかに超える: 1764000000.125 で 0.0050001 s）。許容差の既定は 0.01 s（`kDefaultStampToleranceSec`。キーフレームは 1 s か 1 m 以上離れるので、近い 2 つを取り違えにくい。近すぎて決められない組は推測せず不一致にする）。ちょうど 0.005 s では足りない。
 
 ## 起動
 
@@ -177,7 +177,7 @@ W-1 は既定で無効。スリップ判定の根拠は LiDAR の照合だけな
 | `loop_closure_min_path_gap_m` / `loop_closure_query_spacing_m` | 50.0 / 10.0 | 経路に沿ってこれ以上離れた組だけを候補にする / 経路に沿ってこの間隔で照合する |
 | `loop_closure_search_radius_m` / `loop_closure_search_radius_per_m` / `loop_closure_max_search_radius_m` | 5.0 / 0.05 / 20.0 | 推定上で近い組を探す半径。基本 + 経路長 × 係数、上限つき |
 | `loop_closure_max_rounds` | 3 | 検出と最適化を繰り返す最大回数（1 回目の補正で次の候補が見つかる） |
-| `map_save_keyframe_clouds` | false | 保存時に `keyframes.bin`（全キーフレームの点群。30 分で約 100 MB）も書く。`loop_closure_probe` でループ検出を後から試すためのもの。他のファイルと同じく `.tmp` に書いてから rename する（書き込みに失敗しても、前の地図一式と `keyframes.bin` は残る）。`false` のときは書かず、あるファイルにも触らない。`trajectory.csv` との突き合わせ方は「`keyframes.bin` と `trajectory.csv` の突き合わせ」を見る |
+| `map_save_keyframe_clouds` | false | 保存時に `keyframes.bin`（全キーフレームの点群。37 分で約 84 MB）も書く。`loop_closure_probe` でループ検出を後から試すためのもの。他のファイルと同じく `.tmp` に書いてから rename する（書き込みに失敗しても、前の地図一式と `keyframes.bin` は残る）。`false` のときは書かず、同じディレクトリに古い `keyframes.bin` があれば（新しい地図と食い違うので）保存のあとで消す。`trajectory.csv` との突き合わせ方は「`keyframes.bin` と `trajectory.csv` の突き合わせ」を見る |
 | `lidar_odom_slip_gate_yaw_rad` | 0.0 | 既定では拡張ゲートは無効。既存ゲートより大きい値を設定すると有効になる。直進中・停止中とスリップを区別する独立の根拠がないため。有効にすると直進中に最大この値まで yaw の誤照合を通す。車輪 yaw レートが閾値未満の場合に既存ゲートとこの値の大きい方を使い、収束・inlier・並進ゲートも必要 |
 | `lidar_odom_slip_wheel_yaw_rate_rad_s` / `lidar_odom_slip_wheel_rate_window_s` | 0.05 / 0.05 | 拡張ゲートの車輪 yaw レート閾値（rad/s）と、その計測窓（秒、有限かつ正） |
 | `visualization_enabled` | true | `map_cloud` と `path` を出す。false で両方とも作らない |

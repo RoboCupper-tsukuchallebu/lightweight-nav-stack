@@ -24,9 +24,6 @@ using namespace lightnav_localization;
 
 namespace {
 
-// trajectory.csv keeps 12 significant digits: a Unix-time stamp is rounded to 0.01 s (error up to 0.005 s).
-constexpr double kTrajectoryStampToleranceS = 0.006;
-
 bool apply_setting(LoopClosureParameters& parameters, const std::string& name, double value) {
   const std::map<std::string, double*> real_settings{
       {"min_path_gap_m", &parameters.minimum_path_gap_m},
@@ -107,7 +104,7 @@ int main(int argument_count, char** arguments) {
     const std::vector<KeyframeCloud> keyframes = read_keyframe_clouds(directory + "/keyframes.bin");
     // trajectory.csv has no node index column and leaves out the keyframes without a pose: pair by stamp.
     const TrajectoryMatch match = match_trajectory_to_keyframes(
-        keyframes, read_trajectory_csv(directory + "/trajectory.csv"), kTrajectoryStampToleranceS);
+        keyframes, read_trajectory_csv(directory + "/trajectory.csv"));
     if (!match.is_complete()) {
       std::fprintf(stderr, "keyframes.bin does not match trajectory.csv: %s\n",
                    describe_trajectory_mismatch(match).c_str());

@@ -872,6 +872,7 @@ bool Localizer::save_map(const MapOutputParameters& parameters, MapOutputResult&
     result = write_map_outputs(output_parameters, self.mapping_keyframes,
                                make_trajectory(self.mapping_keyframes, poses));
     // The keyframe clouds do not depend on the poses: the first stage has written them.
+    output_parameters.should_keep_existing_keyframe_clouds = parameters.should_write_keyframe_clouds;
     output_parameters.should_write_keyframe_clouds = false;
     char line[128];
     std::snprintf(line, sizeof(line), "%s map written %.1f s after the start of the save", stage_name,

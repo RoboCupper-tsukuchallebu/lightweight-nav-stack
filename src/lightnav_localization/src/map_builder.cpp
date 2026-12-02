@@ -60,6 +60,16 @@ void rename_outputs_into_place(const std::string& directory, bool has_keyframe_c
   }
 }
 
+// A keyframes.bin left from an older save must not stay next to the new trajectory.csv.
+void remove_stale_keyframe_clouds(const std::string& directory) {
+  std::error_code remove_error;
+  std::filesystem::remove(join_path(directory, kKeyframeCloudsName), remove_error);
+  if (remove_error) {
+    throw std::runtime_error(std::string("cannot remove the old ") + kKeyframeCloudsName + ": " +
+                             remove_error.message());
+  }
+}
+
 }  // namespace
 
 PointList build_map_points(const std::vector<KeyframeCloud>& keyframes,
@@ -335,6 +345,9 @@ MapOutputResult write_map_outputs(const MapOutputParameters& parameters,
     }
     write_map_metadata(join_path(directory, temporary_name("map.yaml")), metadata);
     rename_outputs_into_place(directory, parameters.should_write_keyframe_clouds);
+    if (!parameters.should_write_keyframe_clouds && !parameters.should_keep_existing_keyframe_clouds) {
+      remove_stale_keyframe_clouds(directory);
+    }
   } catch (...) {
     remove_temporary_outputs(directory);
     throw;

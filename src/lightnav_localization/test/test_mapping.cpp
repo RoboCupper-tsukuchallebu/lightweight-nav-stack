@@ -651,7 +651,6 @@ TEST(MapBuilder, MappingSaveSurvivesOptimizationFailure) {
 // restarted at 20 s) pairs with trajectory.csv by stamp, node index by node index. The row number of
 // trajectory.csv is not the node index of the keyframe after the restart.
 TEST(MapBuilder, SavedKeyframesPairWithTheTrajectoryByStampAfterAWindowRestart) {
-  constexpr double kStampToleranceSec = 0.006;
   const std::filesystem::path output_directory = unique_directory("keyframes_pairing");
   const MappingRun mapping = run_mapping(
       kKCourse, true, -1.0, -1.0, true, 1.01, 0.2, output_directory, 20.0, -1.0, -1.0, {}, {}, true,
@@ -661,7 +660,7 @@ TEST(MapBuilder, SavedKeyframesPairWithTheTrajectoryByStampAfterAWindowRestart) 
   const std::vector<TrajectoryPoint> rows = read_trajectory_csv((output_directory / "trajectory.csv").string());
   ASSERT_GT(keyframes.size(), 10U);
 
-  const TrajectoryMatch match = match_trajectory_to_keyframes(keyframes, rows, kStampToleranceSec);
+  const TrajectoryMatch match = match_trajectory_to_keyframes(keyframes, rows);
 
   EXPECT_TRUE(match.is_complete()) << describe_trajectory_mismatch(match);
   ASSERT_EQ(match.trajectory.size(), keyframes.size());

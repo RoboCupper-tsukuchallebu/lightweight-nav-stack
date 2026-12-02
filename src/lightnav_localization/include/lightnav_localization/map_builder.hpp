@@ -38,10 +38,16 @@ struct MapOutputParameters {
   bool has_gps_origin = false;
   GpsOrigin gps_origin;
   std::string created;  // ISO-8601 UTC, e.g. 2026-01-02T03:04:05Z
-  // Also writes keyframes.bin (every keyframe cloud in its base frame). Large: about 100 MB per 30 min.
+  // Also writes keyframes.bin (every keyframe cloud in its base frame). Large: about 84 MB per 37 min
+  // (1900 keyframes, 7 million points; measured on a Mac with the 2026-11-25 drive).
   // Written like the other outputs (under kTemporarySuffix, then renamed), so a failure leaves the
-  // previous keyframes.bin as it was. false leaves any existing keyframes.bin untouched.
+  // previous keyframes.bin as it was. When false, an existing keyframes.bin is deleted after the new map is in
+  // place (it belongs to an older map): unless should_keep_existing_keyframe_clouds is set.
   bool should_write_keyframe_clouds = false;
+  // Set by a caller that writes the same map several times (Localizer::save_map stages): the keyframes.bin
+  // already in the directory was written by this save, so a later write with should_write_keyframe_clouds
+  // false must not delete it.
+  bool should_keep_existing_keyframe_clouds = false;
   // Localizer::save_map only: runs the loop closing between the optimized and the final stage. The caller
   // decides (the node passes true only for ~/save_map), so the stop-time save never closes loops.
   bool should_close_loops = false;
@@ -93,6 +99,10 @@ struct TrajectoryMatch {
   bool is_complete() const { return unmatched_keyframe_positions.empty() && unmatched_trajectory_rows.empty(); }
 };
 
+// Default tolerance of match_trajectory_to_keyframes: above the 0.005 s that trajectory.csv's rounding can move a
+// stamp by (see below), and well below the spacing of keyframes (1 s or more apart in time, or 1 m of travel).
+constexpr double kDefaultStampToleranceSec = 0.01;
+
 // Matches each row to the keyframe whose stamp is within `stamp_tolerance_s` (inclusive), by stamp and not by
 // position. Rows and keyframes with a non-finite stamp never match. Throws std::invalid_argument when the
 // tolerance is negative or not finite.
@@ -100,7 +110,7 @@ struct TrajectoryMatch {
 // 0.01 s, so the stamps of one keyframe differ by up to 0.005 s between the two files.
 TrajectoryMatch match_trajectory_to_keyframes(const std::vector<KeyframeCloud>& keyframes,
                                               const std::vector<TrajectoryPoint>& trajectory,
-                                              double stamp_tolerance_s);
+                                              double stamp_tolerance_s = kDefaultStampToleranceSec);
 
 // One line saying what did not match (counts and the first few positions); empty when `match` is complete.
 std::string describe_trajectory_mismatch(const TrajectoryMatch& match);
@@ -111,7 +121,8 @@ constexpr const char* kTemporarySuffix = ".tmp";
 // Creates `map_output_dir` if needed and writes map.pcd (binary, x y z), map.yaml and
 // trajectory.csv, and keyframes.bin when should_write_keyframe_clouds is set. Each file is written under its
 // name + kTemporarySuffix, then renamed in the order map.pcd, trajectory.csv, keyframes.bin, map.yaml. If
-// writing fails, the previous files are left untouched. Throws std::runtime_error on failure.
+// writing fails, the previous files are left untouched. Without should_write_keyframe_clouds, an existing
+// keyframes.bin is deleted after the renames (see MapOutputParameters). Throws std::runtime_error on failure.
 MapOutputResult write_map_outputs(const MapOutputParameters& parameters,
                                   const std::vector<KeyframeCloud>& keyframes,
                                   const std::vector<TrajectoryPoint>& trajectory);
