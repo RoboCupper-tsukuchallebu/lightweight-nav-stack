@@ -606,6 +606,7 @@ TEST_F(ControllerNodeClearMemoryOnStuck, ReferenceRotationDelayWithoutClear) {
   const double delay_s = stuckToRotationSeconds();
   EXPECT_GE(delay_s, kRotateAfterSeconds - 0.15);
   EXPECT_LE(delay_s, kRotateAfterSeconds + 0.3);
+}
 
 // Local plan parameters (issue #113). The layer is off by default.
 TEST_F(ControllerNodeLifecycle, LocalPlanParametersHaveSafeDefaultsAndRuntimeClasses) {
