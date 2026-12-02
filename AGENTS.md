@@ -16,7 +16,8 @@
 - **人の確認が要るもの**: ブランチの保護、ルールセット、リポジトリの設定の変更（エージェントは行わない）。
 - 仕様 Issue を参照しない PR（`Refs #` / `Closes #` が無いもの）は自動マージしない。例外は誤字・リンクの修正だけで、AGENTS.md・CLAUDE.md を変える PR は例外に含めない。
 - rebase・force push・履歴の書き換えはしません。取り込みは merge で行います。
-- **self-hosted runner（#50）**: `build-test (ubuntu-latest)` と `docker` は宅内の機械（ラベル `tsukuchalle-pixi` / `tsukuchalle-docker`）で動く。fork の PR は自分の ci.yml でこのラベルを指定できるので、外部の人の PR の workflow を承認する前に、必ず `.github/` の差分を読む（承認を求める設定は 2026-11-09 にユーザーの決定で入れた）。差分が `runs-on` や self-hosted に触れていれば承認しない。
+- **CI の runner**（2026-12-02 ユーザー決定「CI はセルフホスト以外も OK です」、PR #122）: CI は GitHub の runner で動く。`docker` と `no-nav2-dependency` は `ubuntu-latest`。`build-test` の ubuntu は `ubuntu-24.04` に固定している（チェック名は `build-test (ubuntu-latest)` のまま。ユーザー決定 2026-12-03）。固定の理由は ci.yml のコメント（golden の記録が libm 依存で 26.04 で落ちる。追跡は Issue #130）。
+- **自前の runner の登録が残っている**: ラベル `tsukuchalle-pixi` / `tsukuchalle-docker` / `tsukuchalle` の 2 台が offline のまま登録されている（#50 の名残）。この PR 以降の ci.yml は使わないが、fork の PR は自分の ci.yml の `runs-on` にこのラベルを書けるので、登録が残る間は宅内の機械に届く道が残る。外部の人の PR の workflow を承認する前に、必ず `.github/` の差分を読み、`runs-on`・self-hosted・これらのラベルに触れていれば承認しない（承認を求める設定は 2026-11-09 にユーザーの決定で入れた）。登録を外すかどうかは人が決める（リポジトリの設定の変更。エージェントは行わない）。
 - 承認の根拠: リポジトリの持ち主が 2026-11-08 に、このリポジトリを含むつくちゃれ部のリポジトリの自動マージを承認した（範囲は上のとおり）。
 
 ## 公開について
