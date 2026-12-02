@@ -24,10 +24,12 @@ def robot_launch():
     return module
 
 
-def make_context(safety_gate):
+def make_context(safety_gate, robot_local_config=""):
+    """An empty robot_local_config is "no site overlay": nothing is read from /config/robot.local.yaml of the machine."""
     context = LaunchContext()
     context.launch_configurations["safety_gate"] = safety_gate
     context.launch_configurations["robot_config"] = str(ROBOT_CONFIG_PATH)
+    context.launch_configurations["robot_local_config"] = str(robot_local_config)
     return context
 
 
@@ -58,6 +60,31 @@ def test_entities_are_the_lifecycle_nodes_and_one_supervisor_and_no_event_handle
     # Nothing else: no RegisterEventHandler (OnStateTransition) and no EmitEvent (ChangeState).
     assert len(entities) == lifecycle_node_count + 1
     assert entities[-1] is supervisors[0]
+
+
+def test_site_overlay_reaches_every_lifecycle_node_and_the_supervisor_is_still_started(
+    robot_launch, tmp_path, monkeypatch
+):
+    parameter_files_by_node_name = {}
+
+    class RecordingLifecycleNode(LifecycleNode):
+        def __init__(self, *, name, parameters, **keyword_arguments):
+            parameter_files_by_node_name[name] = parameters
+            super().__init__(name=name, parameters=parameters, **keyword_arguments)
+
+    monkeypatch.setattr(robot_launch, "LifecycleNode", RecordingLifecycleNode)
+    overlay_path = tmp_path / "robot.local.yaml"
+    overlay_path.write_text("controller_node:\n  ros__parameters:\n    v_max: 0.25\n", encoding="utf-8")
+
+    entities = robot_launch.launch_setup(make_context("true", overlay_path))
+
+    supervisors = [entity for entity in entities if isinstance(entity, Node) and not isinstance(entity, LifecycleNode)]
+    assert len(supervisors) == 1
+    assert len(entities) == len(parameter_files_by_node_name) + 1
+    assert tuple(parameter_files_by_node_name) == (*NAV_NODE_NAMES, "safety_gate_node")
+    for parameter_files in parameter_files_by_node_name.values():
+        # robot.yaml first, then the checked copy of the overlay (the later file wins).
+        assert len(parameter_files) == 2
 
 
 def test_invalid_safety_gate_value_is_refused(robot_launch):
