@@ -71,16 +71,14 @@ services:
 
   gamepad-waypoints:
     <<: *ros-common
+    # The executable is run directly: `ros2 run` ignores SIGINT in its own process, so `stop` (SIGINT to PID 1) would not reach the node and the 10 s timeout would SIGKILL it.
     stop_signal: SIGINT
     command:
-      - ros2
-      - run
-      - lightnav_mission
-      - gamepad_waypoints
+      - /ws/install/lib/lightnav_mission/gamepad_waypoints
       - --ros-args
       - -p
       - output_directory:=/data/waypoints
       - -p
-      - resume_file:=${LIGHTNAV_GAMEPAD_RESUME_FILE:-}
+      - resume_file:=${LIGHTNAV_GAMEPAD_RESUME_FILE:-""}  # "" = a new file. A bare `resume_file:=` fails to parse in rcl
     volumes:
       - ./data:/data
