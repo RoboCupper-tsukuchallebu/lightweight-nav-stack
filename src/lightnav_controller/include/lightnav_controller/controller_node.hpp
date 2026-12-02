@@ -98,6 +98,8 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
     declare_parameter("local_plan_replan_period_s", 1.0);
     declare_parameter("local_plan_max_expanded_cells", 6400, structural);
     declare_parameter("local_plan_publish_rate_hz", 2.0, structural);
+    declare_parameter("local_plan_full_speed_clearance_m", 0.8);
+    declare_parameter("local_plan_speed_check_m", 1.0);
     for (const auto& name : safety_names_) {
       baseline_[name.first] = get_parameter(name.first).as_double();
     }
@@ -150,7 +152,8 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
         "w_smooth", "avoid_trigger_m", "avoid_release_m", "rejoin_distance_m",
         "avoid_release_hold_s", "stuck_timeout_s", "local_goal_distance_m",
         "local_goal_search_ahead_m", "local_plan_clearance_m", "local_plan_lookahead_m",
-        "local_plan_command_check_m", "local_plan_replan_period_s"};
+        "local_plan_command_check_m", "local_plan_replan_period_s",
+        "local_plan_full_speed_clearance_m", "local_plan_speed_check_m"};
     for (const std::string& name : positive_names) {
       const double value = get_parameter(name).as_double();
       if (!std::isfinite(value) || value <= 0.0) {
@@ -440,6 +443,9 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
     parameters.arc_step_m = get_parameter("arc_step_m").as_double();
     parameters.replan_period_s = get_parameter("local_plan_replan_period_s").as_double();
     parameters.v_avoid_mps = get_parameter("v_avoid").as_double();
+    parameters.v_max_mps = get_parameter("v_max").as_double();
+    parameters.full_speed_clearance_m = get_parameter("local_plan_full_speed_clearance_m").as_double();
+    parameters.speed_check_m = get_parameter("local_plan_speed_check_m").as_double();
     parameters.v_slow_mps = get_parameter("v_slow").as_double();
     parameters.w_max_rps = get_parameter("w_max").as_double();
     parameters.w_rotate_rps = get_parameter("w_rotate").as_double();
@@ -697,7 +703,7 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
       {"avoid_trigger_m", true}, {"avoid_release_m", true}, {"arc_step_m", false},
       {"arc_length_m", true}, {"rejoin_distance_m", false}, {"avoid_release_hold_s", true},
       {"local_plan_min_clearance_m", true},
-      {"local_plan_command_check_m", true}};
+      {"local_plan_command_check_m", true}, {"local_plan_full_speed_clearance_m", true}};
   // Parameters that may be 0. The value is unused here (the safety direction is in safety_names_).
   const std::map<std::string, bool> nonnegative_names_ = {
       {"local_plan_min_clearance_m", true}, {"local_plan_clearance_weight", true}};
@@ -713,7 +719,8 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
       {"avoid_release_hold_s", true}, {"stuck_timeout_s", true}, {"stuck_rotate_after_s", true},
       {"local_goal_distance_m", true}, {"local_goal_search_ahead_m", true},
       {"local_plan_clearance_m", true}, {"local_plan_lookahead_m", true},
-      {"local_plan_command_check_m", true}, {"local_plan_replan_period_s", true}};
+      {"local_plan_command_check_m", true}, {"local_plan_replan_period_s", true},
+      {"local_plan_full_speed_clearance_m", true}, {"local_plan_speed_check_m", true}};
   std::map<std::string, double> baseline_;
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr validation_handle_;
   rclcpp::node_interfaces::PostSetParametersCallbackHandle::SharedPtr apply_handle_;

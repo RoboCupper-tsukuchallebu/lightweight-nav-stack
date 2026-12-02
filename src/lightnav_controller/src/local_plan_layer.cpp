@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 
 #include "lightnav_controller/grid_line.hpp"
 #include "lightnav_controller/occupancy_threshold.hpp"
@@ -35,7 +36,7 @@ LocalPlanState stateFromSearchStatus(GridPathSearchStatus status) {
 
 PurePursuitParameters makePursuitParameters(const LocalPlanParameters& parameters) {
   PurePursuitParameters pursuit;
-  pursuit.v_max_mps = parameters.v_avoid_mps;  // K14: never faster than v_avoid
+  pursuit.v_max_mps = parameters.v_max_mps;  // the caller lowers it by the clearance
   pursuit.v_min_mps = 0.0;
   pursuit.v_slow_mps = parameters.v_slow_mps;
   pursuit.w_max_rps = parameters.w_max_rps;
@@ -46,6 +47,20 @@ PurePursuitParameters makePursuitParameters(const LocalPlanParameters& parameter
 }
 
 }  // namespace
+
+double speedLimitFromClearance(double clearance_m, double min_clearance_m,
+                               double full_speed_clearance_m, double low_speed_mps,
+                               double high_speed_mps) {
+  const double low_mps = std::min(low_speed_mps, high_speed_mps);
+  if (!(clearance_m > min_clearance_m)) {
+    return low_mps;
+  }
+  if (!(full_speed_clearance_m > min_clearance_m) || clearance_m >= full_speed_clearance_m) {
+    return high_speed_mps;
+  }
+  const double ratio = (clearance_m - min_clearance_m) / (full_speed_clearance_m - min_clearance_m);
+  return low_mps + ratio * (high_speed_mps - low_mps);
+}
 
 const char* toString(LocalPlanState state) {
   switch (state) {
@@ -126,6 +141,45 @@ LocalPlanState LocalPlanLayer::commandBlockedState() const {
   const bool did_last_search_fail = last_search_state_ != LocalPlanState::kFollowing &&
                                     last_search_state_ != LocalPlanState::kIdle;
   return did_last_search_fail ? last_search_state_ : LocalPlanState::kCommandBlocked;
+}
+
+// The smallest distance to an occupied cell (chamfer distance of the current grid) on the held path
+// from the robot up to speed_check_m ahead. Infinite when nothing is occupied there.
+double LocalPlanLayer::clearanceAheadM(const LocalPlanContext& context) {
+  const LocalGrid& grid = *context.grid;
+  computeDistanceToOccupiedCells(grid, speed_distance_cells_);
+  const double step_m = grid.resolution_m * 0.5;
+  double smallest_m = std::numeric_limits<double>::infinity();
+  double travelled_m = 0.0;
+  for (std::size_t index = 1; index < held_path_in_map_.size() && travelled_m <= parameters_.speed_check_m;
+       ++index) {
+    const Point2D& start = held_path_in_map_[index - 1];
+    const Point2D& end = held_path_in_map_[index];
+    const double length_m = distanceBetween(start, end);
+    const int sample_count = std::max(1, static_cast<int>(std::ceil(length_m / step_m)));
+    for (int sample = index == 1 ? 0 : 1; sample <= sample_count; ++sample) {
+      const double sample_distance_m =
+          travelled_m + length_m * static_cast<double>(sample) / static_cast<double>(sample_count);
+      if (sample_distance_m > parameters_.speed_check_m) {
+        break;
+      }
+      const double ratio = static_cast<double>(sample) / static_cast<double>(sample_count);
+      const Point2D point_in_grid = toBody(
+          context.pose_at_grid, Point2D{start.x_m + ratio * (end.x_m - start.x_m),
+                                        start.y_m + ratio * (end.y_m - start.y_m)});
+      const double column = std::floor((point_in_grid.x_m - grid.origin_x_m) / grid.resolution_m);
+      const double row = std::floor((point_in_grid.y_m - grid.origin_y_m) / grid.resolution_m);
+      if (!(column >= 0.0 && row >= 0.0 && column < static_cast<double>(grid.width_cells) &&
+            row < static_cast<double>(grid.height_cells))) {
+        continue;  // nothing is known outside the grid
+      }
+      const std::size_t cell_index =
+          static_cast<std::size_t>(row) * grid.width_cells + static_cast<std::size_t>(column);
+      smallest_m = std::min(smallest_m, static_cast<double>(speed_distance_cells_[cell_index]) * grid.resolution_m);
+    }
+    travelled_m += length_m;
+  }
+  return smallest_m;
 }
 
 // The rest of the held path is too short to steer by (the robot reached its end).
@@ -360,10 +414,14 @@ std::optional<Twist2D> LocalPlanLayer::compute(const LocalPlanContext& context) 
     }
     remaining_lookahead_m -= length_m;
   }
+  PurePursuitParameters pursuit_parameters = makePursuitParameters(parameters_);
+  pursuit_parameters.v_max_mps = speedLimitFromClearance(
+      clearanceAheadM(context), parameters_.search.min_clearance_m, parameters_.full_speed_clearance_m,
+      parameters_.v_avoid_mps, parameters_.v_max_mps);
+  diagnostics_.speed_limit_mps = pursuit_parameters.v_max_mps;
   const PurePursuitResult pursuit = computePurePursuit(
       context.pose, target, context.remaining_distance_m, is_aligning_,
-      /*is_stop_zone_occupied=*/false, context.is_slow_zone_occupied,
-      makePursuitParameters(parameters_));
+      /*is_stop_zone_occupied=*/false, context.is_slow_zone_occupied, pursuit_parameters);
   is_aligning_ = pursuit.is_aligning;
   if (!pursuit.output.is_asserted) {
     diagnostics_.state = commandBlockedState();

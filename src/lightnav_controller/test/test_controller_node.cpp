@@ -614,7 +614,16 @@ TEST_F(ControllerNodeLifecycle, LocalPlanParametersHaveSafeDefaultsAndRuntimeCla
   EXPECT_DOUBLE_EQ(node_->get_parameter("local_plan_min_clearance_m").as_double(), 0.25);
   EXPECT_DOUBLE_EQ(node_->get_parameter("local_goal_distance_m").as_double(), 2.5);
   EXPECT_EQ(node_->get_parameter("local_plan_max_expanded_cells").as_int(), 6400);
+  EXPECT_DOUBLE_EQ(node_->get_parameter("local_plan_full_speed_clearance_m").as_double(), 0.8);
+  EXPECT_DOUBLE_EQ(node_->get_parameter("local_plan_speed_check_m").as_double(), 1.0);
   configureAndActivate();
+
+  // Full speed clearance: safety (only larger); speed check distance: tuning.
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("local_plan_full_speed_clearance_m", 0.5)).successful);
+  EXPECT_TRUE(node_->set_parameter(rclcpp::Parameter("local_plan_full_speed_clearance_m", 1.0)).successful);
+  EXPECT_TRUE(node_->set_parameter(rclcpp::Parameter("local_plan_speed_check_m", 0.5)).successful);
+  EXPECT_TRUE(node_->set_parameter(rclcpp::Parameter("local_plan_speed_check_m", 2.0)).successful);
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("local_plan_speed_check_m", 0.0)).successful);
 
   // Read-only after construction.
   EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("local_plan_enabled", true)).successful);
