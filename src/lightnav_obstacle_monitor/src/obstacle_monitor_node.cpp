@@ -39,8 +39,10 @@ ObstacleMonitorNode::ObstacleMonitorNode(const rclcpp::NodeOptions & options)
   declare_parameter("base_frame", "base_link", readOnly);
   declare_parameter("memory_frame", "odom", readOnly);
   declare_parameter("blind_radius_m", 0.6);
-  // Age applies only when a cell is currently observable.
+  // Age of cells the current frame can confirm (observable).
   declare_parameter("memory_max_age_s", 30.0);
+  // Age of cells the current frame cannot confirm (blind radius, no returns). See README.
+  declare_parameter("memory_unobserved_max_age_s", 10.0);
   declare_parameter("memory_max_range_m", 10.0, readOnly);
   declare_parameter("tf_max_age_s", 0.5, readOnly);
   declare_parameter("memory_reset_report_s", 2.0, readOnly);
@@ -67,6 +69,13 @@ ObstacleMonitorNode::ObstacleMonitorNode(const rclcpp::NodeOptions & options)
   declare_parameter("occupied_min_frames", defaults.occupiedMinFrames);
   declare_parameter("clear_hold_s", defaults.clearHoldSeconds);
   declare_parameter("watchdog_hz", 10.0, readOnly);
+  // Robot body box in base_frame. Disabled by default; widening it hides obstacles, so read-only.
+  declare_parameter("body_box_enabled", false, readOnly);
+  for (const auto & name : {"body_box_min_x_m", "body_box_max_x_m", "body_box_min_y_m",
+      "body_box_max_y_m", "body_box_min_z_m", "body_box_max_z_m"})
+  {
+    declare_parameter(name, 0.0, readOnly);
+  }
   for (const auto & name : list_parameters({}, 1).names) {
     startupParameters_.emplace(name, get_parameter(name));
   }
@@ -90,7 +99,8 @@ rcl_interfaces::msg::SetParametersResult ObstacleMonitorNode::validateParameters
   auto reject = [&](const std::string & reason) {result.reason = reason; return result;};
   const std::set<std::string> increasing = {"z_max_m", "scan_max_use_range_m",
     "inflation_radius_m", "stop_zone_x_m", "stop_zone_y_half_m", "slow_zone_x_m",
-    "slow_zone_y_half_m", "clear_hold_s", "blind_radius_m", "memory_max_age_s"};
+    "slow_zone_y_half_m", "clear_hold_s", "blind_radius_m", "memory_max_age_s",
+    "memory_unobserved_max_age_s"};
   const std::set<std::string> decreasing = {"height_diff_threshold_m", "min_points_per_cell",
     "min_cell_count", "occupied_min_frames", "points_timeout_s", "scan_timeout_s", "tf_timeout_s"};
   auto values = startupParameters_;
@@ -134,8 +144,10 @@ rcl_interfaces::msg::SetParametersResult ObstacleMonitorNode::validateParameters
       return reject(name + ": must be finite and positive");
     }
   }
-  if (number("memory_max_age_s") <= 0.0) {
-    return reject("memory_max_age_s: must be positive");
+  for (const auto & name : {"memory_max_age_s", "memory_unobserved_max_age_s"}) {
+    if (number(name) <= 0.0) {
+      return reject(std::string(name) + ": must be positive");
+    }
   }
   const double size = number("grid_size_m"), cell = number("cell_size_m");
   const double originX = number("grid_origin_x_m"), originY = number("grid_origin_y_m");
@@ -176,13 +188,15 @@ void ObstacleMonitorNode::applyParameters(const std::vector<rclcpp::Parameter> &
     if (name == "tf_timeout_s") {tfTimeout = value.as_double();}
     if (name == "blind_radius_m") {blindRadiusMeters_ = value.as_double();}
     if (name == "memory_max_age_s") {memoryMaxAgeSeconds_ = value.as_double();}
+    if (name == "memory_unobserved_max_age_s") {memoryUnobservedMaxAgeSeconds_ = value.as_double();}
   }
   parameters_ = updated;
   pointsTimeoutSeconds_ = pointsTimeout;
   scanTimeoutSeconds_ = scanTimeout;
   tfTimeoutSeconds_ = tfTimeout;
   if (memory_) {
-    memory_->updateSafetyParameters(blindRadiusMeters_, memoryMaxAgeSeconds_);
+    memory_->updateSafetyParameters(
+      blindRadiusMeters_, memoryMaxAgeSeconds_, memoryUnobservedMaxAgeSeconds_);
   }
   if (stopHysteresis_) {
     stopHysteresis_->updateParameters(updated.minCellCount, updated.occupiedMinFrames, updated.clearHoldSeconds);
@@ -223,6 +237,7 @@ ObstacleMonitorNode::CallbackReturn ObstacleMonitorNode::on_configure(const rclc
   memoryFrame_ = get_parameter("memory_frame").as_string();
   blindRadiusMeters_ = get_parameter("blind_radius_m").as_double();
   memoryMaxAgeSeconds_ = get_parameter("memory_max_age_s").as_double();
+  memoryUnobservedMaxAgeSeconds_ = get_parameter("memory_unobserved_max_age_s").as_double();
   memoryMaxRangeMeters_ = get_parameter("memory_max_range_m").as_double();
   tfMaxAgeSeconds_ = get_parameter("tf_max_age_s").as_double();
   memoryResetReportSeconds_ = get_parameter("memory_reset_report_s").as_double();
@@ -239,6 +254,11 @@ ObstacleMonitorNode::CallbackReturn ObstacleMonitorNode::on_configure(const rclc
   const auto validation = validateParameters({}, false);
   if (!validation.successful) {
     RCLCPP_ERROR(get_logger(), "invalid parameters: %s", validation.reason.c_str());
+    return CallbackReturn::FAILURE;
+  }
+  parameters_.bodyBox = readBodyBox();
+  if (get_parameter("body_box_enabled").as_bool() && !parameters_.bodyBox) {
+    RCLCPP_ERROR(get_logger(), "invalid parameters: body_box_min_*_m must be finite and smaller than body_box_max_*_m on every axis");
     return CallbackReturn::FAILURE;
   }
 
@@ -261,17 +281,19 @@ ObstacleMonitorNode::CallbackReturn ObstacleMonitorNode::on_configure(const rclc
     (!pointsTopic_.empty() || !scanTopic_.empty()) && !memoryFrame_.empty() &&
     std::isfinite(blindRadiusMeters_) && blindRadiusMeters_ >= 0.0 &&
     std::isfinite(memoryMaxAgeSeconds_) && memoryMaxAgeSeconds_ > 0.0 &&
+    std::isfinite(memoryUnobservedMaxAgeSeconds_) && memoryUnobservedMaxAgeSeconds_ > 0.0 &&
     std::isfinite(memoryMaxRangeMeters_) && memoryMaxRangeMeters_ > 0.0 &&
     std::isfinite(tfMaxAgeSeconds_) && tfMaxAgeSeconds_ > 0.0 &&
     std::isfinite(memoryResetReportSeconds_) && memoryResetReportSeconds_ > 0.0 &&
     std::isfinite(jumpDistanceMeters_) && jumpDistanceMeters_ > 0.0 &&
     std::isfinite(jumpAngleRadians_) && jumpAngleRadians_ > 0.0;
   if (!isValid) {
-    RCLCPP_ERROR(get_logger(), "invalid parameters: sizes and watchdog_hz must be positive, step_neighbor_radius_m must be finite and nonnegative, at least one input topic and memory_frame are needed; blind_radius_m must be finite and nonnegative; memory_max_age_s, memory_max_range_m, tf_max_age_s, memory_reset_report_s, memory_jump_distance_m and memory_jump_angle_rad must be finite and positive");
+    RCLCPP_ERROR(get_logger(), "invalid parameters: sizes and watchdog_hz must be positive, step_neighbor_radius_m must be finite and nonnegative, at least one input topic and memory_frame are needed; blind_radius_m must be finite and nonnegative; memory_max_age_s, memory_unobserved_max_age_s, memory_max_range_m, tf_max_age_s, memory_reset_report_s, memory_jump_distance_m and memory_jump_angle_rad must be finite and positive");
     return CallbackReturn::FAILURE;
   }
   geometry_ = GridGeometry::fromParameters(parameters_);
-  memory_.emplace(geometry_, blindRadiusMeters_, memoryMaxAgeSeconds_, jumpDistanceMeters_, jumpAngleRadians_, memoryMaxRangeMeters_);
+  memory_.emplace(geometry_, blindRadiusMeters_, memoryMaxAgeSeconds_, jumpDistanceMeters_,
+    jumpAngleRadians_, memoryMaxRangeMeters_, memoryUnobservedMaxAgeSeconds_);
   worldFromBase_.reset();
   poseUpdate_.reset();
   memoryReset_.reset();
@@ -299,7 +321,53 @@ ObstacleMonitorNode::CallbackReturn ObstacleMonitorNode::on_configure(const rclc
       scanTopic_, rclcpp::SensorDataQoS(),
       [this](sensor_msgs::msg::LaserScan::SharedPtr scan) {handleLaserScan(scan);});
   }
+  clearMemoryService_ = create_service<std_srvs::srv::Trigger>(
+    "~/clear_memory",
+    [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
+    std::shared_ptr<std_srvs::srv::Trigger::Response> response) {handleClearMemory(*response);});
   return CallbackReturn::SUCCESS;
+}
+
+std::optional<BodyBox> ObstacleMonitorNode::readBodyBox() const
+{
+  if (!get_parameter("body_box_enabled").as_bool()) {
+    return std::nullopt;
+  }
+  const BodyBox box{get_parameter("body_box_min_x_m").as_double(),
+    get_parameter("body_box_max_x_m").as_double(), get_parameter("body_box_min_y_m").as_double(),
+    get_parameter("body_box_max_y_m").as_double(), get_parameter("body_box_min_z_m").as_double(),
+    get_parameter("body_box_max_z_m").as_double()};
+  const auto isValidRange = [](double minimum, double maximum) {
+      return std::isfinite(minimum) && std::isfinite(maximum) && minimum < maximum;
+    };
+  if (!(isValidRange(box.minXMeters, box.maxXMeters) && isValidRange(box.minYMeters, box.maxYMeters) &&
+    isValidRange(box.minZMeters, box.maxZMeters)))
+  {
+    return std::nullopt;
+  }
+  return box;
+}
+
+void ObstacleMonitorNode::reportMemoryReset()
+{
+  memoryReset_ = SteadyClock::now();
+  pointsState_.occupiedCells.clear();
+  scanState_.occupiedCells.clear();
+}
+
+void ObstacleMonitorNode::handleClearMemory(std_srvs::srv::Trigger::Response & response)
+{
+  if (!memory_) {
+    response.success = false;
+    response.message = "obstacle memory is not configured";
+    return;
+  }
+  const std::size_t clearedCount = memory_->size();
+  memory_->clear();
+  reportMemoryReset();
+  response.success = true;
+  response.message = "cleared " + std::to_string(clearedCount) + " remembered cells";
+  RCLCPP_WARN(get_logger(), "obstacle memory cleared by service (%zu cells)", clearedCount);
 }
 
 ObstacleMonitorNode::CallbackReturn ObstacleMonitorNode::on_activate(const rclcpp_lifecycle::State &)
@@ -334,6 +402,7 @@ ObstacleMonitorNode::CallbackReturn ObstacleMonitorNode::on_cleanup(const rclcpp
 {
   pointsSubscription_.reset();
   scanSubscription_.reset();
+  clearMemoryService_.reset();
   statusPublisher_.reset();
   gridPublisher_.reset();
   memory_.reset();
@@ -348,6 +417,7 @@ ObstacleMonitorNode::CallbackReturn ObstacleMonitorNode::on_shutdown(const rclcp
   releaseActiveResources();
   pointsSubscription_.reset();
   scanSubscription_.reset();
+  clearMemoryService_.reset();
   return CallbackReturn::SUCCESS;
 }
 
@@ -406,9 +476,7 @@ bool ObstacleMonitorNode::updateMemory(const ObstacleGrid & grid,
   const double nowSeconds = std::chrono::duration<double>(SteadyClock::now().time_since_epoch()).count();
   if (memory_->update(grid.occupiedCells(), grid.groundCells(), *worldFromBase_,
       baseFromSensor.translation(), nowSeconds)) {
-    memoryReset_ = SteadyClock::now();
-    pointsState_.occupiedCells.clear();
-    scanState_.occupiedCells.clear();
+    reportMemoryReset();
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "memory cleared after TF jump");
   }
   return true;

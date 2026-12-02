@@ -5,14 +5,18 @@
 namespace lightnav
 {
 ObstacleMemory::ObstacleMemory(const GridGeometry & geometry, double blindRadiusMeters,
-  double maxAgeSeconds, double jumpDistanceMeters, double jumpAngleRadians, double maxRangeMeters)
+  double maxAgeSeconds, double jumpDistanceMeters, double jumpAngleRadians, double maxRangeMeters,
+  double unobservedMaxAgeSeconds)
 : geometry_(geometry), blindRadiusMeters_(blindRadiusMeters), maxAgeSeconds_(maxAgeSeconds),
-  jumpDistanceMeters_(jumpDistanceMeters), jumpAngleRadians_(jumpAngleRadians), maxRangeMeters_(maxRangeMeters) {}
+  jumpDistanceMeters_(jumpDistanceMeters), jumpAngleRadians_(jumpAngleRadians), maxRangeMeters_(maxRangeMeters),
+  unobservedMaxAgeSeconds_(unobservedMaxAgeSeconds) {}
 
-void ObstacleMemory::updateSafetyParameters(double blindRadiusMeters, double maxAgeSeconds)
+void ObstacleMemory::updateSafetyParameters(double blindRadiusMeters, double maxAgeSeconds,
+  double unobservedMaxAgeSeconds)
 {
   blindRadiusMeters_ = blindRadiusMeters;
   maxAgeSeconds_ = maxAgeSeconds;
+  unobservedMaxAgeSeconds_ = unobservedMaxAgeSeconds;
 }
 
 ObstacleMemory::Key ObstacleMemory::key(double x, double y) const
@@ -44,7 +48,11 @@ bool ObstacleMemory::update(const std::vector<std::uint8_t> & occupied,
       !occupied[*index] && distance >= blindRadiusMeters_;
     const bool observable = index && *index < ground.size() && distance >= blindRadiusMeters_ &&
       (ground[*index] || occupied[*index]);
-    const bool expired = observable && (nowSeconds - iterator->second >= maxAgeSeconds_ || nowSeconds < iterator->second);
+    // The stored time is the last frame that saw the cell occupied.
+    const double ageSeconds = nowSeconds - iterator->second;
+    const bool expired = observable ?
+      (ageSeconds >= maxAgeSeconds_ || nowSeconds < iterator->second) :
+      ageSeconds >= unobservedMaxAgeSeconds_;
     if (std::hypot(base.x(), base.y()) > maxRangeMeters_ || expired || observedFree) {
       iterator = cells_.erase(iterator);
     } else {++iterator;}

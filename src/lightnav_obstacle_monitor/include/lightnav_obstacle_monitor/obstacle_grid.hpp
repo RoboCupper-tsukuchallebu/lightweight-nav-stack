@@ -8,6 +8,19 @@
 namespace lightnav
 {
 
+// Axis-aligned box in the base frame. Points inside it are the robot itself (bounds inclusive).
+struct BodyBox
+{
+  double minXMeters;
+  double maxXMeters;
+  double minYMeters;
+  double maxYMeters;
+  double minZMeters;
+  double maxZMeters;
+
+  bool contains(double xMeters, double yMeters, double zMeters) const;
+};
+
 // Parameters of the local grid and the obstacle decision. Defaults follow Issue #1.
 struct ObstacleMonitorParameters
 {
@@ -28,6 +41,8 @@ struct ObstacleMonitorParameters
   int minCellCount = 2;
   int occupiedMinFrames = 2;
   double clearHoldSeconds = 1.0;
+  // Robot body to drop from every input. Empty (the default) keeps every point.
+  std::optional<BodyBox> bodyBox;
 };
 
 // Cell layout of the grid. Row index follows y, column index follows x.
@@ -53,9 +68,11 @@ class ObstacleGrid
 public:
   ObstacleGrid(const GridGeometry & geometry, const ObstacleMonitorParameters & parameters);
 
-  // Points are in the base frame. Points above zMaxMeters or outside the grid are dropped.
+  // Points are in the base frame. Points above zMaxMeters, inside the body box or outside the
+  // grid are dropped.
   void addPoint3d(double xMeters, double yMeters, double zMeters);
-  void addScanHit(double xMeters, double yMeters);
+  // Scan hits inside the body box or outside the grid are dropped.
+  void addScanHit(double xMeters, double yMeters, double zMeters);
 
   // 1 for sufficient 3D points with an internal height difference or neighbor step, or a scan hit.
   std::vector<std::uint8_t> occupiedCells() const;
@@ -65,6 +82,7 @@ public:
 
 private:
   bool hasNeighborStep(std::size_t index) const;
+  bool isInsideBody(double xMeters, double yMeters, double zMeters) const;
 
   GridGeometry geometry_;
   ObstacleMonitorParameters parameters_;
