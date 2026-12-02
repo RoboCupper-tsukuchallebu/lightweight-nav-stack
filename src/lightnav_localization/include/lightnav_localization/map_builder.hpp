@@ -39,6 +39,8 @@ struct MapOutputParameters {
   GpsOrigin gps_origin;
   std::string created;  // ISO-8601 UTC, e.g. 2026-01-02T03:04:05Z
   // Also writes keyframes.bin (every keyframe cloud in its base frame). Large: about 100 MB per 30 min.
+  // Written like the other outputs (under kTemporarySuffix, then renamed), so a failure leaves the
+  // previous keyframes.bin as it was. false leaves any existing keyframes.bin untouched.
   bool should_write_keyframe_clouds = false;
   // Localizer::save_map only: runs the loop closing between the optimized and the final stage. The caller
   // decides (the node passes true only for ~/save_map), so the stop-time save never closes loops.
@@ -71,15 +73,45 @@ void write_trajectory_csv(const std::string& file_path,
 void write_keyframe_clouds(const std::string& file_path, const std::vector<KeyframeCloud>& keyframes);
 std::vector<KeyframeCloud> read_keyframe_clouds(const std::string& file_path);
 // Reads the rows written by write_trajectory_csv (position_std_m "nan" is accepted).
+// The file has no node index column: `node_index` of each returned row is its row number, which is NOT
+// the node index of the keyframe in keyframes.bin. make_trajectory() leaves out a keyframe without a
+// pose, and a restarted pose graph window skips a node index, so the two numberings drift apart. Pair the
+// rows with the keyframes by stamp (match_trajectory_to_keyframes) before using them with keyframes.bin.
 std::vector<TrajectoryPoint> read_trajectory_csv(const std::string& file_path);
+
+// Pairing of trajectory.csv rows with the keyframes of keyframes.bin by stamp.
+struct TrajectoryMatch {
+  // The rows that found exactly one keyframe, in row order, with `node_index` set to that keyframe's node
+  // index (ready for build_map_points).
+  std::vector<TrajectoryPoint> trajectory;
+  // Positions (in the `keyframes` argument) of the keyframes no row matched.
+  std::vector<std::size_t> unmatched_keyframe_positions;
+  // Row numbers (in the `trajectory` argument) that matched no keyframe, matched several keyframes within the
+  // tolerance, or wanted a keyframe that another row already took.
+  std::vector<std::size_t> unmatched_trajectory_rows;
+
+  bool is_complete() const { return unmatched_keyframe_positions.empty() && unmatched_trajectory_rows.empty(); }
+};
+
+// Matches each row to the keyframe whose stamp is within `stamp_tolerance_s` (inclusive), by stamp and not by
+// position. Rows and keyframes with a non-finite stamp never match. Throws std::invalid_argument when the
+// tolerance is negative or not finite.
+// trajectory.csv writes stamps with 12 significant digits: a Unix-time stamp (10 integer digits) is rounded to
+// 0.01 s, so the stamps of one keyframe differ by up to 0.005 s between the two files.
+TrajectoryMatch match_trajectory_to_keyframes(const std::vector<KeyframeCloud>& keyframes,
+                                              const std::vector<TrajectoryPoint>& trajectory,
+                                              double stamp_tolerance_s);
+
+// One line saying what did not match (counts and the first few positions); empty when `match` is complete.
+std::string describe_trajectory_mismatch(const TrajectoryMatch& match);
 
 // Appended to each output name while it is being written.
 constexpr const char* kTemporarySuffix = ".tmp";
 
 // Creates `map_output_dir` if needed and writes map.pcd (binary, x y z), map.yaml and
-// trajectory.csv. Each file is written under its name + kTemporarySuffix, then renamed in the order
-// map.pcd, trajectory.csv, map.yaml. If writing fails, the previous three files are left untouched.
-// Throws std::runtime_error on failure.
+// trajectory.csv, and keyframes.bin when should_write_keyframe_clouds is set. Each file is written under its
+// name + kTemporarySuffix, then renamed in the order map.pcd, trajectory.csv, keyframes.bin, map.yaml. If
+// writing fails, the previous files are left untouched. Throws std::runtime_error on failure.
 MapOutputResult write_map_outputs(const MapOutputParameters& parameters,
                                   const std::vector<KeyframeCloud>& keyframes,
                                   const std::vector<TrajectoryPoint>& trajectory);

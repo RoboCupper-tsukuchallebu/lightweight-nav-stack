@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <iterator>
 #include <map>
 #include <stdexcept>
 
@@ -32,9 +33,11 @@ std::string join_path(const std::string& directory, const std::string& name) {
   return (std::filesystem::path(directory) / name).string();
 }
 
-// The three outputs in the order they are renamed into place: map.yaml (the origin that makes the
-// map usable) comes last, so a new map.pcd is never paired with an old map.yaml by a half-done save.
-constexpr const char* kOutputNames[] = {"map.pcd", "trajectory.csv", "map.yaml"};
+// The outputs in the order they are renamed into place: map.yaml (the origin that makes the map usable)
+// comes last, so a new map.pcd is never paired with an old map.yaml by a half-done save. keyframes.bin is
+// optional: it is renamed only when it was written.
+constexpr const char* kKeyframeCloudsName = "keyframes.bin";
+constexpr const char* kOutputNames[] = {"map.pcd", "trajectory.csv", kKeyframeCloudsName, "map.yaml"};
 
 std::string temporary_name(const std::string& name) { return name + kTemporarySuffix; }
 
@@ -45,8 +48,9 @@ void remove_temporary_outputs(const std::string& directory) {
   }
 }
 
-void rename_outputs_into_place(const std::string& directory) {
+void rename_outputs_into_place(const std::string& directory, bool has_keyframe_clouds) {
   for (const char* name : kOutputNames) {
+    if (!has_keyframe_clouds && std::string(name) == kKeyframeCloudsName) continue;
     std::error_code rename_error;
     std::filesystem::rename(join_path(directory, temporary_name(name)),
                             join_path(directory, name), rename_error);
@@ -199,6 +203,92 @@ std::vector<TrajectoryPoint> read_trajectory_csv(const std::string& file_path) {
   return trajectory;
 }
 
+namespace {
+
+constexpr std::size_t kMaxListedMismatches = 5;
+
+std::string join_numbers(const std::vector<std::size_t>& numbers) {
+  std::string text;
+  for (std::size_t index = 0; index < numbers.size() && index < kMaxListedMismatches; ++index) {
+    text += (index == 0 ? "" : ", ") + std::to_string(numbers[index]);
+  }
+  if (numbers.size() > kMaxListedMismatches) text += ", ...";
+  return text;
+}
+
+}  // namespace
+
+TrajectoryMatch match_trajectory_to_keyframes(const std::vector<KeyframeCloud>& keyframes,
+                                              const std::vector<TrajectoryPoint>& trajectory,
+                                              double stamp_tolerance_s) {
+  if (!(stamp_tolerance_s >= 0.0) || !std::isfinite(stamp_tolerance_s)) {
+    throw std::invalid_argument("stamp_tolerance_s must be non-negative and finite");
+  }
+  // Keyframe positions ordered by stamp, so that each row finds its candidates by binary search.
+  std::vector<std::size_t> positions_by_stamp;
+  positions_by_stamp.reserve(keyframes.size());
+  for (std::size_t position = 0; position < keyframes.size(); ++position) {
+    if (std::isfinite(keyframes[position].stamp_sec)) positions_by_stamp.push_back(position);
+  }
+  std::sort(positions_by_stamp.begin(), positions_by_stamp.end(),
+            [&keyframes](std::size_t left, std::size_t right) {
+              return keyframes[left].stamp_sec < keyframes[right].stamp_sec;
+            });
+
+  constexpr std::size_t kNoKeyframe = static_cast<std::size_t>(-1);
+  std::vector<std::size_t> keyframe_of_row(trajectory.size(), kNoKeyframe);
+  std::vector<std::size_t> row_of_keyframe(keyframes.size(), kNoKeyframe);
+  std::vector<bool> is_keyframe_claimed_twice(keyframes.size(), false);
+  for (std::size_t row = 0; row < trajectory.size(); ++row) {
+    const double stamp = trajectory[row].stamp_sec;
+    if (!std::isfinite(stamp)) continue;
+    const auto first_candidate = std::lower_bound(
+        positions_by_stamp.begin(), positions_by_stamp.end(), stamp - stamp_tolerance_s,
+        [&keyframes](std::size_t position, double lower_bound) { return keyframes[position].stamp_sec < lower_bound; });
+    const auto is_within_tolerance = [&keyframes, stamp, stamp_tolerance_s](std::size_t position) {
+      return std::abs(keyframes[position].stamp_sec - stamp) <= stamp_tolerance_s;
+    };
+    const bool has_candidate = first_candidate != positions_by_stamp.end() && is_within_tolerance(*first_candidate);
+    if (!has_candidate) continue;
+    const auto second_candidate = std::next(first_candidate);
+    const bool has_several_candidates =
+        second_candidate != positions_by_stamp.end() && is_within_tolerance(*second_candidate);
+    if (has_several_candidates) continue;  // ambiguous: never guess the pairing
+    keyframe_of_row[row] = *first_candidate;
+    if (row_of_keyframe[*first_candidate] != kNoKeyframe) {
+      is_keyframe_claimed_twice[*first_candidate] = true;
+    }
+    row_of_keyframe[*first_candidate] = row;
+  }
+
+  TrajectoryMatch match;
+  for (std::size_t row = 0; row < trajectory.size(); ++row) {
+    const std::size_t position = keyframe_of_row[row];
+    if (position == kNoKeyframe || is_keyframe_claimed_twice[position]) {
+      match.unmatched_trajectory_rows.push_back(row);
+      continue;
+    }
+    TrajectoryPoint matched_point = trajectory[row];
+    matched_point.node_index = keyframes[position].node_index;
+    match.trajectory.push_back(matched_point);
+  }
+  for (std::size_t position = 0; position < keyframes.size(); ++position) {
+    if (row_of_keyframe[position] == kNoKeyframe || is_keyframe_claimed_twice[position]) {
+      match.unmatched_keyframe_positions.push_back(position);
+    }
+  }
+  return match;
+}
+
+std::string describe_trajectory_mismatch(const TrajectoryMatch& match) {
+  if (match.is_complete()) return "";
+  return std::to_string(match.unmatched_keyframe_positions.size()) +
+         " keyframe(s) without a trajectory row (positions " +
+         join_numbers(match.unmatched_keyframe_positions) + "), " +
+         std::to_string(match.unmatched_trajectory_rows.size()) +
+         " trajectory row(s) without a keyframe (rows " + join_numbers(match.unmatched_trajectory_rows) + ")";
+}
+
 MapOutputResult write_map_outputs(const MapOutputParameters& parameters,
                                   const std::vector<KeyframeCloud>& keyframes,
                                   const std::vector<TrajectoryPoint>& trajectory) {
@@ -234,17 +324,17 @@ MapOutputResult write_map_outputs(const MapOutputParameters& parameters,
   metadata.save_stage = parameters.save_stage;
   metadata.loop_closure_count = parameters.loop_closure_count;
 
-  // Write every file under a temporary name first; any failure leaves the previous three files as
+  // Write every file under a temporary name first; any failure leaves the previous files as
   // they were. Directory-level rename is not used (it fails with ENOTEMPTY on a non-empty directory).
   const std::string& directory = parameters.map_output_dir;
   try {
     write_pcd(join_path(directory, temporary_name("map.pcd")), map_points, PcdEncoding::kBinary);
     write_trajectory_csv(join_path(directory, temporary_name("trajectory.csv")), trajectory);
-    write_map_metadata(join_path(directory, temporary_name("map.yaml")), metadata);
-    rename_outputs_into_place(directory);
     if (parameters.should_write_keyframe_clouds) {
-      write_keyframe_clouds(join_path(directory, "keyframes.bin"), keyframes);
+      write_keyframe_clouds(join_path(directory, temporary_name(kKeyframeCloudsName)), keyframes);
     }
+    write_map_metadata(join_path(directory, temporary_name("map.yaml")), metadata);
+    rename_outputs_into_place(directory, parameters.should_write_keyframe_clouds);
   } catch (...) {
     remove_temporary_outputs(directory);
     throw;

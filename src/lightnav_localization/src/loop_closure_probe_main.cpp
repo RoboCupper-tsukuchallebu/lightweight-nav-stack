@@ -24,6 +24,9 @@ using namespace lightnav_localization;
 
 namespace {
 
+// trajectory.csv keeps 12 significant digits: a Unix-time stamp is rounded to 0.01 s (error up to 0.005 s).
+constexpr double kTrajectoryStampToleranceS = 0.006;
+
 bool apply_setting(LoopClosureParameters& parameters, const std::string& name, double value) {
   const std::map<std::string, double*> real_settings{
       {"min_path_gap_m", &parameters.minimum_path_gap_m},
@@ -102,15 +105,20 @@ int main(int argument_count, char** arguments) {
   }
   try {
     const std::vector<KeyframeCloud> keyframes = read_keyframe_clouds(directory + "/keyframes.bin");
-    const std::vector<TrajectoryPoint> trajectory = read_trajectory_csv(directory + "/trajectory.csv");
-    if (keyframes.size() != trajectory.size()) {
-      std::fprintf(stderr, "keyframes.bin has %zu keyframes but trajectory.csv has %zu rows\n",
-                   keyframes.size(), trajectory.size());
+    // trajectory.csv has no node index column and leaves out the keyframes without a pose: pair by stamp.
+    const TrajectoryMatch match = match_trajectory_to_keyframes(
+        keyframes, read_trajectory_csv(directory + "/trajectory.csv"), kTrajectoryStampToleranceS);
+    if (!match.is_complete()) {
+      std::fprintf(stderr, "keyframes.bin does not match trajectory.csv: %s\n",
+                   describe_trajectory_mismatch(match).c_str());
       return 1;
     }
-    std::vector<Eigen::Isometry3d> poses;
-    poses.reserve(trajectory.size());
-    for (const TrajectoryPoint& point : trajectory) poses.push_back(point.map_to_base);
+    const std::vector<TrajectoryPoint>& trajectory = match.trajectory;
+    std::map<int, Eigen::Isometry3d> pose_of_node;
+    for (const TrajectoryPoint& point : trajectory) pose_of_node[point.node_index] = point.map_to_base;
+    std::vector<Eigen::Isometry3d> poses;  // by position in keyframes.bin
+    poses.reserve(keyframes.size());
+    for (const KeyframeCloud& keyframe : keyframes) poses.push_back(pose_of_node.at(keyframe.node_index));
     if (should_time_map_build) {
       const double map_voxel_size_m = 0.2;
       std::size_t keyframe_point_count = 0;

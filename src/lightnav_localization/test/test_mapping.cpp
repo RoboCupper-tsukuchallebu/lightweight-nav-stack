@@ -647,6 +647,35 @@ TEST(MapBuilder, MappingSaveSurvivesOptimizationFailure) {
   std::filesystem::remove_all(baseline_directory, error);
 }
 
+// Issue #127 PR1: keyframes.bin of a real mapping run whose optimization failed once (the pose graph window
+// restarted at 20 s) pairs with trajectory.csv by stamp, node index by node index. The row number of
+// trajectory.csv is not the node index of the keyframe after the restart.
+TEST(MapBuilder, SavedKeyframesPairWithTheTrajectoryByStampAfterAWindowRestart) {
+  constexpr double kStampToleranceSec = 0.006;
+  const std::filesystem::path output_directory = unique_directory("keyframes_pairing");
+  const MappingRun mapping = run_mapping(
+      kKCourse, true, -1.0, -1.0, true, 1.01, 0.2, output_directory, 20.0, -1.0, -1.0, {}, {}, true,
+      [](Localizer&, MapOutputParameters& parameters) { parameters.should_write_keyframe_clouds = true; });
+  ASSERT_TRUE(mapping.is_saved) << mapping.save_error;
+  const std::vector<KeyframeCloud> keyframes = read_keyframe_clouds((output_directory / "keyframes.bin").string());
+  const std::vector<TrajectoryPoint> rows = read_trajectory_csv((output_directory / "trajectory.csv").string());
+  ASSERT_GT(keyframes.size(), 10U);
+
+  const TrajectoryMatch match = match_trajectory_to_keyframes(keyframes, rows, kStampToleranceSec);
+
+  EXPECT_TRUE(match.is_complete()) << describe_trajectory_mismatch(match);
+  ASSERT_EQ(match.trajectory.size(), keyframes.size());
+  int keyframes_numbered_differently_by_row = 0;
+  for (std::size_t position = 0; position < keyframes.size(); ++position) {
+    EXPECT_EQ(match.trajectory[position].node_index, keyframes[position].node_index);
+    if (rows[position].node_index != keyframes[position].node_index) ++keyframes_numbered_differently_by_row;
+  }
+  std::printf("[ KEYFRAMES ] keyframes=%zu rows=%zu last_node_index=%d numbered_differently_by_row=%d\n",
+              keyframes.size(), rows.size(), keyframes.back().node_index, keyframes_numbered_differently_by_row);
+  std::error_code error;
+  std::filesystem::remove_all(output_directory, error);
+}
+
 // The stop-time save of the 2026-11-25 drive took 100 s against a 45 s limit and left no map at all.
 // save_map now writes a complete map three times, so whatever stage was reached is on disk.
 TEST(MapBuilder, SaveMapWritesThePreliminaryThenTheOptimizedThenTheFinalMap) {
