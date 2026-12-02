@@ -16,7 +16,7 @@
 - **人の確認が要るもの**: ブランチの保護、ルールセット、リポジトリの設定の変更（エージェントは行わない）。
 - 仕様 Issue を参照しない PR（`Refs #` / `Closes #` が無いもの）は自動マージしない。例外は誤字・リンクの修正だけで、AGENTS.md・CLAUDE.md を変える PR は例外に含めない。
 - rebase・force push・履歴の書き換えはしません。取り込みは merge で行います。
-- **self-hosted runner（#50）**: `build-test (ubuntu-latest)` と `docker` は宅内の機械（ラベル `tsukuchalle-pixi` / `tsukuchalle-docker`）で動く。fork の PR は自分の ci.yml でこのラベルを指定できるので、外部の人の PR の workflow を承認する前に、必ず `.github/` の差分を読む（承認を求める設定は 2026-11-09 にユーザーの決定で入れた）。差分が `runs-on` や self-hosted に触れていれば承認しない。
+- **CI の runner**: `build-test (ubuntu-latest)` と `docker` は GitHub の runner（ubuntu-latest）で動く（2026-12-02 ユーザー決定「CI はセルフホスト以外も OK です」。以前は宅内の機械 #50）。外部の人の PR の workflow を承認するときは、`.github/` の差分を読む。差分が `runs-on` に触れていれば承認しない（承認を求める設定は 2026-11-09 にユーザーの決定で入れた）。
 - 承認の根拠: リポジトリの持ち主が 2026-11-08 に、このリポジトリを含むつくちゃれ部のリポジトリの自動マージを承認した（範囲は上のとおり）。
 
 ## 公開について
