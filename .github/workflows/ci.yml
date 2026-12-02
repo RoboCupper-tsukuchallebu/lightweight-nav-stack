@@ -43,7 +43,9 @@ jobs:
     # The ubuntu leg runs on ubuntu-24.04, not on the image that "ubuntu-latest" points to: on ubuntu-latest (26.04, glibc 2.43,
     # checked 2026-12-02) LocalizerGyro.*IsIdentical failed because the golden recording of lightnav_localization
     # (test/data/README.md) is bit exact and the pixi environment uses the libm of the machine; 24.04 (glibc 2.39) is what
-    # the self-hosted runner ran, where the test passed.
+    # the self-hosted runner ran, where the test passed. Temporary: the golden recording is tracked in Issue #130 (if GitHub
+    # retires the 24.04 image this job fails or waits for a runner). docker stays on ubuntu-latest on purpose: its toolchain
+    # comes from the base image of docker/Dockerfile, not from the runner.
     runs-on: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-24.04' || matrix.os }}
     # Measured on a GitHub-hosted runner (2026-12-02): about 15 minutes with a cold cache.
     timeout-minutes: 30
