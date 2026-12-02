@@ -257,7 +257,8 @@ TEST_F(ControllerNodeLifecycle, NonfiniteStartupBaselineCannotBeChanged) {
 
 TEST_F(ControllerNodeLifecycle, TuningParametersAcceptBothDirections) {
   configureAndActivate();
-  for (const auto& name : {"lookahead_m", "search_window_m", "v_max", "v_slow", "w_max",
+  for (const auto& name : {"lookahead_m", "search_window_m", "nearest_max_heading_difference_rad",
+                           "v_max", "v_slow", "w_max",
                            "w_rotate", "v_avoid", "k_end", "goal_tolerance_m",
                            "rotate_in_place_heading_threshold_rad", "w_path", "w_heading", "w_smooth",
                            "stuck_timeout_s"}) {
@@ -271,6 +272,21 @@ TEST_F(ControllerNodeLifecycle, TuningParametersAcceptBothDirections) {
   EXPECT_TRUE(node_->set_parameter(rclcpp::Parameter("arc_candidate_count", count + 1)).successful);
   EXPECT_TRUE(node_->set_parameter(rclcpp::Parameter("arc_candidate_count", count - 1)).successful);
   EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("arc_candidate_count", 0)).successful);
+}
+
+TEST_F(ControllerNodeLifecycle, NearestHeadingLimitDefaultsToTwoRadiansAndRejectsInvalidValues) {
+  EXPECT_DOUBLE_EQ(node_->get_parameter("nearest_max_heading_difference_rad").as_double(), 2.0);
+  configureAndActivate();
+  // 3.15 (above pi) is the documented way to restore the previous behavior.
+  EXPECT_TRUE(node_->set_parameter(rclcpp::Parameter("nearest_max_heading_difference_rad", 3.15)).successful);
+  for (double invalid : {0.0, -1.0, std::numeric_limits<double>::quiet_NaN(),
+                         std::numeric_limits<double>::infinity()}) {
+    SCOPED_TRACE(invalid);
+    const auto result = node_->set_parameter(rclcpp::Parameter("nearest_max_heading_difference_rad", invalid));
+    EXPECT_FALSE(result.successful);
+    EXPECT_FALSE(result.reason.empty());
+    EXPECT_DOUBLE_EQ(node_->get_parameter("nearest_max_heading_difference_rad").as_double(), 3.15);
+  }
 }
 
 TEST_F(ControllerNodeLifecycle, EverySafetyParameterEnforcesStartupBaseline) {
