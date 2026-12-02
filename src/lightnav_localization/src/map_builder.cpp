@@ -3,7 +3,9 @@
 #include <cstdlib>
 #include <cstdint>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -67,28 +69,54 @@ void remove_leftover_keyframe_clouds_temporary(const std::string& directory) {
   if (std::filesystem::is_regular_file(path, ignored)) std::filesystem::remove(path, ignored);
 }
 
-// A keyframes.bin of an older save does not belong to the new trajectory.csv. It is kept under another name
-// (replacing an older .stale), never deleted: it can be a real drive. A failure is a warning only: the new
-// map is already in place.
-void set_aside_old_keyframe_clouds(const std::string& directory, std::vector<std::string>& warnings) {
+std::string current_utc_stamp() {
+  const std::time_t now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+  std::tm utc{};
+  gmtime_r(&now, &utc);
+  char text[32];
+  std::strftime(text, sizeof(text), "%Y%m%dT%H%M%SZ", &utc);
+  return text;
+}
+
+// A keyframes.bin of an older save does not belong to the new trajectory.csv. It is renamed, never deleted
+// and never overwritten (it can be a real drive): keyframes.bin.stale-<UTC time>, with "-1", "-2", ... when
+// the name is taken. Returns true when there is nothing to move or it was moved; false (with a warning)
+// when it could not be moved.
+bool set_aside_old_keyframe_clouds(const std::string& directory, const std::string& stamp,
+                                   std::vector<std::string>& warnings) {
   const std::string path = join_path(directory, kKeyframeCloudsName);
-  std::error_code exists_error;
-  if (!std::filesystem::exists(path, exists_error)) return;
-  std::error_code rename_error;
-  std::filesystem::rename(path, path + kStaleSuffix, rename_error);
-  if (rename_error) {
-    warnings.push_back(std::string("cannot rename the old ") + kKeyframeCloudsName + " to " + kKeyframeCloudsName +
-                       kStaleSuffix + " (it does not match the new map): " + rename_error.message());
+  std::error_code status_error;
+  if (!std::filesystem::exists(std::filesystem::symlink_status(path, status_error))) return true;
+  const std::string base_name = path + kStaleSuffix + "-" + (stamp.empty() ? current_utc_stamp() : stamp);
+  for (int attempt = 0; attempt < kMaxStaleNameAttempts; ++attempt) {
+    const std::string stale_path = attempt == 0 ? base_name : base_name + "-" + std::to_string(attempt);
+    std::error_code taken_error;
+    if (std::filesystem::exists(std::filesystem::symlink_status(stale_path, taken_error))) continue;
+    std::error_code rename_error;
+    std::filesystem::rename(path, stale_path, rename_error);
+    if (!rename_error) return true;
+    warnings.push_back(std::string("cannot move the old ") + kKeyframeCloudsName + " aside (it does not match the " +
+                       "new map and stays where it is): " + rename_error.message());
+    return false;
   }
+  warnings.push_back(std::string("cannot move the old ") + kKeyframeCloudsName + " aside: all " +
+                     std::to_string(kMaxStaleNameAttempts) + " stale names are taken (it stays where it is)");
+  return false;
 }
 
 // Written after the map files are in place. The old keyframes.bin is set aside first, so that a process killed
-// in the middle of the (84 MB) write never leaves it next to the new map. The new one goes under the
-// temporary name and is then renamed. A failure drops keyframes.bin only (the map stays) and is returned as
-// a warning.
-void write_keyframe_clouds_after_map(const std::string& directory, const std::vector<KeyframeCloud>& keyframes,
+// in the middle of the (84 MB) write never leaves it next to the new map. If it cannot be moved, the new
+// keyframes.bin is not written (the old one, maybe a real drive, is never overwritten). The new one goes under
+// the temporary name and is then renamed. A failure drops keyframes.bin only (the map stays) and is returned
+// as a warning.
+void write_keyframe_clouds_after_map(const std::string& directory, const std::string& stamp,
+                                     const std::vector<KeyframeCloud>& keyframes,
                                      std::vector<std::string>& warnings) {
-  set_aside_old_keyframe_clouds(directory, warnings);
+  if (!set_aside_old_keyframe_clouds(directory, stamp, warnings)) {
+    warnings.push_back(std::string(kKeyframeCloudsName) + " was not written (the map is saved): " +
+                       "the old one could not be moved aside and is kept, not overwritten");
+    return;
+  }
   const std::string temporary_path = join_path(directory, temporary_name(kKeyframeCloudsName));
   std::string failure;
   try {
@@ -289,7 +317,9 @@ TrajectoryMatch match_trajectory_to_keyframes(const std::vector<KeyframeCloud>& 
     if (!std::isfinite(stamp)) continue;
     const auto first_candidate = std::lower_bound(
         positions_by_stamp.begin(), positions_by_stamp.end(), stamp - stamp_tolerance_s,
-        [&keyframes](std::size_t position, double earliest_stamp) { return keyframes[position].stamp_sec < earliest_stamp; });
+        [&keyframes](std::size_t position, double earliest_stamp) {
+          return keyframes[position].stamp_sec < earliest_stamp;
+        });
     const auto is_within_tolerance = [&keyframes, stamp, stamp_tolerance_s](std::size_t position) {
       return std::abs(keyframes[position].stamp_sec - stamp) <= stamp_tolerance_s;
     };
@@ -384,9 +414,9 @@ MapOutputResult write_map_outputs(const MapOutputParameters& parameters,
   }
   // The map is final from here on: nothing below makes the save fail.
   if (parameters.should_write_keyframe_clouds) {
-    write_keyframe_clouds_after_map(directory, keyframes, result.warnings);
+    write_keyframe_clouds_after_map(directory, parameters.stale_name_stamp, keyframes, result.warnings);
   } else if (!parameters.should_keep_existing_keyframe_clouds) {
-    set_aside_old_keyframe_clouds(directory, result.warnings);
+    set_aside_old_keyframe_clouds(directory, parameters.stale_name_stamp, result.warnings);
   }
   return result;
 }

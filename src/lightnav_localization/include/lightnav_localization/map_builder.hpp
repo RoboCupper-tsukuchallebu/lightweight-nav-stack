@@ -40,13 +40,18 @@ struct MapOutputParameters {
   std::string created;  // ISO-8601 UTC, e.g. 2026-01-02T03:04:05Z
   // Also writes keyframes.bin (every keyframe cloud in its base frame). Large: about 84 MB per 37 min
   // (1900 keyframes, 7 million points; measured on a Mac with the 2026-11-25 drive).
-  // Written after the three map files are in place: first an existing keyframes.bin (it belongs to an older map)
-  // is renamed to keyframes.bin + kStaleSuffix, then the new one is written under kTemporarySuffix and renamed.
-  // So a process killed in the middle never leaves an old keyframes.bin next to the new map. If the write fails,
-  // the map stays, keyframes.bin is left out and result.warnings says why. When false, an existing keyframes.bin (it belongs to an older map)
-  // is renamed to keyframes.bin + kStaleSuffix in the same way (replacing an older .stale), unless
-  // should_keep_existing_keyframe_clouds is set.
+  // It is written after the three map files are in place, in three steps:
+  //   1. an existing keyframes.bin (it belongs to an older map) is renamed to a stale name (see kStaleSuffix);
+  //   2. the new one is written under kTemporarySuffix;
+  //   3. the temporary file is renamed to keyframes.bin.
+  // So a process killed in the middle never leaves an old keyframes.bin next to the new map. If step 1 or 2
+  // fails, the map stays, keyframes.bin is left out and result.warnings says why. After a failed step 1 the
+  // old keyframes.bin is kept as it was: it is never overwritten.
+  // When false, only step 1 is done (unless should_keep_existing_keyframe_clouds is set).
   bool should_write_keyframe_clouds = false;
+  // The part of a stale name after kStaleSuffix and "-" (tests set it; empty means the current UTC time as
+  // YYYYMMDDTHHMMSSZ).
+  std::string stale_name_stamp;
   // Set by a caller that writes the same map several times (Localizer::save_map stages): the keyframes.bin
   // already in the directory was written by this save, so a later write with should_write_keyframe_clouds
   // false must not move it aside.
@@ -123,8 +128,11 @@ std::string describe_trajectory_mismatch(const TrajectoryMatch& match);
 
 // Appended to each output name while it is being written.
 constexpr const char* kTemporarySuffix = ".tmp";
-// Appended to an old keyframes.bin that does not belong to the map just saved.
+// An old keyframes.bin that does not belong to the map just saved is renamed to
+// keyframes.bin + kStaleSuffix + "-" + <UTC time YYYYMMDDTHHMMSSZ>, plus "-1", "-2", ... when that name is taken
+// (at most kMaxStaleNameAttempts names are tried). Stale files are never deleted by the node.
 constexpr const char* kStaleSuffix = ".stale";
+constexpr int kMaxStaleNameAttempts = 100;
 
 // Creates `map_output_dir` if needed and writes map.pcd (binary, x y z), trajectory.csv and map.yaml. Each is
 // written under its name + kTemporarySuffix, then renamed in the order map.pcd, trajectory.csv, map.yaml. If a
@@ -132,7 +140,7 @@ constexpr const char* kStaleSuffix = ".stale";
 // leaves the previous files as they were (a failed rename in the middle can leave a mix of new and old files;
 // the guarantee is for a process that dies, not for a power loss: nothing is fsync-ed). After that,
 // keyframes.bin is written (should_write_keyframe_clouds) or an old one is set aside; neither fails the save
-// (MapOutputResult::warnings). Throws std::runtime_error on failure of the map files.
+// (see MapOutputResult::warnings). Throws std::runtime_error on failure of the map files.
 MapOutputResult write_map_outputs(const MapOutputParameters& parameters,
                                   const std::vector<KeyframeCloud>& keyframes,
                                   const std::vector<TrajectoryPoint>& trajectory);

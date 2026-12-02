@@ -3,6 +3,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -87,6 +88,19 @@ std::filesystem::path temporary_path(const std::filesystem::path& directory, con
   return directory / (name + kTemporarySuffix);
 }
 
+// The files keyframes.bin.stale-<time>[-n] of a directory, sorted by name.
+std::vector<std::filesystem::path> stale_files(const std::filesystem::path& directory) {
+  std::vector<std::filesystem::path> files;
+  const std::string prefix = std::string("keyframes.bin") + kStaleSuffix + "-";
+  for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+    if (entry.path().filename().string().rfind(prefix, 0) == 0) files.push_back(entry.path());
+  }
+  std::sort(files.begin(), files.end());
+  return files;
+}
+
+constexpr const char* kFixedStamp = "20261203T000000Z";
+
 void expect_same_keyframes(const std::vector<KeyframeCloud>& expected, const std::vector<KeyframeCloud>& actual) {
   ASSERT_EQ(expected.size(), actual.size());
   for (std::size_t index = 0; index < expected.size(); ++index) {
@@ -157,7 +171,11 @@ TEST(KeyframeClouds, ASaveWithoutKeyframesRenamesAnOldKeyframesBinToStale) {
       write_map_outputs(make_output_parameters(directory, false), keyframes, make_trajectory_rows(keyframes));
 
   EXPECT_FALSE(std::filesystem::exists(directory / "keyframes.bin"));
-  EXPECT_EQ(old_content, read_whole_file(directory / (std::string("keyframes.bin") + kStaleSuffix)));
+  const std::vector<std::filesystem::path> stale = stale_files(directory);
+  ASSERT_EQ(stale.size(), 1U);
+  EXPECT_EQ(old_content, read_whole_file(stale[0]));
+  // keyframes.bin.stale-YYYYMMDDTHHMMSSZ
+  EXPECT_EQ(stale[0].filename().string().size(), std::string("keyframes.bin.stale-20261203T000000Z").size());
   EXPECT_TRUE(result.warnings.empty());
   for (const char* name : {"map.pcd", "trajectory.csv", "map.yaml"}) {
     EXPECT_TRUE(std::filesystem::exists(directory / name)) << name;
@@ -165,17 +183,27 @@ TEST(KeyframeClouds, ASaveWithoutKeyframesRenamesAnOldKeyframesBinToStale) {
   std::filesystem::remove_all(directory);
 }
 
-TEST(KeyframeClouds, AnOlderStaleFileIsReplaced) {
-  const std::filesystem::path directory = unique_directory("replace_stale");
-  const std::filesystem::path stale_path = directory / (std::string("keyframes.bin") + kStaleSuffix);
-  std::ofstream(stale_path, std::ios::binary) << "the oldest keyframes";
-  const std::vector<KeyframeCloud> keyframes = make_keyframes({0, 1, 2}, 10.0);
-  write_map_outputs(make_output_parameters(directory, true), keyframes, make_trajectory_rows(keyframes));
-  const std::string old_content = read_whole_file(directory / "keyframes.bin");
+// Old keyframes.bin files pile up: a second one never replaces the first (same second: "-1" is added).
+TEST(KeyframeClouds, EverySetAsideKeepsItsOwnStaleFile) {
+  const std::filesystem::path directory = unique_directory("pile_up");
+  const std::vector<KeyframeCloud> first_keyframes = make_keyframes({0, 1, 2}, 10.0);
+  const std::vector<KeyframeCloud> second_keyframes = make_keyframes({0, 1, 2, 3}, 20.0);
+  MapOutputParameters with_keyframes = make_output_parameters(directory, true);
+  with_keyframes.stale_name_stamp = kFixedStamp;
+  MapOutputParameters without_keyframes = make_output_parameters(directory, false);
+  without_keyframes.stale_name_stamp = kFixedStamp;
+  write_map_outputs(with_keyframes, first_keyframes, make_trajectory_rows(first_keyframes));
+  const std::string first_content = read_whole_file(directory / "keyframes.bin");
+  write_map_outputs(without_keyframes, first_keyframes, make_trajectory_rows(first_keyframes));
+  write_map_outputs(with_keyframes, second_keyframes, make_trajectory_rows(second_keyframes));
+  const std::string second_content = read_whole_file(directory / "keyframes.bin");
 
-  write_map_outputs(make_output_parameters(directory, false), keyframes, make_trajectory_rows(keyframes));
+  write_map_outputs(without_keyframes, second_keyframes, make_trajectory_rows(second_keyframes));
 
-  EXPECT_EQ(old_content, read_whole_file(stale_path));
+  const std::filesystem::path base = directory / (std::string("keyframes.bin") + kStaleSuffix + "-" + kFixedStamp);
+  EXPECT_EQ(stale_files(directory).size(), 2U);
+  EXPECT_EQ(first_content, read_whole_file(base));
+  EXPECT_EQ(second_content, read_whole_file(base.string() + "-1"));
   std::filesystem::remove_all(directory);
 }
 
@@ -187,25 +215,59 @@ TEST(KeyframeClouds, NothingIsSetAsideWhenThereIsNoOldKeyframesBin) {
   const MapOutputResult result =
       write_map_outputs(make_output_parameters(directory, false), keyframes, make_trajectory_rows(keyframes));
 
-  EXPECT_FALSE(std::filesystem::exists(directory / (std::string("keyframes.bin") + kStaleSuffix)));
+  EXPECT_TRUE(stale_files(directory).empty());
   EXPECT_TRUE(result.warnings.empty());
   std::filesystem::remove_all(directory);
 }
 
-// A rename that fails (the .stale name is a non-empty directory) is a warning: the new map is in place.
+// Every stale name is taken (100 names are tried), so the old keyframes.bin cannot be moved aside.
+std::filesystem::path make_every_stale_name_taken(const std::filesystem::path& directory) {
+  const std::string base = (directory / (std::string("keyframes.bin") + kStaleSuffix + "-" + kFixedStamp)).string();
+  for (int attempt = 0; attempt < kMaxStaleNameAttempts; ++attempt) {
+    std::ofstream(attempt == 0 ? base : base + "-" + std::to_string(attempt)) << "taken";
+  }
+  return base;
+}
+
+// Without keyframes: a move that fails is a warning only; the new map is in place and the old file stays.
 TEST(KeyframeClouds, AFailedSetAsideIsAWarningAndTheSaveSucceeds) {
   const std::filesystem::path directory = unique_directory("set_aside_fails");
   const std::vector<KeyframeCloud> first_keyframes = make_keyframes({0, 1, 2}, 10.0);
   write_map_outputs(make_output_parameters(directory, true), first_keyframes, make_trajectory_rows(first_keyframes));
-  const std::filesystem::path blocker = directory / (std::string("keyframes.bin") + kStaleSuffix);
-  std::filesystem::create_directory(blocker);
-  std::ofstream(blocker / "occupied") << "x";
+  const std::string old_content = read_whole_file(directory / "keyframes.bin");
+  make_every_stale_name_taken(directory);
   const std::vector<KeyframeCloud> second_keyframes = make_keyframes({0, 1, 2, 3, 4}, 20.0);
+  MapOutputParameters parameters = make_output_parameters(directory, false);
+  parameters.stale_name_stamp = kFixedStamp;
 
-  const MapOutputResult result = write_map_outputs(make_output_parameters(directory, false), second_keyframes,
-                                                   make_trajectory_rows(second_keyframes));
+  const MapOutputResult result = write_map_outputs(parameters, second_keyframes, make_trajectory_rows(second_keyframes));
 
   EXPECT_EQ(result.warnings.size(), 1U);
+  EXPECT_EQ(old_content, read_whole_file(directory / "keyframes.bin"));
+  EXPECT_EQ(read_map_metadata((directory / "map.yaml").string()).keyframe_count, 5);
+  EXPECT_EQ(read_trajectory_csv((directory / "trajectory.csv").string()).size(), 5U);
+  std::filesystem::remove_all(directory);
+}
+
+// With keyframes: when the old keyframes.bin cannot be moved aside, the new one is not written, so the old one
+// (maybe a real drive) is not overwritten. The map is saved and the warnings say what happened.
+TEST(KeyframeClouds, WhenTheOldKeyframesBinCannotBeMovedTheNewOneIsNotWritten) {
+  const std::filesystem::path directory = unique_directory("not_overwritten");
+  const std::vector<KeyframeCloud> first_keyframes = make_keyframes({0, 1, 2}, 10.0);
+  write_map_outputs(make_output_parameters(directory, true), first_keyframes, make_trajectory_rows(first_keyframes));
+  const std::string old_content = read_whole_file(directory / "keyframes.bin");
+  make_every_stale_name_taken(directory);
+  const std::vector<KeyframeCloud> second_keyframes = make_keyframes({0, 1, 2, 3, 4}, 20.0);
+  MapOutputParameters parameters = make_output_parameters(directory, true);
+  parameters.stale_name_stamp = kFixedStamp;
+
+  const MapOutputResult result = write_map_outputs(parameters, second_keyframes, make_trajectory_rows(second_keyframes));
+
+  EXPECT_EQ(old_content, read_whole_file(directory / "keyframes.bin"));
+  EXPECT_FALSE(std::filesystem::exists(temporary_path(directory, "keyframes.bin")));
+  ASSERT_EQ(result.warnings.size(), 2U);
+  EXPECT_NE(result.warnings[1].find("was not written"), std::string::npos) << result.warnings[1];
+  EXPECT_NE(result.warnings[1].find("not overwritten"), std::string::npos) << result.warnings[1];
   EXPECT_EQ(read_map_metadata((directory / "map.yaml").string()).keyframe_count, 5);
   EXPECT_EQ(read_trajectory_csv((directory / "trajectory.csv").string()).size(), 5U);
   std::filesystem::remove_all(directory);
@@ -223,7 +285,7 @@ TEST(KeyframeClouds, ALaterStageOfTheSameSaveKeepsTheFileTheFirstStageWrote) {
   write_map_outputs(later_stage, keyframes, make_trajectory_rows(keyframes));
 
   EXPECT_EQ(before, read_whole_file(directory / "keyframes.bin"));
-  EXPECT_FALSE(std::filesystem::exists(directory / (std::string("keyframes.bin") + kStaleSuffix)));
+  EXPECT_TRUE(stale_files(directory).empty());
   std::filesystem::remove_all(directory);
 }
 
@@ -239,7 +301,8 @@ TEST(KeyframeClouds, ASaveWithKeyframesMovesTheOldKeyframesBinToStaleAndWritesTh
 
   expect_same_keyframes(second_keyframes, read_keyframe_clouds((directory / "keyframes.bin").string()));
   EXPECT_TRUE(result.warnings.empty());
-  EXPECT_EQ(old_content, read_whole_file(directory / (std::string("keyframes.bin") + kStaleSuffix)));
+  ASSERT_EQ(stale_files(directory).size(), 1U);
+  EXPECT_EQ(old_content, read_whole_file(stale_files(directory)[0]));
   std::filesystem::remove_all(directory);
 }
 
@@ -259,7 +322,8 @@ TEST(KeyframeClouds, AFailedKeyframesWriteKeepsTheNewMapAndDropsKeyframesBinWith
   EXPECT_EQ(read_map_metadata((directory / "map.yaml").string()).keyframe_count, 5);
   EXPECT_EQ(read_trajectory_csv((directory / "trajectory.csv").string()).size(), 5U);
   EXPECT_FALSE(std::filesystem::exists(directory / "keyframes.bin"));
-  EXPECT_EQ(old_content, read_whole_file(directory / (std::string("keyframes.bin") + kStaleSuffix)));
+  ASSERT_EQ(stale_files(directory).size(), 1U);
+  EXPECT_EQ(old_content, read_whole_file(stale_files(directory)[0]));
   ASSERT_EQ(result.warnings.size(), 1U);
   EXPECT_NE(result.warnings[0].find("keyframes.bin was not written"), std::string::npos) << result.warnings[0];
   for (const char* name : {"map.pcd", "trajectory.csv", "map.yaml"}) {
@@ -299,7 +363,7 @@ TEST(KeyframeClouds, FailedMapYamlWriteKeepsThePreviousKeyframes) {
 
   EXPECT_EQ(before, read_whole_file(directory / "keyframes.bin"));
   EXPECT_FALSE(std::filesystem::exists(temporary_path(directory, "keyframes.bin")));
-  EXPECT_FALSE(std::filesystem::exists(directory / (std::string("keyframes.bin") + kStaleSuffix)));
+  EXPECT_TRUE(stale_files(directory).empty());
   std::filesystem::remove_all(directory);
 }
 
