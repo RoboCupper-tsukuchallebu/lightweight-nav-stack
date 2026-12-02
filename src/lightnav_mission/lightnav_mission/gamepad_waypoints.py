@@ -1,6 +1,8 @@
 """ノード: ゲームパッドのボタンで waypoint を登録・取り消しし、YAML に保存する（Issue #109）。
 
-/joy の登録ボタンの押した瞬間に、今の /lightnav/pose を 1 点追加し、取り消しボタンで直前の点を消す。
+/joy の登録ボタンの押した瞬間に、今の位置（/lightnav/localization/odom）を 1 点追加し、取り消しボタンで直前の点を消す。
+姿勢を pose_adapter の /lightnav/pose ではなく localization の odom から直接取るのは、GNSS なしの mapping で
+走行距離が伸びると pose_adapter が分散の上限で /lightnav/pose を捨て、登録できなくなるため（nav の起動にも依存しない）。
 押すたびにファイルを原子的に書き直す（`send_waypoints` がそのまま読める形）。
 このノードは /cmd_vel も mission の action も触らない。publisher は Path と /diagnostics だけ。
 """
@@ -14,7 +16,7 @@ import rclpy
 from builtin_interfaces.msg import Time
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
 from geometry_msgs.msg import PoseStamped
-from nav_msgs.msg import Path
+from nav_msgs.msg import Odometry, Path
 from rcl_interfaces.msg import ParameterDescriptor
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
@@ -22,7 +24,6 @@ from rclpy.qos import (
     DurabilityPolicy,
     QoSProfile,
     ReliabilityPolicy,
-    qos_profile_sensor_data,
 )
 from sensor_msgs.msg import Joy
 
@@ -41,6 +42,7 @@ from lightnav_mission.gamepad_waypoints_logic import (
     detect_press,
     find_registration_rejection,
     parse_allowed_states,
+    position_std_from_covariance,
     validate_buttons,
     validate_timeouts,
 )
@@ -55,13 +57,17 @@ DIAGNOSTICS_PERIOD_S = 1.0
 STATUS_QOS = QoSProfile(
     depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
 PATH_QOS = STATUS_QOS
-EVENT_SUCCESS = "success"
-EVENT_REJECTION = "rejection"
-EVENT_WRITE_FAILURE = "write_failure"  # 次に保存できるまで /diagnostics を ERROR にする
+# /diagnostics の last_event の値（Issue #109 B-1・B-4）。理由などの文章は last_event_detail。
+EVENT_STARTED = "started"
+EVENT_REGISTERED = "registered"
+EVENT_UNDONE = "undone"
+EVENT_REJECTED = "rejected"
+EVENT_WRITE_FAILED = "write_failed"
+JOY_QOS = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)  # drivers の購読と同じ
 
 PARAMETER_DEFAULTS = {
     "joy_topic": "/joy",
-    "pose_topic": "/lightnav/pose",
+    "odometry_topic": "/lightnav/localization/odom",
     "localization_status_topic": "/lightnav/localization/status",
     "path_topic": "/lightnav/gamepad_waypoints",
     "register_button": 5,
@@ -93,19 +99,21 @@ class GamepadWaypointsNode(Node):
             parameters["resume_file"], parameters["output_directory"])
         self._previous_buttons: tuple[int, ...] | None = None
         self._latest_pose: PoseStamped | None = None
+        self._latest_position_std_m: float | None = None
         self._pose_received_at = 0.0
         self._localization_status: LocalizationStatus | None = None
         self._status_received_at = 0.0
-        self._last_event = "起動"
-        self._last_event_kind = EVENT_SUCCESS
+        self._last_event, self._last_event_detail = EVENT_STARTED, ""
+        self._is_write_failing = False  # 次に保存できるまで /diagnostics を ERROR にする
+        self._is_durability_unconfirmed = False
+        self._button_count: int | None = None
         self._peer_count = 0
 
         self._path_publisher = self.create_publisher(Path, parameters["path_topic"], PATH_QOS)
         self._diagnostics_publisher = self.create_publisher(
             DiagnosticArray, "/diagnostics", QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE))
-        self.create_subscription(
-            Joy, parameters["joy_topic"], self._on_joy, qos_profile_sensor_data)
-        self.create_subscription(PoseStamped, parameters["pose_topic"], self._on_pose, 10)
+        self.create_subscription(Joy, parameters["joy_topic"], self._on_joy, JOY_QOS)
+        self.create_subscription(Odometry, parameters["odometry_topic"], self._on_odometry, 10)
         self.create_subscription(
             LocalizationStatus, parameters["localization_status_topic"],
             self._on_localization_status, STATUS_QOS)
@@ -123,6 +131,8 @@ class GamepadWaypointsNode(Node):
         if resume_file:
             if not os.path.isfile(resume_file):
                 raise GamepadConfigurationError(f"resume_file が無い: {resume_file}")
+            if not os.access(resume_file, os.W_OK):
+                raise GamepadConfigurationError(f"resume_file に書けない: {resume_file}")
             return resume_file, load_existing_records(resume_file)
         return claim_new_waypoint_file(output_directory), ()
 
@@ -132,8 +142,12 @@ class GamepadWaypointsNode(Node):
     def _now_s() -> float:
         return time.monotonic()
 
-    def _on_pose(self, message: PoseStamped) -> None:
-        self._latest_pose = message
+    def _on_odometry(self, message: Odometry) -> None:
+        pose = PoseStamped()
+        pose.header = message.header
+        pose.pose = message.pose.pose
+        self._latest_pose = pose
+        self._latest_position_std_m = position_std_from_covariance(message.pose.covariance)
         self._pose_received_at = self._now_s()
 
     def _on_localization_status(self, message: LocalizationStatus) -> None:
@@ -142,6 +156,7 @@ class GamepadWaypointsNode(Node):
 
     def _on_joy(self, message: Joy) -> None:
         buttons = tuple(message.buttons)
+        self._check_button_count(len(buttons))
         previous_buttons = self._previous_buttons
         self._previous_buttons = buttons
         if previous_buttons is None:
@@ -154,6 +169,17 @@ class GamepadWaypointsNode(Node):
             self._register_current_pose()
         elif is_undo:
             self._undo_last_waypoint()
+
+    def _check_button_count(self, button_count: int) -> None:
+        """番号が /joy の配列より大きいと、押しても何も起きない。最初に知らせる（実機の番号確認にも使う）。"""
+        if self._button_count is not None:
+            return
+        self._button_count = button_count
+        if max(self._register_button, self._undo_button) >= button_count:
+            self.get_logger().warn(
+                f"/joy の buttons は {button_count} 個で、登録 = {self._register_button}・"
+                f"取り消し = {self._undo_button} に届かない。ボタン番号を確かめる")
+            self._publish_diagnostics()
 
     # ---- 登録と取り消し ----
 
@@ -184,11 +210,14 @@ class GamepadWaypointsNode(Node):
         stamp = pose.header.stamp.sec + pose.header.stamp.nanosec * 1e-9
         record = WaypointRecord(
             x=pose.pose.position.x, y=pose.pose.position.y,
-            yaw=yaw_from_quaternion(pose.pose.orientation), stamp=stamp)
+            yaw=yaw_from_quaternion(pose.pose.orientation), stamp=stamp,
+            position_std_m=self._latest_position_std_m)
         if self._commit_records(self._records + (record,)):
+            std_text = "" if record.position_std_m is None else f" std={record.position_std_m:.2f} m"
             self._report_success(
+                EVENT_REGISTERED,
                 f"登録した #{len(self._records)}: x={record.x:.2f} y={record.y:.2f} "
-                f"yaw={record.yaw:.2f}（{self._describe_localization()}）")
+                f"yaw={record.yaw:.2f}{std_text}（{self._describe_localization()}）")
 
     def _undo_last_waypoint(self) -> None:
         if not self._records:
@@ -196,15 +225,24 @@ class GamepadWaypointsNode(Node):
             return
         removed_number = len(self._records)
         if self._commit_records(self._records[:-1]):
-            self._report_success(f"取り消した #{removed_number}（残り {len(self._records)} 点）")
+            self._report_success(
+                EVENT_UNDONE, f"取り消した #{removed_number}（残り {len(self._records)} 点）")
 
     def _commit_records(self, new_records: tuple[WaypointRecord, ...]) -> bool:
-        """ファイルに書けたときだけメモリの点を入れ替える（ファイルと表示を食い違わせない）。"""
+        """ファイルに書けたときだけメモリの点を入れ替える（ファイルと表示を食い違わせない）。
+
+        置き換えの後でディレクトリの fsync だけが失敗したときは、ファイルは新しい内容なので
+        メモリも合わせ、「確定を確かめられなかった」と知らせる。
+        """
         try:
-            save_records(self._waypoint_path, new_records)
+            is_durable = save_records(self._waypoint_path, new_records)
         except OSError as error:
             self._report_failure(f"ファイルに書けなかった（{self._waypoint_path}）: {error}")
             return False
+        self._is_write_failing = False
+        self._is_durability_unconfirmed = not is_durable
+        if not is_durable:
+            self.get_logger().warn("書けたが、ディスクへの確定を確かめられなかった（電源断で残らないことがある）")
         self._records = new_records
         self._publish_path()
         return True
@@ -216,18 +254,19 @@ class GamepadWaypointsNode(Node):
         return describe_localization(
             None if status is None else status.state, None if status is None else status.mode)
 
-    def _report_success(self, text: str) -> None:
-        self._last_event, self._last_event_kind = text, EVENT_SUCCESS
+    def _report_success(self, event: str, text: str) -> None:
+        self._last_event, self._last_event_detail = event, text
         self.get_logger().info(text)
         self._publish_diagnostics()
 
     def _report_rejection(self, text: str) -> None:
-        self._last_event, self._last_event_kind = text, EVENT_REJECTION
+        self._last_event, self._last_event_detail = EVENT_REJECTED, text
         self.get_logger().warn(text)
         self._publish_diagnostics()
 
     def _report_failure(self, text: str) -> None:
-        self._last_event, self._last_event_kind = text, EVENT_WRITE_FAILURE
+        self._last_event, self._last_event_detail = EVENT_WRITE_FAILED, text
+        self._is_write_failing = True
         self.get_logger().error(text)
         self._publish_diagnostics()
 
@@ -269,8 +308,14 @@ class GamepadWaypointsNode(Node):
 
     def _publish_diagnostics(self) -> None:
         rejection = self._find_rejection()
-        if self._last_event_kind == EVENT_WRITE_FAILURE:
-            level, message = DiagnosticStatus.ERROR, f"保存に失敗した: {self._last_event}"
+        if self._is_write_failing:
+            level, message = DiagnosticStatus.ERROR, "保存に失敗している（点は増減していない）"
+        elif self._is_durability_unconfirmed:
+            level, message = DiagnosticStatus.WARN, "書けたが、ディスクへの確定を確かめられていない"
+        elif self._button_count is not None and max(
+                self._register_button, self._undo_button) >= self._button_count:
+            level = DiagnosticStatus.WARN
+            message = f"/joy の buttons が {self._button_count} 個で、設定したボタンに届かない"
         elif self._peer_count:
             level = DiagnosticStatus.WARN
             message = f"別の {NODE_NAME} が動いている（同じボタンで二重に登録される）"
@@ -283,6 +328,7 @@ class GamepadWaypointsNode(Node):
             "waypoint_count": str(len(self._records)),
             "localization": self._describe_localization(),
             "last_event": self._last_event,
+            "last_event_detail": self._last_event_detail,
             "other_nodes": str(self._peer_count),
         }
         status = DiagnosticStatus(

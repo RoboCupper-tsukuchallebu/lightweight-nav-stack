@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 import yaml
 
 from lightnav_mission.waypoint_files import (
+    EXPECTED_FRAME_ID,
     WaypointFileError,
     WaypointRecord,
     build_waypoints_document,
@@ -24,9 +25,12 @@ def build_gamepad_document(records: Sequence[WaypointRecord]) -> dict:
     return build_waypoints_document(records, recorded_with=RECORDED_WITH)
 
 
-def save_records(path: str, records: Sequence[WaypointRecord]) -> None:
-    """0 点でも書く（名前を押さえたファイルを 0 点に戻せるように）。"""
-    write_yaml_atomically(path, build_gamepad_document(records))
+def save_records(path: str, records: Sequence[WaypointRecord]) -> bool:
+    """0 点でも書く（名前を押さえたファイルを 0 点に戻せるように）。
+
+    戻り値は write_yaml_atomically と同じ（False = 書けたが、ディスクへの確定は未確認）。
+    """
+    return write_yaml_atomically(path, build_gamepad_document(records))
 
 
 def claim_new_waypoint_file(directory: str, now: datetime | None = None) -> str:
@@ -61,5 +65,7 @@ def load_existing_records(path: str) -> tuple[WaypointRecord, ...]:
     except (OSError, ValueError, yaml.YAMLError) as error:
         raise WaypointFileError(f"{path} を読めない: {error}") from error
     if isinstance(document, dict) and document.get("waypoints") == []:
+        if document.get("frame_id", EXPECTED_FRAME_ID) != EXPECTED_FRAME_ID:
+            raise WaypointFileError(f"frame_id は {EXPECTED_FRAME_ID} のみ対応: {document['frame_id']!r}")
         return ()
     return tuple(parse_waypoints_document(document))

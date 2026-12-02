@@ -20,6 +20,7 @@ from lightnav_mission.gamepad_waypoints_logic import (
     find_registration_rejection,
     is_button_pressed,
     parse_allowed_states,
+    position_std_from_covariance,
     validate_buttons,
     validate_timeouts,
 )
@@ -79,8 +80,8 @@ def test_default_allowed_states_reject_the_others_and_name_state_and_mode(state_
 
 
 @pytest.mark.parametrize("changes,expected", [
-    ({"pose_values": None, "seconds_since_pose": None}, "姿勢"),
-    ({"seconds_since_pose": 0.6}, "姿勢が古い"),
+    ({"pose_values": None, "seconds_since_pose": None}, "位置"),
+    ({"seconds_since_pose": 0.6}, "位置が古い"),
     ({"pose_frame_id": "odom"}, "frame_id"),
     ({"pose_values": (float("nan"), 0.0, 0.0)}, "非有限"),
     ({"localization_state": None, "seconds_since_status": None}, "まだ受信していない"),
@@ -88,6 +89,17 @@ def test_default_allowed_states_reject_the_others_and_name_state_and_mode(state_
 ])
 def test_stale_or_invalid_input_is_rejected_with_a_reason(changes, expected):
     assert expected in find_registration_rejection(make_context(**changes), ALLOWED, 0.5, 2.0)
+
+
+def test_position_std_is_the_larger_of_x_and_y_and_never_blocks(tmp_path):
+    covariance = [0.0] * 36
+    covariance[0], covariance[7] = 4.0, 9.0
+    assert position_std_from_covariance(covariance) == pytest.approx(3.0)
+    covariance[0] = covariance[7] = 1.0e6  # 大きくても値は返す（登録は拒まない）
+    assert position_std_from_covariance(covariance) == pytest.approx(1000.0)
+    covariance[0] = float("nan")
+    assert position_std_from_covariance(covariance) is None
+    assert position_std_from_covariance([]) is None
 
 
 def test_allowed_states_rejects_unknown_or_empty():
@@ -186,7 +198,9 @@ def test_atomic_write_tolerates_a_filesystem_without_directory_fsync(tmp_path, m
     assert yaml.safe_load((tmp_path / "out.yaml").read_text()) == {"a": 1}
 
 
-def test_atomic_write_reports_other_directory_fsync_errors(tmp_path, monkeypatch):
+def test_directory_fsync_failure_after_replace_returns_false_and_keeps_the_new_file(
+    tmp_path, monkeypatch
+):
     real_fsync = os.fsync
     state = {"calls": 0}
 
@@ -197,5 +211,33 @@ def test_atomic_write_reports_other_directory_fsync_errors(tmp_path, monkeypatch
         real_fsync(descriptor)
 
     monkeypatch.setattr(os, "fsync", failing_second_fsync)
+    target = tmp_path / "out.yaml"
+    assert write_yaml_atomically(str(target), {"a": 1}) is False
+    assert yaml.safe_load(target.read_text()) == {"a": 1}
+    assert os.listdir(tmp_path) == ["out.yaml"]
+
+
+def test_atomic_write_returns_true_when_everything_is_synced(tmp_path):
+    assert write_yaml_atomically(str(tmp_path / "out.yaml"), {"a": 1}) is True
+
+
+def test_file_fsync_failure_leaves_the_old_file_and_raises(tmp_path, monkeypatch):
+    target = tmp_path / "out.yaml"
+    write_yaml_atomically(str(target), {"a": 1})
+
+    def failing_fsync(descriptor):
+        raise OSError(errno.EIO, "I/O error")
+
+    monkeypatch.setattr(os, "fsync", failing_fsync)
     with pytest.raises(OSError):
-        write_yaml_atomically(str(tmp_path / "out.yaml"), {"a": 1})
+        write_yaml_atomically(str(target), {"a": 2})
+    assert yaml.safe_load(target.read_text()) == {"a": 1}
+    assert os.listdir(tmp_path) == ["out.yaml"]
+
+
+def test_position_std_survives_save_and_load(tmp_path):
+    path = str(tmp_path / "out.yaml")
+    records = (WaypointRecord(x=1.0, y=2.0, yaw=0.5, stamp=3.0, position_std_m=0.7),)
+    save_records(path, records)
+    assert load_existing_records(path) == records
+    assert yaml.safe_load((tmp_path / "out.yaml").read_text())["waypoints"][0]["position_std_m"] == 0.7

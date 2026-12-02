@@ -2,6 +2,8 @@
 
 import contextlib
 import math
+import subprocess
+import sys
 import threading
 import time
 
@@ -9,10 +11,9 @@ import pytest
 import rclpy
 import yaml
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus
-from geometry_msgs.msg import PoseStamped
 from lightnav_mission.gamepad_waypoints import DIAGNOSTIC_NAME, GamepadWaypointsNode
 from lightnav_mission.gamepad_waypoints_logic import GamepadConfigurationError
-from nav_msgs.msg import Path
+from nav_msgs.msg import Odometry, Path
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
@@ -51,7 +52,8 @@ class Harness(Node):
         self.paths: list[Path] = []
         self.diagnostics: list[DiagnosticStatus] = []
         self.joy_publisher = self.create_publisher(Joy, "/joy", 10)
-        self.pose_publisher = self.create_publisher(PoseStamped, "/lightnav/pose", 10)
+        self.pose_publisher = self.create_publisher(Odometry, "/lightnav/localization/odom", 10)
+        self.pose_variance = 0.25
         self.status_publisher = self.create_publisher(
             LocalizationStatus, "/lightnav/localization/status", LATCHED_QOS)
         self.create_subscription(Path, "/lightnav/gamepad_waypoints", self.paths.append, LATCHED_QOS)
@@ -65,13 +67,14 @@ class Harness(Node):
     def _publish_pose(self) -> None:
         if not self.is_pose_published:
             return
-        message = PoseStamped()
+        message = Odometry()
         message.header.frame_id = "map"
         message.header.stamp = self.get_clock().now().to_msg()
-        message.pose.position.x = self.pose_x
-        message.pose.position.y = 2.0
-        message.pose.orientation.z = math.sin(0.25)  # yaw = 0.5 rad
-        message.pose.orientation.w = math.cos(0.25)
+        message.pose.pose.position.x = self.pose_x
+        message.pose.pose.position.y = 2.0
+        message.pose.pose.orientation.z = math.sin(0.25)  # yaw = 0.5 rad
+        message.pose.pose.orientation.w = math.cos(0.25)
+        message.pose.covariance[0] = message.pose.covariance[7] = self.pose_variance
         self.pose_publisher.publish(message)
 
     def _publish_status(self) -> None:
@@ -98,6 +101,9 @@ class Harness(Node):
 
     def last_diagnostic(self) -> DiagnosticStatus | None:
         return self.diagnostics[-1] if self.diagnostics else None
+
+    def last_value(self, key: str) -> str:
+        return {entry.key: entry.value for entry in self.last_diagnostic().values}[key]
 
 
 def read_waypoints(path) -> list:
@@ -157,6 +163,7 @@ def test_register_button_press_writes_one_waypoint_and_publishes_path(rig_factor
     assert waypoints[0]["y"] == pytest.approx(2.0)
     assert waypoints[0]["yaw"] == pytest.approx(0.5)
     assert "stamp" in waypoints[0]
+    assert waypoints[0]["position_std_m"] == pytest.approx(0.5)  # 分散 0.25 の標準偏差
     published = harness.paths[-1].poses[0].pose.position
     assert (published.x, published.y) == pytest.approx((1.0, 2.0))
     assert harness.paths[-1].header.frame_id == "map"
@@ -175,7 +182,7 @@ def test_undo_removes_last_waypoint_and_empty_file_keeps_the_name(rig_factory, t
         harness.press(UNDO_BUTTON)
         assert wait_until(lambda: read_waypoints(only_waypoint_file(tmp_path)) == [])
         harness.press(UNDO_BUTTON)  # 0 点での取り消しは何も書かず、理由を出す
-        assert wait_until(lambda: "取り消す点が無い" in harness.last_diagnostic().values[3].value)
+        assert wait_until(lambda: "取り消す点が無い" in harness.last_value("last_event_detail"))
 
 
 @pytest.mark.parametrize("state_name,state", [
@@ -190,7 +197,7 @@ def test_register_is_rejected_in_states_that_are_not_allowed(rig_factory, tmp_pa
         harness.press(REGISTER_BUTTON)
         assert wait_until(lambda: harness.last_diagnostic().level == DiagnosticStatus.WARN)
         assert state_name in harness.last_diagnostic().message
-        assert state_name in harness.last_diagnostic().values[3].value
+        assert state_name in harness.last_value("last_event_detail")
     assert read_waypoints(only_waypoint_file(tmp_path)) == []
 
 
@@ -219,7 +226,7 @@ def test_stale_pose_or_status_is_rejected(rig_factory, tmp_path):
         harness.is_pose_published = False
         time.sleep(0.6)
         harness.press(REGISTER_BUTTON)
-        assert wait_until(lambda: "姿勢が古い" in harness.last_diagnostic().message)
+        assert wait_until(lambda: "位置が古い" in harness.last_diagnostic().message)
         harness.is_pose_published = True
         harness.is_status_published = False
         time.sleep(0.8)
@@ -268,8 +275,83 @@ def test_resume_file_appends_to_the_previous_file(rig_factory, tmp_path):
     assert sorted(path.name for path in tmp_path.glob("gamepad_*.yaml")) == ["gamepad_previous.yaml"]
 
 
+def test_large_covariance_does_not_block_registration_and_is_recorded(rig_factory, tmp_path):
+    with rig_factory() as (_node, harness):
+        harness.pose_variance = 100.0  # GNSS なしの mapping で長く走った後（std 10 m）
+        time.sleep(0.3)
+        harness.press(REGISTER_BUTTON)
+        assert wait_until(lambda: len(read_waypoints(only_waypoint_file(tmp_path))) == 1)
+    assert read_waypoints(only_waypoint_file(tmp_path))[0]["position_std_m"] == pytest.approx(10.0)
+
+
+def test_register_button_still_works_while_the_deadman_button_is_held(rig_factory, tmp_path):
+    with rig_factory() as (_node, harness):
+        harness.publish_buttons({0})
+        time.sleep(0.1)
+        harness.publish_buttons({0, REGISTER_BUTTON})
+        time.sleep(0.1)
+        harness.publish_buttons({0})
+        assert wait_until(lambda: len(read_waypoints(only_waypoint_file(tmp_path))) == 1)
+        harness.publish_buttons({0, UNDO_BUTTON})
+        assert wait_until(lambda: read_waypoints(only_waypoint_file(tmp_path)) == [])
+
+
+def test_write_failure_keeps_the_points_and_stays_an_error_until_a_save_succeeds(
+    rig_factory, tmp_path, monkeypatch
+):
+    import lightnav_mission.gamepad_waypoints as module
+    real_save = module.save_records
+    is_failing = {"value": True}
+
+    def flaky_save(path, records):
+        if is_failing["value"]:
+            raise OSError(28, "No space left on device")
+        return real_save(path, records)
+
+    monkeypatch.setattr(module, "save_records", flaky_save)
+    with rig_factory() as (_node, harness):
+        harness.press(REGISTER_BUTTON)
+        assert wait_until(lambda: harness.last_diagnostic().level == DiagnosticStatus.ERROR)
+        assert read_waypoints(only_waypoint_file(tmp_path)) == []
+        harness.localization_state = LocalizationStatus.LOST
+        time.sleep(0.4)
+        harness.press(REGISTER_BUTTON)  # 拒否が続いても ERROR のまま
+        harness.press(UNDO_BUTTON)
+        time.sleep(0.3)
+        assert harness.last_diagnostic().level == DiagnosticStatus.ERROR
+        is_failing["value"] = False
+        harness.localization_state = LocalizationStatus.TRACKING
+        time.sleep(0.4)
+        harness.press(REGISTER_BUTTON)
+        assert wait_until(lambda: len(read_waypoints(only_waypoint_file(tmp_path))) == 1)
+        assert wait_until(lambda: harness.last_diagnostic().level != DiagnosticStatus.ERROR)
+
+
+def test_unconfirmed_directory_sync_updates_memory_to_match_the_file(
+    rig_factory, tmp_path, monkeypatch
+):
+    import lightnav_mission.gamepad_waypoints as module
+    real_save = module.save_records
+    monkeypatch.setattr(module, "save_records", lambda path, records: (real_save(path, records), False)[1])
+    with rig_factory() as (_node, harness):
+        harness.pose_x = 1.0
+        harness.press(REGISTER_BUTTON)
+        assert wait_until(lambda: harness.paths and len(harness.paths[-1].poses) == 1)
+        harness.press(UNDO_BUTTON)
+        assert wait_until(lambda: read_waypoints(only_waypoint_file(tmp_path)) == [])
+        assert wait_until(lambda: harness.last_diagnostic().level == DiagnosticStatus.WARN)
+        assert "確定" in harness.last_diagnostic().message
+
+
+def test_a_button_number_beyond_the_joy_array_is_reported(rig_factory):
+    with rig_factory(register_button=12) as (_node, harness):
+        harness.publish_buttons()
+        assert wait_until(lambda: "届かない" in harness.last_diagnostic().message)
+
+
 def test_node_only_publishes_path_and_diagnostics(rig_factory):
     with rig_factory() as (node, _harness):
+        assert not node.get_client_names_and_types_by_node(node.get_name(), node.get_namespace())
         publishers = node.get_publisher_names_and_types_by_node(node.get_name(), node.get_namespace())
         topic_names = {name for name, _ in publishers}
         assert topic_names - {"/rosout", "/parameter_events"} == {
@@ -287,12 +369,30 @@ def test_second_node_gets_its_own_file_and_both_report_each_other(rig_factory, t
                 and "別の gamepad_waypoints" in harness.last_diagnostic().message, 8.0)
 
 
+def test_parameters_cannot_be_changed_while_running(rig_factory):
+    with rig_factory() as (node, _harness):
+        results = node.set_parameters([Parameter("register_button", value=3)])
+        assert not results[0].successful
+        assert node.get_parameter("register_button").value == REGISTER_BUTTON
+
+
+def test_main_exits_with_code_1_and_creates_no_file_for_an_unsafe_parameter(tmp_path):
+    completed = subprocess.run(
+        [sys.executable, "-m", "lightnav_mission.gamepad_waypoints", "--ros-args",
+         "-p", f"output_directory:={tmp_path}", "-p", "register_button:=0"],
+        capture_output=True, text=True, timeout=60, check=False)
+    assert completed.returncode == 1
+    assert "起動できない" in completed.stderr
+    assert list(tmp_path.iterdir()) == []
+
+
 @pytest.mark.parametrize("parameters", [
     {"register_button": 4, "undo_button": 4},
     {"register_button": 0},
     {"undo_button": 7},
     {"allowed_states": ["NOT_A_STATE"]},
     {"pose_timeout_s": 0.0},
+    {"pose_timeout_s": float("nan")},
     {"resume_file": "missing_file.yaml"},
 ])
 def test_unsafe_parameters_stop_startup(tmp_path, parameters):

@@ -19,7 +19,7 @@
 #       recorded (without SIGINT, SIGTERM kills the node without saving). Do NOT add `tty` or `stdin_open`: launch then sends no SIGINT to the node.
 #       sigterm_timeout 45 s + sigkill_timeout 10 s must stay below stop_grace_period 60 s.
 # `gamepad-waypoints` (lightnav_mission gamepad_waypoints, Issue #109) registers a waypoint with a pad button (default RB = 5) and undoes the last one
-# (LB = 4). It publishes no /cmd_vel and sends no mission goal; it reads /joy, /lightnav/pose and /lightnav/localization/status.
+# (LB = 4). It publishes no /cmd_vel and sends no mission goal; it reads /joy, /lightnav/localization/odom and /lightnav/localization/status.
 # A start makes a new ./data/waypoints/gamepad_<UTC date and time>.yaml; a restart makes another file, so to carry on in the previous one
 # put LIGHTNAV_GAMEPAD_RESUME_FILE=/data/waypoints/gamepad_<...>.yaml in .env (docker/README.md).
 # Start: docker compose up -d gamepad-waypoints   Stop: docker compose stop gamepad-waypoints (SIGINT; a point is saved at each press, nothing is lost).

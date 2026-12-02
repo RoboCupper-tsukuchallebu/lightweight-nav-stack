@@ -72,6 +72,19 @@ def validate_timeouts(pose_timeout_s: float, status_timeout_s: float) -> None:
             raise GamepadConfigurationError(f"{name} は正の有限値でなければならない: {value}")
 
 
+def position_std_from_covariance(covariance: Sequence[float]) -> float | None:
+    """Odometry の 6x6 共分散（行優先）の x・y の分散から、位置の標準偏差（大きい方）。使えなければ None。
+
+    共分散が大きくても登録は拒まない（座標と一緒に残して、あとで使う側が判断する）。
+    """
+    if len(covariance) < 8:
+        return None
+    variances = (covariance[0], covariance[7])
+    if not all(math.isfinite(variance) and variance >= 0.0 for variance in variances):
+        return None
+    return math.sqrt(max(variances))
+
+
 def is_button_pressed(buttons: Sequence[int], index: int) -> bool:
     """配列の長さが足りないときは「押されていない」。"""
     return 0 <= index < len(buttons) and buttons[index] != 0
@@ -99,13 +112,13 @@ def find_registration_rejection(
 ) -> str:
     """登録してはいけない理由を返す。登録してよければ空文字。"""
     if context.pose_values is None or context.seconds_since_pose is None:
-        return "姿勢（/lightnav/pose）をまだ受信していない"
+        return "位置（/lightnav/localization/odom）をまだ受信していない"
     if context.seconds_since_pose > pose_timeout_s:
-        return f"姿勢が古い（{context.seconds_since_pose:.1f} s 前。上限 {pose_timeout_s:.1f} s）"
+        return f"位置が古い（{context.seconds_since_pose:.1f} s 前。上限 {pose_timeout_s:.1f} s）"
     if context.pose_frame_id != EXPECTED_FRAME_ID:
-        return f"姿勢の frame_id が {EXPECTED_FRAME_ID} でない: {context.pose_frame_id!r}"
+        return f"位置の frame_id が {EXPECTED_FRAME_ID} でない: {context.pose_frame_id!r}"
     if not all(math.isfinite(value) for value in context.pose_values):
-        return "姿勢に非有限値がある"
+        return "位置に非有限値がある"
     if context.localization_state is None or context.seconds_since_status is None:
         return "自己位置の状態（localization/status）をまだ受信していない"
     if context.seconds_since_status > status_timeout_s:

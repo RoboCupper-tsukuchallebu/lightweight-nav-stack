@@ -65,16 +65,25 @@ ros2 run lightnav_mission gamepad_waypoints --ros-args -p output_directory:=/dat
 
 | 入力 | 動き |
 |---|---|
-| ボタン 5（RB） | 押した瞬間に 1 回、`/lightnav/pose` の今の位置・向き・stamp を 1 点追加して保存 |
+| ボタン 5（RB） | 押した瞬間に 1 回、`/lightnav/localization/odom` の今の位置・向き・stamp・位置の標準偏差を 1 点追加して保存 |
 | ボタン 4（LB） | 押した瞬間に 1 回、直前の 1 点を消して保存（0 点まで戻せる） |
 | 押しっぱなし・起動時に押していたボタン | 反応しない（離して押し直すまで）。2 つ同時に押すと、どちらも実行しない |
 
-- 押すたびに、一時ファイルに書いて `fsync` し、`os.replace` して、ディレクトリも `fsync` します。電源を切っても、直前の内容か新しい内容のどちらかが残り、空や半端なファイルにはなりません（電源断のときは直前の 1 回の登録が残らないことがあります）。書けなかったときは、メモリの点を変えず、`/diagnostics` を ERROR にします。同じ `fsync` を `record_waypoints` と `trajectory_to_waypoints` の書き出しも使います。
+- 位置は `pose_adapter` の `/lightnav/pose` ではなく、localization の `/lightnav/localization/odom`（`nav_msgs/Odometry`、frame `map`）から直接取ります。GNSS なしの mapping では、約 100 m 走ると位置の分散が `pose_adapter` の上限（4 m²）を超えて `/lightnav/pose` が止まるためです。`nav`（`pose_adapter`・safety_gate）を起動しなくても、`localization` と drivers（`/joy`）だけで登録できます。位置の共分散が大きくても登録は拒みません。標準偏差（x・y の大きい方）を各点の `position_std_m` に残すので、あとで使う側が判断できます。odom の姿勢は車体（body）の位置で、`pose_adapter` の `body_to_base_xyz_rpy` による補正はしません（既定は恒等）。
+- 押すたびに、一時ファイルに書いて `fsync` し、`os.replace` して、ディレクトリも `fsync` します。電源を切っても、直前の内容か新しい内容のどちらかが残り、空や半端なファイルにはなりません（電源断のときは直前の 1 回の登録が残らないことがあります）。書けなかったときは、メモリの点を変えず、`/diagnostics` を ERROR にし、次に保存できるまで ERROR のままにします（拒否や取り消しの断りで WARN に下がりません）。置き換えの後でディレクトリの `fsync` だけが失敗したときは、ファイルは新しい内容なのでメモリも合わせ、`/diagnostics` を WARN（確定を確かめられていない）にします。同じ `fsync` を `record_waypoints`・`trajectory_to_waypoints`・`refine_waypoints` の書き出しも使い、確定を確かめられなかったときは stderr に知らせて終了コードは変えません。
 - ファイルは `<output_directory>/gamepad_<UTC の日時>.yaml`。**起動のときに `O_EXCL` で空のファイル（0 点）を作って名前を押さえる**ので、同じ秒に 2 つ起動しても同じファイルを書き合いません（`_2` を足した別の名前になります）。`send_waypoints` は 0 点のファイルを拒みます。
-- 出力は `frame_id: map`、`recorded_with: gamepad`、各点の `x`・`y`・`yaw`・`stamp`。到達半径は書かない（0 = mission の既定）。`ODOM_ONLY`（地図作りの最中など）で取った点は `stamp` があるので、あとで `refine_waypoints` で直せます。
+- 出力は `frame_id: map`、`recorded_with: gamepad`、各点の `x`・`y`・`yaw`・`stamp`。到達半径は書かない（0 = mission の既定）。**mapping の最中に取った点は、オンラインの推定値で、最適化前の座標です**（保存される地図は、バッチ最適化・ループ閉じ込みの後の結果なので、走行が長いほどずれます）。mapping の走行のあとで `save_map` した地図の `trajectory.csv` で、必ず `refine_waypoints` を通してください（点の `stamp` で軌跡を補間して座標を直します）。
+
+  ```
+  ros2 run lightnav_mission refine_waypoints /data/waypoints/gamepad_<...>.yaml /data/map/trajectory.csv --output waypoints.yaml
+  ```
+
+  補正が `--max-correction-m`（既定 2.0 m）を超えた点は `flagged: large_correction`（座標は直さず `correction_m` を付ける）、`stamp` が軌跡の範囲外・間隔が広い点は `flagged: no_trajectory` になり、終了コードは 2 です。flagged の点は、地図の上で位置を確かめて、消すか登録し直してから使ってください。`TRACKING` で（地図の座標系のまま）取った点は、この補正は要りません。
 - 起動し直すと新しいファイルになります。前のファイルの続きに登録したいときは `resume_file` に前のファイルを渡します（点を読み込んで、その後ろに追記します。0 点のファイルも渡せます）。渡さずに起動し直したときは、2 つのファイルの `waypoints:` を手で 1 つにつなぎます（先に走った方を前に）。
 - 登録できるのは、姿勢と自己位置の状態が新しく届いていて、状態が `allowed_states` に入っているときだけです。入らなかったときは、理由（状態・mode を含む）をログと `/diagnostics` に出します。取り消しは状態を問いません（0 点のときだけ断ります）。
-- 通知: ログ、`/lightnav/gamepad_waypoints`（`nav_msgs/Path`、frame `map`、reliable + transient_local。登録済みの全点）、`/diagnostics` の `gamepad_waypoints: recorder`（1 Hz と押すたびに。OK = 登録できる、WARN = 今は登録できない・別の同名ノードが動いている、ERROR = 保存できない。値に `file`・`waypoint_count`・`localization`・`last_event`）。F310 は振動しないので、屋外ではビューアの「状態」タブを手元で開いておくか、ログを見てください。
+- 通知: ログ、`/lightnav/gamepad_waypoints`（`nav_msgs/Path`、frame `map`、reliable + transient_local。登録済みの全点）、`/diagnostics` の `gamepad_waypoints: recorder`（1 Hz と押すたびに。OK = 登録できる、WARN = 今は登録できない・別の同名ノードが動いている、ERROR = 保存できない。値に `file`・`waypoint_count`・`localization`・`last_event` = `started` / `registered` / `undone` / `rejected` / `write_failed`・`last_event_detail`・`other_nodes`）。F310 は振動しないので、屋外ではビューアの「状態」タブを手元で開いておくか、ログを見てください。
+- `resume_file` は `gamepad_*.yaml`（このノードが作ったファイル）専用です。書き直すときに、トップレベルの付加情報（`source_trajectory` など）は `recorded_with: gamepad` だけに置き換わります（各点の `flagged`・`correction_m` は残ります）。動いている別のノードのファイルを渡すと、2 つが書き合います。起動し直した直後に取り消すと、前回の起動で取った最後の点が消えます。
+- ファイルは最初 0644 で作りますが、押すたびの置き換えで 0600 になります（全コンテナが同じ uid で動く前提）。
 - 同じ名前のノードを 2 つ起動すると、同じ `/joy` を両方が読み、1 回押すと両方が登録します。2 つ目が動いていると、`/diagnostics` が WARN（`other_nodes`）になります。
 - 取り消しは、もう `send_waypoints` で送った後の mission には効きません（走行中の mission は、送ったときの点で走り続けます）。
 - `SIGKILL` で止めると `<output_directory>/*.tmp` が残ることがあります。害はないので消して構いません。
@@ -84,10 +93,10 @@ ros2 run lightnav_mission gamepad_waypoints --ros-args -p output_directory:=/dat
 | `register_button` / `undo_button` | 5 / 4 | 登録 / 取り消しのボタン番号 |
 | `reserved_buttons` | `[0, 6, 7]` | 既存の操作が使う番号（A = デッドマン、Back、Start）。上の 2 つがここと重なると起動しない。tsukuchalle_drivers の `teleop_twist_joy.yaml`・`diff_drive.yaml` の値の写しで、ずれは自動では見つからない |
 | `allowed_states` | `[TRACKING, ODOM_ONLY, GPS_ONLY]` | 登録してよい自己位置の状態。`LOST`・`INPUT_STALE`・`INITIALIZING` は既定で登録しない。地図作り（mapping）の最中は `ODOM_ONLY` なので、既定で登録できる。屋内・nognss の localization で `TRACKING` だけに絞るなら `[TRACKING]` |
-| `pose_timeout_s` / `status_timeout_s` | 0.5 / 2.0 | 姿勢・自己位置の状態がこの秒数より古いと登録しない（状態は既定 2 Hz で出る） |
+| `pose_timeout_s` / `status_timeout_s` | 0.5 / 2.0 | odom・自己位置の状態がこの秒数より古いと登録しない（状態は既定 2 Hz で出る） |
 | `output_directory` | `/data/waypoints` | 保存先（無ければ作る） |
 | `resume_file` | `""` | 空でなければ、新しいファイルを作らずこのファイルを読んで追記する（無い・読めないと起動しない） |
-| `joy_topic` / `pose_topic` / `localization_status_topic` / `path_topic` | `/joy` / `/lightnav/pose` / `/lightnav/localization/status` / `/lightnav/gamepad_waypoints` | トピック名 |
+| `joy_topic` / `odometry_topic` / `localization_status_topic` / `path_topic` | `/joy` / `/lightnav/localization/odom` / `/lightnav/localization/status` / `/lightnav/gamepad_waypoints` | トピック名 |
 
 パラメータは起動時だけ指定できます（実行中は変えられません）。起動時に、番号の重なり・未知の状態名・負や非有限の秒数・
 無い `resume_file` を見つけると、何も作らずに終了コード 1 で止まります。
