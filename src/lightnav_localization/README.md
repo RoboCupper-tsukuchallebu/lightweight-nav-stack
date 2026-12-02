@@ -41,6 +41,8 @@ launch は lifecycle を `configure` → `activate` まで自動で進める。`
 （または原点が無い）場合は GPS を無効化し `last_error` に残す。`params_file:=...` で
 `config/localization.yaml` を差し替えられる。
 
+現地で調整した値は `local_params_file:=...`（既定 `/config/robot.local.yaml`、ビューアが書く）から、`params_file` のあとに重ねて渡す（`params_file` が `robot.yaml` でも `localization_indoor.yaml` でも同じ）。同じパラメータは重ねファイルが勝つが、launch 引数の `mode`・`map_file`・`map_yaml` は重ねファイルにも勝つ。ファイルが無い・空・コメントだけのときは何もしない。YAML として壊れているときはパスを示して起動を止める（`docker/README.md`）。
+
 ノード単体で動かす場合:
 
 ```bash

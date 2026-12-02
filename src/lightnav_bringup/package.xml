@@ -16,6 +16,7 @@
   <exec_depend>lightnav_planner</exec_depend>
   <exec_depend>lightnav_pose_adapter</exec_depend>
   <exec_depend>lightnav_safety_gate</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
 
   <test_depend>ament_index_python</test_depend>
   <test_depend>launch_testing</test_depend>

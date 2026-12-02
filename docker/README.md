@@ -17,6 +17,27 @@ multiple Compose projects, so the script checks `docker ps`, image names and Com
 before invoking `fastdds shm clean`. It conservatively refuses cleanup if any Compose container is running. Stop ROS
 processes outside containers too, and do not start ROS during cleanup.
 
+## Site tuning: `config/robot.local.yaml`
+
+Values tuned on site go into `~/lightnav/config/robot.local.yaml` on the robot PC (`/config/robot.local.yaml` in the containers). They
+are written from the viewer (tsukuchalle_viewer [#27](https://github.com/RoboCupper-tsukuchallebu/tsukuchalle_viewer/issues/27) /
+[PR #28](https://github.com/RoboCupper-tsukuchallebu/tsukuchalle_viewer/pull/28); its service manager writes the file on the host),
+not edited by hand and not changed through a PR. `docker/config/robot.yaml` stays the committed baseline.
+
+- Same shape as `robot.yaml`: `<node name>:` / `ros__parameters:` / the parameters. The viewer writes only the parameters on its allow list.
+- `nav` (`robot.launch.py`) and `localization` (`localization.launch.py`) read it **after** `robot.yaml`, so its values win. For
+  `localization` it is read after whichever `params_file` is selected (`LIGHTNAV_LOCALIZATION_PARAMS` too), but `mode`, `map_file`
+  and `map_yaml` of the launch arguments still win over it. Launch arguments: `robot_local_config` / `local_params_file`
+  (default `/config/robot.local.yaml`).
+- It is optional. No file, an empty file and a file with only comments start exactly as before. A file that is not valid YAML stops
+  the launch with the path in the message (nothing is started with half of the values).
+- Parameters are read at start: restart `nav` / `localization` after the viewer wrote it.
+- `compose.yaml` mounts the whole `./config` directory read-only at `/config` (the containers never write it). A single-file mount
+  would make Docker create a directory when the file does not exist yet, and would keep the old inode when the file is replaced.
+- `scripts/deploy.sh` never sends, deletes or compares `robot.local.yaml`; at the end it prints how many parameter lines the file on
+  the robot holds. `.gitignore` keeps it out of the repository.
+- To make a site value the new baseline, put it into `docker/config/robot.yaml` through a PR and remove it from `robot.local.yaml`.
+
 ## Indoors, without GNSS (Issue #43 section 12)
 
 `config/localization_indoor.yaml` is the params file of `localization_node` for a room: it listens to no GNSS topic, so

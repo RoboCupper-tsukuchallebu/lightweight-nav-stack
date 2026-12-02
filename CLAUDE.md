@@ -41,7 +41,7 @@ LIGHTNAV_BUILD_HOST=<ssh 宛先> LIGHTNAV_ROBOT_HOST=<ssh 宛先> scripts/deploy
 
 - Mac では `docker build` をしない。イメージはビルド機で作り、deploy.sh が Mac 経由で X13 に送る。ホスト名・IP はスクリプトにもリポジトリにも書かない（環境変数で渡す）。
 - X13 の `~/lightnav/` に `compose.yaml`・`config/robot.yaml`・`.env`・`data/`。`.env` に `TSUKUCHALLE_UID` と `TSUKUCHALLE_GID`（他リポのコンテナが root の間は 0）が無いと compose は止まる。deploy.sh は `.env` が無いときだけ `docker/.env.example` を置く。
-- `config/robot.yaml` を現地で変えない（次の deploy が差分を見せて止まる）。値の変更は `docker/config/robot.yaml` を PR で直す。
+- `config/robot.yaml` を現地で変えない（次の deploy が差分を見せて止まる）。ベースの値の変更は `docker/config/robot.yaml` を PR で直す。現地の調整は `config/robot.local.yaml`（ビューアから書く。`robot.yaml` のあとに nav と localization が重ねて読む。リポジトリに入れず、deploy.sh は送らず・消さず・比べず、最後に項目数だけ表示する。`docker/README.md`）。
 - 起動（毎回人の承認）: `docker compose up -d nav`。`safety_gate_node` が起動と同時に active になり、Start の前に mission が `IDLE` であることを確かめる。ティーチ走行（パッドで `record_waypoints`）だけ `LIGHTNAV_SAFETY_GATE=false docker compose up -d nav`。その状態で `send_waypoints` をしない。gate の稼働中はパッドで操縦しない（止める手段はパッドの Back と 24 V）。
 - 停止: `docker compose exec nav bash -lc 'ros2 lifecycle set /safety_gate_node deactivate'`（Twist 0）→ `docker compose stop nav`。`stop` だけだと 0 は出ず、ドライバの 0.5 s のタイムアウトで止まる。
 - 全 ROS コンテナで `ipc: host`・`pid: host` と同一 uid/gid を揃える（drivers #33）。
