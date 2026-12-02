@@ -6,6 +6,8 @@
 #
 # git-ref defaults to origin/develop and must be pushed. The destinations are only read from the environment:
 # no host name or address belongs in this repository. This script never starts a container on the robot.
+# config/robot.local.yaml on the robot (site tuning written by tsukuchalle_viewer, read after robot.yaml) is neither sent, nor
+# deleted, nor compared: step 5 extracts only files of the repository, and the end of this script only reports how much it holds.
 set -euo pipefail
 
 ROBOT_PROJECT_PATH='~/lightnav'
@@ -39,6 +41,22 @@ image_tag="lightnav:${short_sha}"
 ssh_build() { ssh -o BatchMode=yes "$LIGHTNAV_BUILD_HOST" "$@"; }
 ssh_robot() { ssh -o BatchMode=yes "$LIGHTNAV_ROBOT_HOST" "$@"; }
 
+# Prints how many parameter lines config/robot.local.yaml on the robot holds ("none" without the file). Read-only, and it never
+# stops the deploy: the image is already installed when this runs.
+describe_site_parameters() {
+  local parameter_count
+  # A parameter line is an indented `key:` line other than `ros__parameters:` (the node names are not indented).
+  if parameter_count=$(ssh_robot "if [ -f ${ROBOT_PROJECT_PATH}/config/robot.local.yaml ]; then awk '/^[ ]+[^ #-][^:]*:/ && \$1 != \"ros__parameters:\" {count++} END {print count+0}' ${ROBOT_PROJECT_PATH}/config/robot.local.yaml; else echo none; fi" 2>/dev/null); then
+    if [ "$parameter_count" = "none" ]; then
+      echo "config/robot.local.yaml: none (no site tuning)."
+    else
+      echo "config/robot.local.yaml: ${parameter_count} parameter lines of site tuning, read after robot.yaml (kept as it is; deploy never sends, deletes or compares it)."
+    fi
+  else
+    echo "config/robot.local.yaml: could not be read (deploy is not affected)."
+  fi
+}
+
 echo "deploy: ${git_ref} = ${short_sha}"
 
 # 1. The architectures must match, and the robot needs room for the image.
@@ -63,6 +81,7 @@ if ssh_robot "test -e ${ROBOT_PROJECT_PATH}/config/robot.yaml"; then
   if ! diff -u "$staging_directory/robot.yaml.on-robot" "$staging_directory/docker/config/robot.yaml"; then
     echo "deploy: config/robot.yaml on the robot differs from ${short_sha} (diff above: - robot, + repository)." >&2
     echo "deploy: put the value you want into docker/config/robot.yaml through a PR, or remove the file on the robot, then run again." >&2
+    echo "deploy: values tuned on site belong in config/robot.local.yaml (written by tsukuchalle_viewer), which this script never touches." >&2
     exit 1
   fi
 fi
@@ -99,9 +118,12 @@ else
   env_note=".env: created from .env.example. CHECK TSUKUCHALLE_UID / TSUKUCHALLE_GID before starting (they must match the other containers)."
 fi
 
+site_note=$(describe_site_parameters)
+
 cat <<EOF_MESSAGE
 
 deploy: ${image_tag} (and latest) installed in ${ROBOT_PROJECT_PATH} on the robot. ${env_note}
+${site_note}
 Nothing was started. On the robot, with a person's approval each time:
   cd ${ROBOT_PROJECT_PATH}
   docker compose up -d nav                          # starts safety_gate_node (/cmd_vel); drive's motors stay off until the gamepad Start
