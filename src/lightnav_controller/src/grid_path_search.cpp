@@ -9,7 +9,6 @@ namespace lightnav_controller {
 
 namespace {
 
-constexpr std::int8_t kOccupiedThreshold = 50;
 constexpr double kDiagonalStepCells = 1.4142135623730951;
 constexpr float kUnreachableDistanceCells = 1.0e9F;
 constexpr std::int32_t kNoParent = -1;
@@ -58,25 +57,15 @@ double octileDistanceCells(int column_difference, int row_difference) {
 
 }  // namespace
 
-void GridPathSearch::computeClearanceCosts(const LocalGrid& grid,
-                                           const GridPathSearchParameters& parameters) {
+void computeDistanceToOccupiedCells(const LocalGrid& grid, std::vector<float>& distance_cells) {
   const std::size_t cell_count = grid.cells.size();
-  clearance_extra_factor_.assign(cell_count, 0.0);
-  const bool is_clearance_enabled =
-      std::isfinite(parameters.clearance_m) && parameters.clearance_m > 0.0 &&
-      std::isfinite(parameters.clearance_weight) && parameters.clearance_weight > 0.0;
-  if (!is_clearance_enabled) {
-    return;
-  }
-
-  // Two-pass chamfer distance (steps of 1 and sqrt(2) cells) to the nearest occupied cell.
   const int width = static_cast<int>(grid.width_cells);
   const int height = static_cast<int>(grid.height_cells);
   const float diagonal_step = static_cast<float>(kDiagonalStepCells);
-  distance_cells_.assign(cell_count, kUnreachableDistanceCells);
+  distance_cells.assign(cell_count, kUnreachableDistanceCells);
   for (std::size_t cell_index = 0; cell_index < cell_count; ++cell_index) {
-    if (grid.cells[cell_index] >= kOccupiedThreshold) {
-      distance_cells_[cell_index] = 0.0F;
+    if (grid.cells[cell_index] >= kOccupiedCellThreshold) {
+      distance_cells[cell_index] = 0.0F;
     }
   }
   const auto relax = [&](int column, int row, int column_step, int row_step, float step_cells) {
@@ -89,8 +78,8 @@ void GridPathSearch::computeClearanceCosts(const LocalGrid& grid,
         static_cast<std::size_t>(row) * grid.width_cells + static_cast<std::size_t>(column);
     const std::size_t neighbor_index = static_cast<std::size_t>(neighbor_row) * grid.width_cells +
                                        static_cast<std::size_t>(neighbor_column);
-    distance_cells_[cell_index] =
-        std::min(distance_cells_[cell_index], distance_cells_[neighbor_index] + step_cells);
+    distance_cells[cell_index] =
+        std::min(distance_cells[cell_index], distance_cells[neighbor_index] + step_cells);
   };
   for (int row = 0; row < height; ++row) {
     for (int column = 0; column < width; ++column) {
@@ -107,12 +96,6 @@ void GridPathSearch::computeClearanceCosts(const LocalGrid& grid,
       relax(column, row, 1, 1, diagonal_step);
       relax(column, row, -1, 1, diagonal_step);
     }
-  }
-
-  for (std::size_t cell_index = 0; cell_index < cell_count; ++cell_index) {
-    const double distance_m = static_cast<double>(distance_cells_[cell_index]) * grid.resolution_m;
-    const double shortfall_ratio = std::max(0.0, 1.0 - distance_m / parameters.clearance_m);
-    clearance_extra_factor_[cell_index] = parameters.clearance_weight * shortfall_ratio;
   }
 }
 
@@ -139,17 +122,45 @@ GridPathSearchResult GridPathSearch::search(const LocalGrid& grid, const Point2D
   };
   const auto toIndex = [&](int column, int row) { return static_cast<std::int32_t>(row * width + column); };
 
+  CellCoordinate start_cell{0, 0};
+  if (!locateCell(Point2D{0.0, 0.0}, start_cell)) {
+    result.status = GridPathSearchStatus::kStartBlocked;
+    return result;
+  }
+  const std::int32_t start_index = toIndex(start_cell.column, start_cell.row);
+
   const std::size_t cell_count = grid.cells.size();
-  is_blocked_.assign(cell_count, 0);
-  for (std::size_t cell_index = 0; cell_index < cell_count; ++cell_index) {
-    const bool is_occupied = grid.cells[cell_index] >= kOccupiedThreshold;
-    const bool is_forbidden = !forbidden_cells.empty() && forbidden_cells[cell_index] != 0;
-    is_blocked_[cell_index] = (is_occupied || is_forbidden) ? 1 : 0;
+  const bool is_hard_clearance_enabled =
+      std::isfinite(parameters.min_clearance_m) && parameters.min_clearance_m > 0.0;
+  const bool is_soft_clearance_enabled =
+      std::isfinite(parameters.clearance_m) && parameters.clearance_m > 0.0 &&
+      std::isfinite(parameters.clearance_weight) && parameters.clearance_weight > 0.0;
+  const bool needs_distance = is_hard_clearance_enabled || is_soft_clearance_enabled;
+  if (needs_distance) {
+    computeDistanceToOccupiedCells(grid, distance_cells_);
   }
 
-  CellCoordinate start_cell{0, 0};
-  if (!locateCell(Point2D{0.0, 0.0}, start_cell) ||
-      is_blocked_[toIndex(start_cell.column, start_cell.row)] != 0) {
+  is_blocked_.assign(cell_count, 0);
+  clearance_extra_factor_.assign(cell_count, 0.0);
+  for (std::size_t cell_index = 0; cell_index < cell_count; ++cell_index) {
+    const bool is_occupied = grid.cells[cell_index] >= kOccupiedCellThreshold;
+    const bool is_forbidden = !forbidden_cells.empty() && forbidden_cells[cell_index] != 0;
+    bool is_blocked = is_occupied || is_forbidden;
+    if (needs_distance) {
+      const double distance_m = static_cast<double>(distance_cells_[cell_index]) * grid.resolution_m;
+      if (is_hard_clearance_enabled && distance_m < parameters.min_clearance_m &&
+          static_cast<std::int32_t>(cell_index) != start_index) {
+        is_blocked = true;
+      }
+      if (is_soft_clearance_enabled) {
+        const double shortfall_ratio = std::max(0.0, 1.0 - distance_m / parameters.clearance_m);
+        clearance_extra_factor_[cell_index] = parameters.clearance_weight * shortfall_ratio;
+      }
+    }
+    is_blocked_[cell_index] = is_blocked ? 1 : 0;
+  }
+
+  if (is_blocked_[start_index] != 0) {
     result.status = GridPathSearchStatus::kStartBlocked;
     return result;
   }
@@ -163,7 +174,6 @@ GridPathSearchResult GridPathSearch::search(const LocalGrid& grid, const Point2D
     return result;
   }
 
-  computeClearanceCosts(grid, parameters);
   cost_so_far_.assign(cell_count, std::numeric_limits<double>::infinity());
   parent_index_.assign(cell_count, kNoParent);
   is_closed_.assign(cell_count, 0);
@@ -176,7 +186,6 @@ GridPathSearchResult GridPathSearch::search(const LocalGrid& grid, const Point2D
     return octileDistanceCells(goal_cell.column - column, goal_cell.row - row) * grid.resolution_m;
   };
 
-  const std::int32_t start_index = toIndex(start_cell.column, start_cell.row);
   const std::int32_t goal_index = toIndex(goal_cell.column, goal_cell.row);
   cost_so_far_[start_index] = 0.0;
   const double start_remaining = remainingCost(start_cell.column, start_cell.row);
@@ -200,7 +209,9 @@ GridPathSearchResult GridPathSearch::search(const LocalGrid& grid, const Point2D
 
     if (current.cell_index == goal_index) {
       std::vector<Point2D> reversed_points;
-      for (std::int32_t cell_index = current.cell_index; cell_index != start_index;
+      // The goal cell's own center is left out: the goal point replaces it.
+      for (std::int32_t cell_index = parent_index_[current.cell_index];
+           current.cell_index != start_index && cell_index != start_index;
            cell_index = parent_index_[cell_index]) {
         const int column = cell_index % width;
         const int row = cell_index / width;

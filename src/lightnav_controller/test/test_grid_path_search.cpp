@@ -16,9 +16,8 @@ constexpr double kResolutionM = 0.1;
 constexpr double kOriginXM = -2.0;
 constexpr double kOriginYM = -4.0;
 constexpr double kBoundaryEpsilon = 1.0e-9;
-// The Issue asks for 20 ms; the review (M7) warns that shared CI runners jitter,
-// so the failing line is generous and the measured value is printed instead.
-constexpr double kSearchTimeFailureLimitMs = 100.0;
+// Issue #113 section 4.4: the failing line of one search (mean of many runs).
+constexpr double kSearchTimeFailureLimitMs = 20.0;
 constexpr int kTimingRepeatCount = 1000;
 
 // 80 x 80 cells of 0.1 m, origin x: -2..6, y: -4..4 like the obstacle monitor.
@@ -108,25 +107,27 @@ bool hasPointInside(const std::vector<Point2D>& points, double min_x_m, double m
 // B-1
 TEST(GridPathSearchTest, EmptyGridFindsNearlyStraightPath) {
   const LocalGrid grid = makeEmptyGrid();
-  // The Issue's goal (3.0, 1.0) and the body origin both sit on cell corners, so
-  // the polyline through cell centers is 1.12 times the straight line (the octile
-  // distance alone is 1.08). Check 1.1 for a goal at a cell center and 1.15 for
-  // the corner goal.
-  const Point2D cell_center_goal{3.05, 1.05};
-  const Point2D corner_goal{3.0, 1.0};
+  const Point2D goal{3.0, 1.0};
 
-  const GridPathSearchResult center_result = runSearch(grid, cell_center_goal);
-  const GridPathSearchResult corner_result = runSearch(grid, corner_goal);
+  const GridPathSearchResult result = runSearch(grid, goal);
 
-  ASSERT_EQ(center_result.status, GridPathSearchStatus::kFound);
-  ASSERT_EQ(corner_result.status, GridPathSearchStatus::kFound);
-  EXPECT_TRUE(arePointsAllFree(grid, center_result.path_points_in_body));
-  EXPECT_TRUE(arePointsAllFree(grid, corner_result.path_points_in_body));
-  EXPECT_LE(pathLengthM(center_result.path_points_in_body),
-            1.1 * std::hypot(cell_center_goal.x_m, cell_center_goal.y_m));
-  EXPECT_LE(pathLengthM(corner_result.path_points_in_body), 1.15 * std::hypot(corner_goal.x_m, corner_goal.y_m));
-  EXPECT_DOUBLE_EQ(corner_result.path_points_in_body.back().x_m, corner_goal.x_m);
-  EXPECT_DOUBLE_EQ(corner_result.path_points_in_body.back().y_m, corner_goal.y_m);
+  ASSERT_EQ(result.status, GridPathSearchStatus::kFound);
+  EXPECT_TRUE(arePointsAllFree(grid, result.path_points_in_body));
+  EXPECT_LE(pathLengthM(result.path_points_in_body), 1.1 * std::hypot(goal.x_m, goal.y_m));
+  EXPECT_DOUBLE_EQ(result.path_points_in_body.back().x_m, goal.x_m);
+  EXPECT_DOUBLE_EQ(result.path_points_in_body.back().y_m, goal.y_m);
+}
+
+TEST(GridPathSearchTest, GoalCellCenterIsReplacedByTheGoalPointInsteadOfOvershooting) {
+  const LocalGrid grid = makeEmptyGrid();
+  const Point2D goal{3.0, 1.0};  // the goal cell's center is (3.05, 1.05)
+
+  const GridPathSearchResult result = runSearch(grid, goal);
+
+  ASSERT_EQ(result.status, GridPathSearchStatus::kFound);
+  for (const Point2D& point : result.path_points_in_body) {
+    EXPECT_FALSE(point.x_m == 3.05 && point.y_m == 1.05);
+  }
 }
 
 TEST(GridPathSearchTest, GoalInStartCellReturnsOnlyTheGoalPoint) {
@@ -458,9 +459,13 @@ TEST(GridPathSearchTest, ReusedSearchObjectHandlesDifferentGridSizes) {
   EXPECT_EQ(large_result.status, GridPathSearchStatus::kFound);
 }
 
-// B-11: the worst case of the Issue (B-7, every cell in front of the wall is expanded).
+// B-11: the worst case. The goal is enclosed, so nearly every cell of the grid is expanded.
 TEST(GridPathSearchTest, WorstCaseSearchTimeIsMeasuredAndBounded) {
-  const LocalGrid grid = makeWallWithGaps({});
+  LocalGrid grid = makeEmptyGrid();
+  occupy(grid, 3.5, 4.5, -0.5, -0.3);
+  occupy(grid, 3.5, 4.5, 0.3, 0.5);
+  occupy(grid, 3.5, 3.7, -0.5, 0.5);
+  occupy(grid, 4.3, 4.5, -0.5, 0.5);
   const Point2D goal{4.0, 0.0};
   GridPathSearch search;
   const std::vector<std::uint8_t> no_forbidden;
@@ -498,4 +503,108 @@ TEST(GridPathSearchTest, TypicalSearchTimeWithGapIsMeasured) {
   std::cout << "[ MEASURED ] typical A* (two gaps) mean over " << kTimingRepeatCount << " runs: " << mean_ms
             << " ms, expanded cells: " << result.expanded_cell_count << std::endl;
   EXPECT_LT(mean_ms, kSearchTimeFailureLimitMs);
+}
+
+// The chamfer distance (steps of 1 and sqrt(2) cells) is the octile distance to the nearest occupied cell.
+TEST(GridPathSearchTest, DistanceToOccupiedCellsMatchesBruteForceOctileDistance) {
+  LocalGrid grid = makeEmptyGrid();
+  occupy(grid, 1.0, 1.2, 0.0, 0.1);
+  occupy(grid, -1.0, -0.9, -2.0, -1.5);
+  occupy(grid, 3.0, 3.1, 2.0, 2.1);
+  std::vector<float> distance_cells;
+
+  computeDistanceToOccupiedCells(grid, distance_cells);
+
+  ASSERT_EQ(distance_cells.size(), grid.cells.size());
+  for (std::size_t row = 0; row < kGridCells; ++row) {
+    for (std::size_t column = 0; column < kGridCells; ++column) {
+      double expected_cells = 1.0e9;
+      for (std::size_t other_row = 0; other_row < kGridCells; ++other_row) {
+        for (std::size_t other_column = 0; other_column < kGridCells; ++other_column) {
+          if (grid.cells[other_row * kGridCells + other_column] < 50) {
+            continue;
+          }
+          const double column_difference = std::abs(static_cast<double>(column) - static_cast<double>(other_column));
+          const double row_difference = std::abs(static_cast<double>(row) - static_cast<double>(other_row));
+          const double octile = std::max(column_difference, row_difference) +
+                                (std::sqrt(2.0) - 1.0) * std::min(column_difference, row_difference);
+          expected_cells = std::min(expected_cells, octile);
+        }
+      }
+      ASSERT_NEAR(distance_cells[row * kGridCells + column], expected_cells, 1.0e-4)
+          << "column=" << column << " row=" << row;
+    }
+  }
+}
+
+TEST(GridPathSearchTest, DistanceToOccupiedCellsIsVeryLargeWithoutObstacles) {
+  std::vector<float> distance_cells;
+
+  computeDistanceToOccupiedCells(makeEmptyGrid(), distance_cells);
+
+  EXPECT_TRUE(std::all_of(distance_cells.begin(), distance_cells.end(),
+                          [](float distance) { return distance > 1.0e6F; }));
+}
+
+TEST(GridPathSearchTest, ClearanceCostKeepsThePathInTheMiddleOfACorridor) {
+  LocalGrid grid = makeEmptyGrid();
+  occupy(grid, 1.0, 4.0, 0.5, 0.6);
+  occupy(grid, 1.0, 4.0, -0.6, -0.5);
+
+  const GridPathSearchResult result = runSearch(grid, Point2D{4.5, 0.0});
+
+  ASSERT_EQ(result.status, GridPathSearchStatus::kFound);
+  for (const Point2D& point : result.path_points_in_body) {
+    if (point.x_m >= 1.5 && point.x_m <= 3.5) {
+      EXPECT_LT(std::abs(point.y_m), 0.2) << "x=" << point.x_m << " y=" << point.y_m;
+    }
+  }
+}
+
+// Hard clearance (Issue #113 S5, off by default): cells with d < min_clearance_m are impassable.
+TEST(GridPathSearchTest, MinClearanceMakesCellsNearObstaclesImpassable) {
+  // A gap of 0.6 m in a wall: its cells are at most 0.3 m from the wall.
+  const LocalGrid grid = makeWallWithGaps({{1.2, 1.8}});
+  const Point2D goal{4.0, 0.0};
+  GridPathSearchParameters hard_clearance;
+  hard_clearance.min_clearance_m = 0.45;
+
+  const GridPathSearchResult default_result = runSearch(grid, goal);
+  const GridPathSearchResult hard_result = runSearch(grid, goal, hard_clearance);
+
+  EXPECT_EQ(default_result.status, GridPathSearchStatus::kFound);
+  EXPECT_EQ(hard_result.status, GridPathSearchStatus::kNoPath);
+  EXPECT_EQ(GridPathSearchParameters{}.min_clearance_m, 0.0);
+}
+
+TEST(GridPathSearchTest, MinClearanceKeepsEveryPathCellAwayFromObstacles) {
+  LocalGrid grid = makeEmptyGrid();
+  occupy(grid, 1.5, 1.7, -1.0, 1.0);
+  GridPathSearchParameters hard_clearance;
+  hard_clearance.min_clearance_m = 0.3;
+  hard_clearance.clearance_weight = 0.0;
+  std::vector<float> distance_cells;
+  computeDistanceToOccupiedCells(grid, distance_cells);
+
+  const GridPathSearchResult result = runSearch(grid, Point2D{3.0, 0.0}, hard_clearance);
+
+  ASSERT_EQ(result.status, GridPathSearchStatus::kFound);
+  for (const Point2D& point : result.path_points_in_body) {
+    const std::size_t index = rowOf(point.y_m) * kGridCells + columnOf(point.x_m);
+    EXPECT_GE(distance_cells[index] * kResolutionM, 0.3 - 1.0e-6) << "x=" << point.x_m << " y=" << point.y_m;
+  }
+}
+
+TEST(GridPathSearchTest, MinClearanceDoesNotBlockTheStartCellButBlocksTheGoalCell) {
+  LocalGrid grid = makeEmptyGrid();
+  occupy(grid, 0.3, 0.4, -0.5, 0.5);  // 0.3 m from the start cell, inside min_clearance_m
+  GridPathSearchParameters hard_clearance;
+  hard_clearance.min_clearance_m = 0.35;
+  hard_clearance.clearance_weight = 0.0;
+
+  const GridPathSearchResult start_result = runSearch(grid, Point2D{-1.0, 0.0}, hard_clearance);
+  const GridPathSearchResult goal_result = runSearch(grid, Point2D{0.55, 0.0}, hard_clearance);
+
+  EXPECT_EQ(start_result.status, GridPathSearchStatus::kFound);
+  EXPECT_EQ(goal_result.status, GridPathSearchStatus::kGoalBlocked);
 }
