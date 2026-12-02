@@ -17,6 +17,61 @@ multiple Compose projects, so the script checks `docker ps`, image names and Com
 before invoking `fastdds shm clean`. It conservatively refuses cleanup if any Compose container is running. Stop ROS
 processes outside containers too, and do not start ROS during cleanup.
 
+## Site tuning: `config/robot.local.yaml`
+
+Values tuned on site go into `~/lightnav/config/robot.local.yaml` on the robot PC (`/config/robot.local.yaml` in the containers). They
+are written from the viewer (tsukuchalle_viewer [#27](https://github.com/RoboCupper-tsukuchallebu/tsukuchalle_viewer/issues/27) /
+[PR #28](https://github.com/RoboCupper-tsukuchallebu/tsukuchalle_viewer/pull/28); its service manager writes the file on the host, creating it
+with the owner and mode of `robot.yaml` when it is missing, and keeps `robot.local.yaml.bak-*` copies next to it). `docker/config/robot.yaml`
+stays the committed baseline, and a change of the baseline goes through a PR.
+
+- Form (the one the viewer writes): `<node name>:` / `  ros__parameters:` / `    <name>: <value>`. Decimals carry a decimal point
+  (`0.30`, not `0`): the nodes refuse an integer for a double parameter. Example:
+
+  ```yaml
+  controller_node:
+    ros__parameters:
+      v_max: 0.30
+  obstacle_monitor:
+    ros__parameters:
+      stop_zone_x_m: 0.40
+  ```
+
+- **Only these nodes may appear: `obstacle_monitor`, `controller_node`, `lightnav_mission` (the viewer's allow list, for `nav`) and
+  `localization_node` (for `localization`), the same list in both launches** (decision pending the user's confirmation): one file
+  serves both launches, and a node ignores the sections of the others. `safety_gate_node` (its ceilings `v_max_ceiling` /
+  `w_max_ceiling` stay in `robot.yaml`), `pose_adapter_node`, `planner_node`, wildcards such as `/**`, namespaced names and any other
+  node stop the launch with the file and the node named.
+  Each node needs a non-empty `ros__parameters` mapping; a value is a finite scalar or a non-empty array of one type. A **string** that
+  rcl could read as a bool or a number (`y`, `n`, `yes`, `no`, `on`, `off`, `true`, `false`, anything `float()` or `int(..., 0)`
+  reads: `inf`, `nan`, `Infinity`, `1e3`, `0x10`) is refused even when quoted: PyYAML and rcl disagree about such plain scalars.
+  Write real bools as `true` / `false` and numbers as numbers. Anything else (broken YAML, not UTF-8, unreadable, wrong shape) also
+  stops the launch with the file in the message: nothing is started with half of the values. `nav` not starting is the safe side.
+- `nav` (`robot.launch.py`) and `localization` (`localization.launch.py`) read it **after** `robot.yaml`, so its values win. For
+  `localization` it is read after whichever `params_file` is selected (`LIGHTNAV_LOCALIZATION_PARAMS` too: with
+  `localization_indoor.yaml` selected, a `localization_node` value of this file still wins over the indoor file, e.g. `gps_topic`;
+  the viewer's allow list has no `localization_node` today), but `mode`, `map_file` and `map_yaml` of the launch arguments win over it.
+  Launch arguments: `robot_local_config` / `local_params_file` (default `/config/robot.local.yaml`).
+- The launch reads the file **once**, checks it, and gives every node a copy of those bytes (a temporary file), so a write or a rename by
+  the viewer while the nodes start cannot give different nodes different versions. At INFO it logs the sha256 and the
+  `node.parameter` names of what it applied (`docker compose logs nav | grep sha256`).
+- It is optional. No file, an empty file and a file with only comments (what the viewer creates first) start exactly as before.
+- The file must be readable by the container's uid (`TSUKUCHALLE_UID`): same owner or mode as `robot.yaml`.
+- Parameters are read at start: restart `nav` / `localization` after the viewer wrote it.
+- `compose.yaml` mounts the whole `./config` directory read-only at `/config` (the containers never write it). A single-file mount
+  would make Docker create a directory when the file does not exist yet, and would keep the old inode when the file is replaced.
+- `scripts/deploy.sh` never sends, deletes or compares `robot.local.yaml`; at the end it prints how many parameter lines the file on
+  the robot holds (indented `key:` lines, so nested keys count too; it does not check the YAML). `.gitignore` keeps it out of the repository.
+- To make a site value the new baseline, put it into `docker/config/robot.yaml` through a PR and remove it from `robot.local.yaml`.
+
+### Order of the merges, and until the viewer side is in
+
+Merge lightweight-nav-stack [#126](https://github.com/RoboCupper-tsukuchallebu/lightweight-nav-stack/pull/126) (this reading side)
+**before** tsukuchalle_viewer PR #28 (the writing side; from head `44ee7d7` it writes `robot.local.yaml`, never `robot.yaml`, and creates it
+when it is missing, in the form and for the nodes above). Before #28 is in, there is no screen to write the file: it may be written by
+hand on the robot PC in the form above (only the nodes above, decimals with a decimal point), then restart `nav`. A nav-stack
+without this PR ignores the file, so the viewer's saved values have no effect there.
+
 ## Starting `nav`: the lifecycle nodes become active by themselves
 
 `docker compose up -d nav` starts `robot.launch.py`, which starts the lifecycle nodes and `lifecycle_supervisor`. The

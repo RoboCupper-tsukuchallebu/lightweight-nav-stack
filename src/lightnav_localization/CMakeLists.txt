@@ -108,7 +108,7 @@ if(BUILD_TESTING)
   foreach(test_name pcd_io map_metadata pose_buffer deskew matcher performance pose_graph gps_input
                     corrector state_machine lidar_odometry localizer match_information
                     performance_large initial_alignment global_initialization point_cloud_extraction mapping
-                    visualization map_build_allocation loop_closure gyro_yaw)
+                    visualization map_build_allocation loop_closure gyro_yaw keyframe_clouds)
     add_executable(test_${test_name} test/test_${test_name}.cpp)
     target_link_libraries(test_${test_name} lightnav_localization_core GTest::gtest GTest::gtest_main)
     target_compile_options(test_${test_name} PRIVATE -Wall -Wextra -Werror)
@@ -137,6 +137,8 @@ if(BUILD_TESTING)
   ament_add_pytest_test(test_pose_adapter_acceptance test/test_pose_adapter_acceptance.py)
   ament_add_pytest_test(test_localization_indoor_params test/test_localization_indoor_params.py)
   ament_add_pytest_test(test_localization_launch_structure test/test_localization_launch_structure.py)
+  # The parameter files localization.launch.py passes: params_file, then robot.local.yaml, then the launch arguments.
+  ament_add_pytest_test(test_localization_local_overlay_arguments test/test_localization_local_overlay_arguments.py)
   # localization.launch.py in both modes: activate, then SIGINT through on_shutdown.
   foreach(launch_test_name localization_launch_localization localization_launch_mapping)
     ament_add_pytest_test(test_${launch_test_name} test/test_${launch_test_name}.py TIMEOUT 180)

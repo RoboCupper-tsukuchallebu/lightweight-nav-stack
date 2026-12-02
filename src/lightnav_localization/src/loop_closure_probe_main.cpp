@@ -102,15 +102,21 @@ int main(int argument_count, char** arguments) {
   }
   try {
     const std::vector<KeyframeCloud> keyframes = read_keyframe_clouds(directory + "/keyframes.bin");
-    const std::vector<TrajectoryPoint> trajectory = read_trajectory_csv(directory + "/trajectory.csv");
-    if (keyframes.size() != trajectory.size()) {
-      std::fprintf(stderr, "keyframes.bin has %zu keyframes but trajectory.csv has %zu rows\n",
-                   keyframes.size(), trajectory.size());
+    // trajectory.csv has no node index column: pair its rows with the keyframes by stamp. Any keyframe without a
+    // row (or row without a keyframe) stops the probe with exit code 1.
+    const TrajectoryMatch match = match_trajectory_to_keyframes(
+        keyframes, read_trajectory_csv(directory + "/trajectory.csv"));
+    if (!match.is_complete()) {
+      std::fprintf(stderr, "keyframes.bin does not match trajectory.csv: %s\n",
+                   describe_trajectory_mismatch(match).c_str());
       return 1;
     }
-    std::vector<Eigen::Isometry3d> poses;
-    poses.reserve(trajectory.size());
-    for (const TrajectoryPoint& point : trajectory) poses.push_back(point.map_to_base);
+    const std::vector<TrajectoryPoint>& trajectory = match.trajectory;
+    std::map<int, Eigen::Isometry3d> pose_of_node;
+    for (const TrajectoryPoint& point : trajectory) pose_of_node[point.node_index] = point.map_to_base;
+    std::vector<Eigen::Isometry3d> poses;  // by position in keyframes.bin
+    poses.reserve(keyframes.size());
+    for (const KeyframeCloud& keyframe : keyframes) poses.push_back(pose_of_node.at(keyframe.node_index));
     if (should_time_map_build) {
       const double map_voxel_size_m = 0.2;
       std::size_t keyframe_point_count = 0;
