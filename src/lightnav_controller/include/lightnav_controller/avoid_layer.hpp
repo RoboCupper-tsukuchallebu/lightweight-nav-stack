@@ -79,6 +79,10 @@ struct AvoidContext {
   double remaining_distance_m{std::numeric_limits<double>::infinity()};
   bool is_stop_zone_occupied{false};
   bool is_obstacle_status_fresh{true};
+  // True when the local plan layer (issue #113) already produced the command of this cycle. The
+  // layer then only updates its trigger/release state: it evaluates no arc, clears its waiting
+  // clock and does not assert.
+  bool has_primary_command{false};
 };
 
 // Priority 1 layer.
