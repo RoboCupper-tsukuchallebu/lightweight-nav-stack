@@ -45,7 +45,7 @@ launch の `OnStateTransition`（`transition_event` を待って activate を送
 | `retry_interval_seconds` | 1.0 | 進まなかった試行の後の待ち（`> 0`） |
 | `service_timeout_seconds` | 1.0 | サービスが現れるのを待つ時間と応答を待つ時間（呼び出しごと、`> 0`） |
 
-1 ノードあたりの最悪は約 `max_attempts × (retry_interval_seconds + service_timeout_seconds)` = 30 秒。
+サービスが現れないノード 1 つで、約 `max_attempts × (retry_interval_seconds + service_timeout_seconds)` = 30 秒かけて諦める。サービスは見えるが応答が遅いときは、1 回の試行で `get_state` と `change_state` が最大 `service_timeout_seconds` を 2 回ずつ（現れるのを待つ・応答を待つ）使うので、さらに延びる。
 
 終了コードと見え方:
 
