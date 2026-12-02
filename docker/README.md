@@ -35,3 +35,49 @@ is selected with an environment variable of compose.
 
 The details (why `gps_topic` is a topic nobody publishes, the `set_initial_pose` call) are in
 `src/lightnav_localization/README.md`, section "室内（GNSS 無し）".
+
+## Where the image is built (`scripts/deploy.sh`)
+
+`scripts/deploy.sh` builds `lightnav:<sha>` in one of three places, chosen with environment variables (never write a host name
+or address into the repository). `LIGHTNAV_ROBOT_HOST` is always required.
+
+| Place | How | Transfer |
+|---|---|---|
+| Build machine (the normal way) | `LIGHTNAV_BUILD_HOST=<ssh destination>` (`LIGHTNAV_BUILD_ON=host` is the default when it is set) | `docker save \| docker load` through this machine |
+| The robot PC itself | `LIGHTNAV_BUILD_ON=robot` (or `LIGHTNAV_BUILD_HOST` equal to `LIGHTNAV_ROBOT_HOST`) | none: cloned, checked out and built on the robot |
+| This machine | `LIGHTNAV_BUILD_ON=local` | `docker save \| docker load` from this machine |
+
+Preview a choice without contacting anything: `scripts/deploy.sh --dry-run [git-ref]`.
+
+When the build machine does not answer, the script stops within `LIGHTNAV_SSH_CONNECT_TIMEOUT` seconds (default 10) and lists
+the other places. It does **not** switch by itself: building on the robot is heavy, so a person chooses it.
+
+### Building on the robot PC
+
+```
+LIGHTNAV_ROBOT_HOST=<ssh destination> LIGHTNAV_BUILD_ON=robot scripts/deploy.sh [git-ref]
+```
+
+- **Do not drive while it builds.** The build uses most of the CPU and memory of the robot PC (about 7 GB of memory).
+  The script refuses to build while a `lightnav` Compose container is running on the robot; stop it first (CLAUDE.md,
+  "Docker"). Other containers (drivers) keep running and compete with the build: the safest time is with the motors off
+  and the vehicle not in use.
+- Parallelism: `LIGHTNAV_BUILD_MAKEFLAGS` (default `-j2` for a build on the robot; `-j2` is the value that passed on
+  2026-12-02) is passed to the Dockerfile as `--build-arg MAKEFLAGS=...`. If the build is killed for memory, lower it to
+  `-j1`. Set it to an empty string to use all cores.
+- The robot needs network access to GitHub (the script clones the repository there) and to the Docker Hub (the ROS base
+  image), and at least 10 GiB free in its Docker storage (the check is stricter than the 3 GiB of the other places).
+- Time: not measured on the robot. It is longer than on the build machine; expect to wait. The first build also pulls the
+  base image and installs the apt packages; later builds reuse the cache in the robot's Docker.
+- The clone used is `~/deploy/lightweight-nav-stack` on the robot (only this script uses it).
+
+### Building on this machine
+
+`LIGHTNAV_BUILD_ON=local` builds from the exported commit, not the working tree. On a machine that is not x86_64 (an Apple
+silicon Mac) it uses `docker buildx build --platform linux/amd64`, which is emulated and slow; the script stops with a
+reason when `docker buildx inspect` shows no `linux/amd64` platform.
+
+### Test of the script
+
+`scripts/test_deploy.sh` runs `deploy.sh` with fake `ssh`, `docker` and `uname` commands (no machine is contacted, nothing
+is built). Run `shellcheck scripts/deploy.sh scripts/test_deploy.sh` too.

@@ -47,6 +47,9 @@ COPY --chmod=0755 docker/dds/dds_check.sh /dds_check.sh
 FROM base AS build
 WORKDIR /ws
 COPY src src
+# Build parallelism for a memory-limited machine (the robot PC has about 7 GB): `--build-arg MAKEFLAGS=-j2`. colcon-cmake
+# passes its own -j only when MAKEFLAGS has none. The default (empty) keeps the usual build, and the layer cache key.
+ARG MAKEFLAGS=""
 # BUILD_TESTING stays ON (default): the gtest executables are small and the `test` stage reuses this build.
 # The Ubuntu libgeographiclib-dev ships only FindGeographicLib.cmake (no GeographicLibConfig.cmake, which conda has),
 # in a directory that is not on CMake's search path. lightnav_localization exports GeographicLib with

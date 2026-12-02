@@ -39,7 +39,8 @@ docker build -f docker/Dockerfile --target test -t lightnav:test . && docker run
 LIGHTNAV_BUILD_HOST=<ssh 宛先> LIGHTNAV_ROBOT_HOST=<ssh 宛先> scripts/deploy.sh [git-ref]   # Mac で実行。ビルド機でビルドして X13 に入れる
 ```
 
-- Mac では `docker build` をしない。イメージはビルド機で作り、deploy.sh が Mac 経由で X13 に送る。ホスト名・IP はスクリプトにもリポジトリにも書かない（環境変数で渡す）。
+- 通常、Mac では `docker build` をしない。イメージはビルド機で作り、deploy.sh が Mac 経由で X13 に送る。ホスト名・IP はスクリプトにもリポジトリにも書かない（環境変数で渡す）。
+- ビルド機に届かないとき（deploy.sh は自動では切り替えず、時間切れの後に選択肢を出して止まる）: `LIGHTNAV_BUILD_ON=robot`（X13 で直接ビルド。並列数は `LIGHTNAV_BUILD_MAKEFLAGS`、既定 `-j2`）か `LIGHTNAV_BUILD_ON=local`（この機械。x86_64 でなければ buildx のエミュレーションで遅い）。X13 でのビルド中は走行させない・`nav` を止めておく（動いていれば deploy.sh が止まる）。詳細は docker/README.md。`--dry-run` で動きだけ確かめられる。deploy.sh の試験は `scripts/test_deploy.sh`（ssh・docker を偽物に差し替え、実機に触らない）。
 - X13 の `~/lightnav/` に `compose.yaml`・`config/robot.yaml`・`.env`・`data/`。`.env` に `TSUKUCHALLE_UID` と `TSUKUCHALLE_GID`（他リポのコンテナが root の間は 0）が無いと compose は止まる。deploy.sh は `.env` が無いときだけ `docker/.env.example` を置く。
 - `config/robot.yaml` を現地で変えない（次の deploy が差分を見せて止まる）。値の変更は `docker/config/robot.yaml` を PR で直す。
 - 起動（毎回人の承認）: `docker compose up -d nav`。`safety_gate_node` が起動と同時に active になり、Start の前に mission が `IDLE` であることを確かめる。ティーチ走行（パッドで `record_waypoints`）だけ `LIGHTNAV_SAFETY_GATE=false docker compose up -d nav`。その状態で `send_waypoints` をしない。gate の稼働中はパッドで操縦しない（止める手段はパッドの Back と 24 V）。
