@@ -57,7 +57,7 @@ The total length stays `arc_length_m`. A prefix of a single arc is blocked whene
 
 Selection: the best feasible single arc still wins. Compound candidates are used only when no single arc is feasible (lowest score among them). The command is always the first-segment curvature at `v_avoid` (no reverse driving); the next cycle re-evaluates from the new pose, so the second segment is never executed as a plan. The safety gate and stop zone behavior do not change. This is a collision-avoidance change; the user decision on 2026-12-02 ("C is fine") is recorded in the PR.
 
-Cost: with 15 single arcs the layer evaluates up to 15 + 2 x 14 = 43 candidates. Each candidate takes `arc_length_m / arc_step_m` samples (8 at 0.8 m / 0.1 m; 20 at 2.0 m), and a sample costs one grid lookup plus a path distance over the bounded window. That is about 2.9 times the single-arc cost, i.e. a few tens of microseconds on the order measured above (budget 2 ms at 20 Hz = 50 ms per cycle). The gtest `CycleWithSecondSegmentsOnEightyByEightyGridIsFast` prints the measured mean for the worst case (all candidates evaluated).
+Cost: with 15 single arcs the layer evaluates up to 15 + 2 x 14 = 43 candidates. Each candidate takes `arc_length_m / arc_step_m` samples (8 at 0.8 m / 0.1 m; 20 at 2.0 m), and a sample costs one grid lookup plus a path distance over the bounded window. That is about 2.9 times the single-arc cost, i.e. a few tens of microseconds on the order measured above (budget 2 ms at 20 Hz = 50 ms per cycle). The gtest `CycleWithSecondSegmentsOnEightyByEightyGridIsFast` measured about 0.037 ms per evaluation of all 43 candidates (0.8 m arcs, 80x80 grid, macOS arm64; CI threshold 10 ms), far below the 50 ms control period.
 
 ### Avoidance arc visualization
 
