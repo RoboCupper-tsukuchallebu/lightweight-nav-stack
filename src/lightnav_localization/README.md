@@ -36,7 +36,10 @@ pixi run ros2 launch lightnav_localization localization.launch.py \
   map_yaml:=/absolute/path/map.yaml
 ```
 
-launch は lifecycle を `configure` → `activate` まで自動で進める。`map_file` は localization
+launch は起動役（`lightnav_bringup` の `lifecycle_supervisor`）で lifecycle を `configure` → `activate` まで自動で進める。
+起動役は `get_state` で状態を読んで足りない遷移を送り（`transition_event` の取りこぼしで `inactive` のまま残る競合を避ける。
+Issue #82）、1 回で終わって見張らない。起動後に手で `deactivate` した（mapping では地図が保存される）ノードは `inactive` のまま残る。
+失敗は ERROR ログと起動役の終了コード 1 で分かる（launch は止まらない）。`map_file` は localization
 モードでは必須で、読めない・空の場合は `configure` が失敗する。`map_yaml` は任意で、無い
 （または原点が無い）場合は GPS を無効化し `last_error` に残す。`params_file:=...` で
 `config/localization.yaml` を差し替えられる。
