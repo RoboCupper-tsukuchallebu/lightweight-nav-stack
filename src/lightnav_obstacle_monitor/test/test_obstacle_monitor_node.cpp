@@ -17,6 +17,7 @@
 #include <nav_msgs/msg/occupancy_grid.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rcutils/logging.h>
+#include <sensor_msgs/msg/laser_scan.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 #include <tf2_ros/static_transform_broadcaster.h>
@@ -49,6 +50,12 @@ public:
       if (entry.severity == severity && entry.message.find(message) != std::string::npos) {return true;}
     }
     return false;
+  }
+  int count(int severity, const std::string & message) const
+  {
+    return static_cast<int>(std::count_if(entries_.begin(), entries_.end(), [&](const Entry & entry) {
+      return entry.severity == severity && entry.message.find(message) != std::string::npos;
+    }));
   }
 private:
   static void capture(const rcutils_log_location_t *, int severity, const char *,
@@ -701,6 +708,312 @@ TEST_F(ObstacleMonitorNodeTest, ShutdownFromActiveStopsPublishing)
   const int statusCountAfterShutdown = statusCount_;
   spinFor(milliseconds(500));
   EXPECT_EQ(statusCount_, statusCountAfterShutdown);
+}
+
+namespace
+{
+// A monitor that also subscribes to /scan. The cloud is flat ground and the scan is a wall in the slow zone,
+// so the zone is occupied only while the scan is used.
+class ObstacleMonitorScanTest : public ObstacleMonitorNodeTest
+{
+protected:
+  void SetUp() override
+  {
+    ObstacleMonitorNodeTest::SetUp();
+    scanPublisher_ = helper_->create_publisher<sensor_msgs::msg::LaserScan>(
+      "/scan", rclcpp::SensorDataQoS());
+  }
+
+  void restartMonitor(const std::vector<rclcpp::Parameter> & extraOverrides)
+  {
+    executor_.remove_node(monitor_->get_node_base_interface());
+    rclcpp::NodeOptions options;
+    std::vector<rclcpp::Parameter> overrides = {
+      {"points_timeout_s", 0.3}, {"scan_timeout_s", 0.3}, {"clear_hold_s", 0.2},
+      {"watchdog_hz", 20.0}, {"scan_topic", "/scan"}};
+    overrides.insert(overrides.end(), extraOverrides.begin(), extraOverrides.end());
+    options.parameter_overrides(overrides);
+    monitor_ = std::make_shared<ObstacleMonitorNode>(options);
+    executor_.add_node(monitor_->get_node_base_interface());
+  }
+
+  // Ground points whose cells contain the scan hits, so that the points observe those cells as free.
+  sensor_msgs::msg::PointCloud2 makeFlatGroundCloud() {return makeFlatGroundCloudAt(1.45F);}
+
+  sensor_msgs::msg::PointCloud2 makeFlatGroundCloudAt(float groundX)
+  {
+    sensor_msgs::msg::PointCloud2 cloud;
+    cloud.header.frame_id = kSensorFrame;
+    cloud.header.stamp = helper_->now();
+    sensor_msgs::PointCloud2Modifier modifier(cloud);
+    modifier.setPointCloud2FieldsByString(1, "xyz");
+    modifier.resize(4);
+    sensor_msgs::PointCloud2Iterator<float> iteratorX(cloud, "x");
+    sensor_msgs::PointCloud2Iterator<float> iteratorY(cloud, "y");
+    sensor_msgs::PointCloud2Iterator<float> iteratorZ(cloud, "z");
+    for (const float columnY : {-0.05F, 0.05F}) {
+      for (int pointIndex = 0; pointIndex < 2; ++pointIndex) {
+        *iteratorX = groundX;
+        *iteratorY = columnY;
+        *iteratorZ = 0.0F;
+        ++iteratorX;
+        ++iteratorY;
+        ++iteratorZ;
+      }
+    }
+    return cloud;
+  }
+
+  sensor_msgs::msg::LaserScan makeWallScan()
+  {
+    sensor_msgs::msg::LaserScan scan;
+    scan.header.frame_id = kSensorFrame;
+    scan.header.stamp = helper_->now();
+    scan.angle_min = -0.03F;
+    scan.angle_increment = 0.03F;
+    scan.angle_max = 0.03F;
+    scan.range_min = 0.05F;
+    scan.range_max = 10.0F;
+    scan.ranges = {1.45F, 1.45F, 1.45F};
+    return scan;
+  }
+
+  bool waitUntilPublishing(
+    const std::function<bool()> & condition, bool shouldPublishScan)
+  {
+    const auto end = std::chrono::steady_clock::now() + kWaitLimit;
+    while (std::chrono::steady_clock::now() < end) {
+      pointsPublisher_->publish(makeFlatGroundCloudAt(groundCloudX_));
+      if (shouldPublishScan) {
+        scanPublisher_->publish(makeWallScan());
+      }
+      spinFor(milliseconds(50));
+      if (condition()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool isUsingScan() const
+  {
+    return !lastStatus_.is_input_stale && lastStatus_.is_slow_zone_occupied;
+  }
+
+  bool isUsingPointsOnly() const
+  {
+    return !lastStatus_.is_input_stale && lastStatus_.stale_sources.empty() &&
+           !lastStatus_.is_slow_zone_occupied && gridCount_ > 0;
+  }
+
+  rclcpp::Publisher<sensor_msgs::msg::LaserScan>::SharedPtr scanPublisher_;
+  float groundCloudX_ = 1.45F;
+};
+}  // namespace
+
+TEST_F(ObstacleMonitorScanTest, ScanIsRequiredByDefaultAndMissingScanIsStale)
+{
+  // Arrange
+  restartMonitor({});
+  bringUp();
+  publishIdentityTransform();
+  // Act and assert: without the scan the input is stale, with it the wall is used.
+  EXPECT_TRUE(monitor_->get_parameter("scan_required").as_bool());
+  ASSERT_TRUE(waitUntilPublishing([this] {return isStale("scan");}, false));
+  EXPECT_TRUE(lastStatus_.is_input_stale);
+  EXPECT_EQ(gridCount_, 0);
+  ASSERT_TRUE(waitUntilPublishing([this] {return isUsingScan();}, true));
+  EXPECT_FALSE(isStale("scan"));
+  ASSERT_TRUE(waitUntilPublishing([this] {return isStale("scan");}, false));
+  EXPECT_TRUE(lastStatus_.is_input_stale);
+}
+
+TEST_F(ObstacleMonitorScanTest, ScanThatNeverArrivesDoesNotStaleWhenNotRequired)
+{
+  // Arrange
+  LogCapture logs;
+  restartMonitor({{"scan_required", false}});
+  bringUp();
+  publishIdentityTransform();
+  // Act: the 3D cloud alone shows an obstacle in the stop zone.
+  ASSERT_TRUE(waitUntil([this] {return lastStatus_.is_stop_zone_occupied;}, true));
+  // Assert
+  EXPECT_FALSE(lastStatus_.is_input_stale);
+  EXPECT_TRUE(lastStatus_.stale_sources.empty());
+  EXPECT_GT(gridCount_, 0);
+  EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_WARN, "scan unavailable"), 1);
+}
+
+TEST_F(ObstacleMonitorScanTest, MissingTransformOfOptionalScanDoesNotStale)
+{
+  // Arrange: the scan is optional.
+  restartMonitor({{"scan_required", false}});
+  bringUp();
+  publishIdentityTransform();
+  ASSERT_TRUE(waitUntilPublishing([this] {return isUsingPointsOnly();}, false));
+  // Act: a scan from an unknown frame cannot be projected.
+  auto scan = makeWallScan();
+  scan.header.frame_id = "unknown_scan_frame";
+  const auto end = std::chrono::steady_clock::now() + milliseconds(500);
+  while (std::chrono::steady_clock::now() < end) {
+    pointsPublisher_->publish(makeFlatGroundCloud());
+    scan.header.stamp = helper_->now();
+    scanPublisher_->publish(scan);
+    spinFor(milliseconds(50));
+  }
+  // Assert
+  EXPECT_TRUE(isUsingPointsOnly());
+}
+
+TEST_F(ObstacleMonitorScanTest, OptionalScanIsDroppedWhenStaleAndUsedAgainWhenItReturns)
+{
+  // Arrange
+  LogCapture logs;
+  restartMonitor({{"scan_required", false}});
+  bringUp();
+  publishIdentityTransform();
+  ASSERT_TRUE(waitUntilPublishing([this] {return isUsingPointsOnly();}, false));
+  EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_WARN, "scan unavailable"), 1);
+  // Act and assert: the scan joins, then drops out, then joins again.
+  ASSERT_TRUE(waitUntilPublishing([this] {return isUsingScan();}, true));
+  EXPECT_TRUE(lastStatus_.stale_sources.empty());
+  EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_INFO, "scan recovered"), 1);
+  ASSERT_TRUE(waitUntilPublishing([this] {return isUsingPointsOnly();}, false));
+  EXPECT_EQ(lastStatus_.slow_zone_cell_count, 0U);
+  EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_WARN, "scan unavailable"), 2);
+  ASSERT_TRUE(waitUntilPublishing([this] {return isUsingScan();}, true));
+  EXPECT_GE(lastStatus_.slow_zone_cell_count, 2U);
+  EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_INFO, "scan recovered"), 2);
+}
+
+TEST_F(ObstacleMonitorScanTest, ScanRequiredCannotBeRelaxedAtRuntime)
+{
+  // Arrange
+  restartMonitor({});
+  bringUp();
+  // Act
+  const auto relaxed = monitor_->set_parameter(rclcpp::Parameter("scan_required", false));
+  const auto wrongType = monitor_->set_parameter(rclcpp::Parameter("scan_required", 1));
+  const auto kept = monitor_->set_parameter(rclcpp::Parameter("scan_required", true));
+  // Assert
+  EXPECT_FALSE(relaxed.successful);
+  EXPECT_NE(relaxed.reason.find("baseline="), std::string::npos);
+  EXPECT_FALSE(wrongType.successful);
+  EXPECT_TRUE(kept.successful);
+  EXPECT_TRUE(monitor_->get_parameter("scan_required").as_bool());
+}
+
+TEST_F(ObstacleMonitorScanTest, OptionalScanCanBeMadeRequiredAtRuntimeAndBack)
+{
+  // Arrange
+  restartMonitor({{"scan_required", false}});
+  bringUp();
+  publishIdentityTransform();
+  ASSERT_TRUE(waitUntilPublishing([this] {return isUsingPointsOnly();}, false));
+  // Act and assert: requiring the scan makes its absence stale, and returning to the startup value undoes it.
+  EXPECT_TRUE(monitor_->set_parameter(rclcpp::Parameter("scan_required", true)).successful);
+  ASSERT_TRUE(waitUntilPublishing([this] {return isStale("scan");}, false));
+  EXPECT_TRUE(lastStatus_.is_input_stale);
+  EXPECT_TRUE(monitor_->set_parameter(rclcpp::Parameter("scan_required", false)).successful);
+  ASSERT_TRUE(waitUntilPublishing([this] {return isUsingPointsOnly();}, false));
+}
+
+TEST_F(ObstacleMonitorScanTest, AvailabilityLogIsReportedFromScratchAfterRuntimeSwitch)
+{
+  // Arrange: the scan is used, then required, lost while required, and made optional again.
+  LogCapture logs;
+  restartMonitor({{"scan_required", false}});
+  bringUp();
+  publishIdentityTransform();
+  ASSERT_TRUE(waitUntilPublishing([this] {return isUsingScan();}, true));
+  ASSERT_EQ(logs.count(RCUTILS_LOG_SEVERITY_WARN, "scan unavailable"), 1);
+  ASSERT_TRUE(monitor_->set_parameter(rclcpp::Parameter("scan_required", true)).successful);
+  ASSERT_TRUE(waitUntilPublishing([this] {return isStale("scan");}, false));
+  // Act
+  ASSERT_TRUE(monitor_->set_parameter(rclcpp::Parameter("scan_required", false)).successful);
+  ASSERT_TRUE(waitUntilPublishing([this] {return isUsingPointsOnly();}, false));
+  // Assert: the loss is reported although the stale flag was left over from before the switch.
+  EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_WARN, "scan unavailable"), 2);
+}
+
+TEST_F(ObstacleMonitorScanTest, RecoveryIsNotReportedForAScanThatWasUsableAtRuntimeSwitch)
+{
+  // Arrange: the scan is unavailable while optional, then returns while required.
+  LogCapture logs;
+  restartMonitor({{"scan_required", false}});
+  bringUp();
+  publishIdentityTransform();
+  ASSERT_TRUE(waitUntilPublishing([this] {return isUsingPointsOnly();}, false));
+  ASSERT_TRUE(monitor_->set_parameter(rclcpp::Parameter("scan_required", true)).successful);
+  ASSERT_TRUE(waitUntilPublishing([this] {return isUsingScan();}, true));
+  // Act
+  ASSERT_TRUE(monitor_->set_parameter(rclcpp::Parameter("scan_required", false)).successful);
+  const auto publishEnd = std::chrono::steady_clock::now() + milliseconds(400);
+  ASSERT_TRUE(waitUntilPublishing(
+      [publishEnd] {return std::chrono::steady_clock::now() >= publishEnd;}, true));
+  // Assert: the leftover "unavailable" flag does not turn into a "recovered" message.
+  EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_WARN, "scan unavailable"), 1);
+  EXPECT_EQ(logs.count(RCUTILS_LOG_SEVERITY_INFO, "scan recovered"), 0);
+}
+
+TEST_F(ObstacleMonitorScanTest, OptionalScanWithUnusableTimestampDoesNotStale)
+{
+  // Arrange
+  restartMonitor({{"scan_required", false}});
+  bringUp();
+  publishIdentityTransform();
+  ASSERT_TRUE(waitUntilPublishing([this] {return isUsingPointsOnly();}, false));
+  // Act: the TF exists, but the scan stamp is 0, so its memory TF lookup fails.
+  auto scan = makeWallScan();
+  scan.header.stamp = builtin_interfaces::msg::Time();
+  const auto end = std::chrono::steady_clock::now() + milliseconds(600);
+  while (std::chrono::steady_clock::now() < end) {
+    pointsPublisher_->publish(makeFlatGroundCloud());
+    scanPublisher_->publish(scan);
+    spinFor(milliseconds(50));
+  }
+  // Assert: no "tf:odom" and no "scan" stale cause, and the scan adds nothing.
+  EXPECT_TRUE(isUsingPointsOnly());
+  EXPECT_FALSE(isStale("tf:odom"));
+}
+
+TEST_F(ObstacleMonitorScanTest, MemoryKeepsScanCellsWhenPointsDoNotObserveThemAndScanIsLost)
+{
+  // Arrange: the ground points are at 0.85 m, so they never observe the wall cells at 1.45 m as free.
+  groundCloudX_ = 0.85F;
+  restartMonitor({{"scan_required", false}});
+  bringUp();
+  publishIdentityTransform();
+  ASSERT_TRUE(waitUntilPublishing([this] {return isUsingScan();}, true));
+  // Act: the scan is lost, and its last frame is no longer used.
+  spinFor(milliseconds(700));
+  ASSERT_TRUE(waitUntilPublishing([this] {return !lastStatus_.is_input_stale;}, false));
+  const auto settleEnd = std::chrono::steady_clock::now() + milliseconds(700);
+  while (std::chrono::steady_clock::now() < settleEnd) {
+    pointsPublisher_->publish(makeFlatGroundCloudAt(groundCloudX_));
+    spinFor(milliseconds(50));
+  }
+  // Assert: only the memory holds the wall, and it keeps the zone occupied (the conservative side).
+  EXPECT_FALSE(lastStatus_.is_input_stale);
+  EXPECT_TRUE(lastStatus_.stale_sources.empty());
+  EXPECT_TRUE(lastStatus_.is_slow_zone_occupied);
+  EXPECT_GE(lastStatus_.slow_zone_cell_count, 2U);
+}
+
+TEST_F(ObstacleMonitorScanTest, OptionalScanWithoutPointsFailsConfigure)
+{
+  // Arrange
+  rclcpp::NodeOptions scanOnlyOptional;
+  scanOnlyOptional.parameter_overrides(
+    {{"points_topic", ""}, {"scan_topic", "/scan"}, {"scan_required", false}});
+  rclcpp::NodeOptions scanOnlyRequired;
+  scanOnlyRequired.parameter_overrides({{"points_topic", ""}, {"scan_topic", "/scan"}});
+  // Act
+  auto optionalNode = std::make_shared<ObstacleMonitorNode>(scanOnlyOptional);
+  auto requiredNode = std::make_shared<ObstacleMonitorNode>(scanOnlyRequired);
+  // Assert: with no points there would be no input left that can make the status stale.
+  EXPECT_EQ(optionalNode->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED);
+  EXPECT_EQ(requiredNode->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
 }
 
 }  // namespace lightnav
