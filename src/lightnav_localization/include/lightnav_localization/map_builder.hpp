@@ -40,10 +40,11 @@ struct MapOutputParameters {
   std::string created;  // ISO-8601 UTC, e.g. 2026-01-02T03:04:05Z
   // Also writes keyframes.bin (every keyframe cloud in its base frame). Large: about 84 MB per 37 min
   // (1900 keyframes, 7 million points; measured on a Mac with the 2026-11-25 drive).
-  // Written after the three map files are in place, under kTemporarySuffix and then renamed. If that write fails,
-  // the map stays, keyframes.bin is left out and result.warnings says why (the old keyframes.bin is renamed
-  // to keyframes.bin + kStaleSuffix, as below). When false, an existing keyframes.bin (it belongs to an older map)
-  // is renamed to keyframes.bin + kStaleSuffix after the new map is in place, replacing an older one, unless
+  // Written after the three map files are in place: first an existing keyframes.bin (it belongs to an older map)
+  // is renamed to keyframes.bin + kStaleSuffix, then the new one is written under kTemporarySuffix and renamed.
+  // So a process killed in the middle never leaves an old keyframes.bin next to the new map. If the write fails,
+  // the map stays, keyframes.bin is left out and result.warnings says why. When false, an existing keyframes.bin (it belongs to an older map)
+  // is renamed to keyframes.bin + kStaleSuffix in the same way (replacing an older .stale), unless
   // should_keep_existing_keyframe_clouds is set.
   bool should_write_keyframe_clouds = false;
   // Set by a caller that writes the same map several times (Localizer::save_map stages): the keyframes.bin

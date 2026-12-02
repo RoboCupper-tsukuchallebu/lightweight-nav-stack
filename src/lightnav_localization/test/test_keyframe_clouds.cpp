@@ -227,10 +227,11 @@ TEST(KeyframeClouds, ALaterStageOfTheSameSaveKeepsTheFileTheFirstStageWrote) {
   std::filesystem::remove_all(directory);
 }
 
-TEST(KeyframeClouds, ASaveWithKeyframesOverwritesAnOldKeyframesBin) {
+TEST(KeyframeClouds, ASaveWithKeyframesMovesTheOldKeyframesBinToStaleAndWritesTheNewOne) {
   const std::filesystem::path directory = unique_directory("overwrite");
   const std::vector<KeyframeCloud> first_keyframes = make_keyframes({0, 1, 2}, 10.0);
   write_map_outputs(make_output_parameters(directory, true), first_keyframes, make_trajectory_rows(first_keyframes));
+  const std::string old_content = read_whole_file(directory / "keyframes.bin");
   const std::vector<KeyframeCloud> second_keyframes = make_keyframes({0, 1, 2, 3, 4}, 20.0);
 
   const MapOutputResult result = write_map_outputs(make_output_parameters(directory, true), second_keyframes,
@@ -238,7 +239,7 @@ TEST(KeyframeClouds, ASaveWithKeyframesOverwritesAnOldKeyframesBin) {
 
   expect_same_keyframes(second_keyframes, read_keyframe_clouds((directory / "keyframes.bin").string()));
   EXPECT_TRUE(result.warnings.empty());
-  EXPECT_FALSE(std::filesystem::exists(directory / (std::string("keyframes.bin") + kStaleSuffix)));
+  EXPECT_EQ(old_content, read_whole_file(directory / (std::string("keyframes.bin") + kStaleSuffix)));
   std::filesystem::remove_all(directory);
 }
 

@@ -82,10 +82,13 @@ void set_aside_old_keyframe_clouds(const std::string& directory, std::vector<std
   }
 }
 
-// Written after the map files are in place, under the temporary name and then renamed. A failure drops
-// keyframes.bin only (the map stays) and is returned as a warning; the old keyframes.bin is set aside.
+// Written after the map files are in place. The old keyframes.bin is set aside first, so that a process killed
+// in the middle of the (84 MB) write never leaves it next to the new map. The new one goes under the
+// temporary name and is then renamed. A failure drops keyframes.bin only (the map stays) and is returned as
+// a warning.
 void write_keyframe_clouds_after_map(const std::string& directory, const std::vector<KeyframeCloud>& keyframes,
                                      std::vector<std::string>& warnings) {
+  set_aside_old_keyframe_clouds(directory, warnings);
   const std::string temporary_path = join_path(directory, temporary_name(kKeyframeCloudsName));
   std::string failure;
   try {
@@ -100,7 +103,6 @@ void write_keyframe_clouds_after_map(const std::string& directory, const std::ve
   std::error_code ignored;
   std::filesystem::remove_all(temporary_path, ignored);
   warnings.push_back(std::string(kKeyframeCloudsName) + " was not written (the map is saved): " + failure);
-  set_aside_old_keyframe_clouds(directory, warnings);
 }
 
 }  // namespace
