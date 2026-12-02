@@ -22,6 +22,8 @@ localization_node:
     # Checked on the robot 2026-11-28: gyro z follows the wheel yaw (ratio 1.006). Start on level ground, still for 3 s.
     imu_topic: /imu/data_raw
     # User decision 2026-12-02: loop closure indoors too, as in robot.yaml (Issue #93): ~/save_map closes loops between
-    # stages 2 and 3 of the map save; the stop of the container does not, so call save_map before stopping. The other loop
-    # keys stay at the code defaults, as in robot.yaml (loop_closure_min_path_gap_m 50 m is sized for outdoors: see the PR).
+    # stages 2 and 3 of the map save; the stop of the container does not, so call save_map before stopping.
     loop_closure_enabled: true
+    # User decision 2026-12-02: 10 m (code default 50 m, which robot.yaml keeps): one lap of a room is about 25-30 m, so a
+    # 50 m path gap is never reached indoors. The other loop keys stay at the code defaults.
+    loop_closure_min_path_gap_m: 10.0

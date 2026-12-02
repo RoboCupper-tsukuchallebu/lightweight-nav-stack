@@ -56,7 +56,8 @@ is selected with an environment variable of compose.
 4. Drive, come back to the mark and record the difference of `/lightnav/pose` from (0, 0, 0).
 
 Loop closure is on indoors too (`loop_closure_enabled: true`, user decision 2026-12-02): `save_map` closes loops; the
-other loop keys are the code defaults (see the PR for the 50 m minimum path gap).
+`loop_closure_min_path_gap_m` is 10 m indoors (a room lap is about 25-30 m; the code default 50 m, kept in
+`robot.yaml`, is never reached in a room); the other loop keys are the code defaults.
 
 The details (why `gps_topic` is a topic nobody publishes, the `set_initial_pose` call) are in
 `src/lightnav_localization/README.md`, section "室内（GNSS 無し）".

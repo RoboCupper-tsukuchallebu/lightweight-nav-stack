@@ -48,3 +48,8 @@ def test_loop_closure_is_on_indoors_as_in_robot_yaml():
         robot_parameters = yaml.safe_load(params_file)["localization_node"]["ros__parameters"]
     assert robot_parameters["loop_closure_enabled"] is True
     assert read_indoor_parameters()["loop_closure_enabled"] is True
+
+
+def test_loop_closure_gap_is_short_enough_for_one_lap_of_a_room():
+    """User decision 2026-12-02: a room lap is about 25-30 m, the code default of 50 m would never be reached indoors."""
+    assert read_indoor_parameters()["loop_closure_min_path_gap_m"] == 10.0
