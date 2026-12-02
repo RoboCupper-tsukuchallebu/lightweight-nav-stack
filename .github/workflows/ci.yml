@@ -4,21 +4,17 @@ on:
   push:
     branches: [develop, main]
 
-# build-test (ubuntu-latest) and docker run on the self-hosted runners (one ThinkCentre, label tsukuchalle-pixi /
-# tsukuchalle-docker) for pushes and for pull requests from branches of this repository; with this file, pull requests
-# from forks stay on GitHub-hosted runners. This condition is not the protection: a fork runs its own copy of this file
-# and can point runs-on at the self-hosted labels. What protects the machine is the repository setting that a person
-# approves every workflow run of an outside contributor (AGENTS.md: read the .github/ diff before approving).
-# One runner per label keeps those jobs serial: the pixi tests use the fixed ROS_DOMAIN_ID 44 on the host network.
-# A new push to a pull request cancels the older run of that pull request, so the self-hosted queue does not fill
-# with superseded heads (2026-11-09: 20 stale runs queued). Each push run gets its own group (run_id), so pushes to
-# develop/main are never cancelled or replaced by a later push.
+# Every job runs on a GitHub-hosted runner (2026-12-02, user decision: CI does not have to be self-hosted). The runners
+# of this repository (tsukuchalle-pixi / tsukuchalle-docker, #50) were one machine per label, so the jobs queued up
+# serially, 15 minutes each (build-test uses the fixed ROS_DOMAIN_ID 44 on the host network, which is why those jobs
+# could not run side by side). A GitHub-hosted job gets its own VM, so the ROS_DOMAIN_ID 44 of one job never meets
+# another job, and pull requests no longer wait for each other. Pull requests from forks use the same runners.
+# A new push to a pull request cancels the older run of that pull request, so superseded heads do not use the minutes
+# of GitHub-hosted runners (they are billed while the repository is private). Each push run gets its own group (run_id),
+# so pushes to develop/main are never cancelled or replaced by a later push.
 concurrency:
   group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-run-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-env:
-  SELF_HOSTED: ${{ github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository }}
 
 jobs:
   no-nav2-dependency:
@@ -43,24 +39,22 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-14]
-    # The job name stays "build-test (ubuntu-latest)" (a required check) whichever runner it lands on.
-    runs-on: ${{ (matrix.os == 'ubuntu-latest' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","tsukuchalle-pixi"]') || matrix.os }}
-    # 15 min was hit on a loaded self-hosted runner (2026-11-10: pixi run test cancelled at 15:00 on PR #80).
+    # The job name stays "build-test (ubuntu-latest)" (a required check): AGENTS.md reads it for the automatic merge.
+    # The ubuntu leg runs on ubuntu-24.04, not on the image that "ubuntu-latest" points to: on ubuntu-latest (26.04, glibc 2.43,
+    # checked 2026-12-02) LocalizerGyro.*IsIdentical failed because the golden recording of lightnav_localization
+    # (test/data/README.md) is bit exact and the pixi environment uses the libm of the machine; 24.04 (glibc 2.39) is what
+    # the self-hosted runner ran, where the test passed. Temporary: the golden recording is tracked in Issue #130 (if GitHub
+    # retires the 24.04 image this job fails or waits for a runner). docker stays on ubuntu-latest on purpose: its toolchain
+    # comes from the base image of docker/Dockerfile, not from the runner.
+    runs-on: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-24.04' || matrix.os }}
+    # Measured on a GitHub-hosted runner (2026-12-02): about 15 minutes with a cold cache.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: prefix-dev/setup-pixi@v0.8.1
         with:
           locked: true
-          # On the self-hosted runner the package cache of rattler stays on the disk; the GitHub cache is only a download.
-          cache: ${{ !(matrix.os == 'ubuntu-latest' && env.SELF_HOSTED == 'true') }}
-          # Self-hosted runners share ~/.pixi between jobs: setup-pixi then fails with "Destination file path
-          # ~/.pixi/bin/pixi already exists", or a cleanup deletes the binary under another job (2026-11-09). Each job
-          # downloads pixi into its own temporary directory instead (runner.temp is emptied per job; GitHub-hosted VMs
-          # are discarded). post-cleanup is off: it would also delete ~/.rattler and ~/.cache/rattler, the package cache
-          # that every self-hosted job shares and may be reading at that moment.
-          pixi-bin-path: ${{ runner.temp }}/pixi/bin/pixi
-          post-cleanup: false
+          cache: true
       - run: pixi run lint
       - run: pixi run test
       # `pixi run test` stops before `colcon test-result` on failure, so print which tests failed.
@@ -71,15 +65,16 @@ jobs:
   # apt environment of the robot (docker/Dockerfile). The pixi jobs above stay the reference for development.
   docker:
     needs: no-nav2-dependency
-    runs-on: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","tsukuchalle-docker"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
+    # Measured on a GitHub-hosted runner (2026-12-02): about 18 minutes with a cold cache.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      # Self-hosted: the docker driver of the local dockerd (containerd image store) keeps every layer between runs and
-      # loads the images without an export, so the GitHub cache is not used there (the docker driver cannot export it).
+      # The docker-container driver is what exports the layer cache to the GitHub Actions cache (type=gha).
+      # A GitHub-hosted VM is discarded after the job, so nothing is kept between runs without this cache.
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
-          driver: ${{ env.SELF_HOSTED == 'true' && 'docker' || 'docker-container' }}
+          driver: docker-container
       # mode=min: only the apt layer is reused; every layer after `COPY src` changes with each commit.
       - name: Build the test image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -89,8 +84,8 @@ jobs:
           target: test
           load: true
           tags: lightnav:test
-          cache-from: ${{ env.SELF_HOSTED != 'true' && 'type=gha,scope=lightnav-test' || '' }}
-          cache-to: ${{ env.SELF_HOSTED != 'true' && 'type=gha,mode=min,scope=lightnav-test' || '' }}
+          cache-from: type=gha,scope=lightnav-test
+          cache-to: type=gha,mode=min,scope=lightnav-test
       - name: Build the runtime image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -98,8 +93,8 @@ jobs:
           file: docker/Dockerfile
           load: true
           tags: lightnav:runtime
-          cache-from: ${{ env.SELF_HOSTED != 'true' && 'type=gha,scope=lightnav-runtime' || '' }}
-          cache-to: ${{ env.SELF_HOSTED != 'true' && 'type=gha,mode=min,scope=lightnav-runtime' || '' }}
+          cache-from: type=gha,scope=lightnav-runtime
+          cache-to: type=gha,mode=min,scope=lightnav-runtime
       # The ROS_HOME of the image (/tmp/ros_home) hides the rosdep cache of the base image, so remove it for this command only
       # (an empty ROS_HOME does not work: rosdep then reports it is not initialized).
       # rviz2 is a GUI dependency of lightnav_sim and is not in the image.
@@ -142,7 +137,9 @@ jobs:
           jq -e '.services.nav.user == "1000:1000" and .services.localization.user == "1000:1000"' "$RUNNER_TEMP/compose-example.json"
           jq -e '.services.localization | .stop_signal == "SIGINT" and .stop_grace_period == "1m0s" and (has("tty") | not) and (has("stdin_open") | not)' "$RUNNER_TEMP/compose-example.json"
           jq -e '.services.localization.command | index("mode:=localization") != null and index("map_file:=/data/map/map.pcd") != null' "$RUNNER_TEMP/compose-example.json"
-          jq -e '.services.localization.volumes | map(.target) | sort == ["/config/localization_indoor.yaml", "/config/robot.yaml", "/data"]' "$RUNNER_TEMP/compose-example.json"
+          jq -e '.services.localization.volumes | map(.target) | sort == ["/config", "/config/localization_indoor.yaml", "/config/robot.yaml", "/data"]' "$RUNNER_TEMP/compose-example.json"
+          # The whole config directory is mounted read-only, so the site overlay config/robot.local.yaml (not in the repository, written on the robot PC) is visible at /config/robot.local.yaml when it exists.
+          jq -e '[.services.nav, .services.localization] | all(.volumes | map(select(.target == "/config")) | length == 1 and .[0].read_only == true and (.[0].source | endswith("/config")))' "$RUNNER_TEMP/compose-example.json"
           # params_file defaults to robot.yaml; LIGHTNAV_LOCALIZATION_PARAMS selects a file that is mounted (indoors: no GNSS, Issue #43 section 12).
           jq -e '.services.localization.command | index("params_file:=/config/robot.yaml") != null' "$RUNNER_TEMP/compose-example.json"
           env -u TSUKUCHALLE_UID -u TSUKUCHALLE_GID LIGHTNAV_LOCALIZATION_PARAMS=/config/localization_indoor.yaml \

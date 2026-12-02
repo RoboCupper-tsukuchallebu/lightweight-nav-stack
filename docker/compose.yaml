@@ -18,6 +18,12 @@
 # Stop: `docker compose stop localization`. `stop_signal: SIGINT` makes `ros2 launch` shut the node down, which saves a map still being
 #       recorded (without SIGINT, SIGTERM kills the node without saving). Do NOT add `tty` or `stdin_open`: launch then sends no SIGINT to the node.
 #       sigterm_timeout 45 s + sigkill_timeout 10 s must stay below stop_grace_period 60 s.
+#
+# Site tuning: ./config/robot.local.yaml (container path /config/robot.local.yaml) is read after robot.yaml by `nav` and `localization`
+# when it exists (docker/README.md). tsukuchalle_viewer writes it on the host; the containers only read it. It is not in the repository
+# and scripts/deploy.sh never sends, deletes or compares it. The whole ./config directory is mounted read-only (in addition to the
+# files below) because a bind mount of a single file that does not exist yet would make Docker create a directory in its place, and
+# a single-file mount keeps pointing at the old inode when the file is replaced by writing a new one and renaming it.
 x-ros-common: &ros-common
   image: lightnav:latest
   network_mode: host
@@ -40,6 +46,7 @@ services:
       - robot.launch.py
       - safety_gate:=${LIGHTNAV_SAFETY_GATE:-true}
     volumes:
+      - ./config:/config:ro
       - ./config/robot.yaml:/config/robot.yaml:ro
       - ./data:/data
 
@@ -59,6 +66,7 @@ services:
       - sigterm_timeout:=45
       - sigkill_timeout:=10
     volumes:
+      - ./config:/config:ro
       - ./config/robot.yaml:/config/robot.yaml:ro
       - ./config/localization_indoor.yaml:/config/localization_indoor.yaml:ro
       - ./data:/data

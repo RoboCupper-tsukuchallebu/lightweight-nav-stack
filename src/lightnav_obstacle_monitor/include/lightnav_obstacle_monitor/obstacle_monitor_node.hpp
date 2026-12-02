@@ -62,6 +62,7 @@ private:
   void reportMemoryReset();
   void handleClearMemory(std_srvs::srv::Trigger::Response & response);
   std::optional<BodyBox> readBodyBox() const;
+  void reportOptionalScanAvailability(const std::vector<std::string> & staleSources);
   void releaseActiveResources();
 
   rcl_interfaces::msg::SetParametersResult validateParameters(
@@ -82,6 +83,8 @@ private:
   std::optional<SteadyClock::time_point> poseUpdate_, memoryReset_;
   std::string pointsTopic_;
   std::string scanTopic_;
+  bool isScanRequired_ = true;
+  bool hasReportedScanUnavailable_ = false;
   double pointsTimeoutSeconds_ = 0.5;
   double scanTimeoutSeconds_ = 0.5;
   double tfTimeoutSeconds_ = 0.1;
