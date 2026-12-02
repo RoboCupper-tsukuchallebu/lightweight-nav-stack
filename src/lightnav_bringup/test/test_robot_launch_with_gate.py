@@ -4,6 +4,7 @@ launch_testing runs the unittest.TestCase classes of this module while the launc
 is not run), so the checks must be in a TestCase. The sibling test_robot_launch_without_gate.py covers safety_gate:=false.
 """
 
+import time
 import unittest
 from pathlib import Path
 
@@ -14,7 +15,7 @@ from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import IncludeLaunchDescription
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from lifecycle_msgs.msg import State
+from lifecycle_msgs.msg import State, Transition
 from lightnav_bringup.lifecycle_supervisor import RclpyLifecycleNodeDriver
 from rclpy.node import Node
 
@@ -31,6 +32,7 @@ LIFECYCLE_NODE_NAMES = (
 SUPERVISOR_PROCESS_NAME = "lifecycle_supervisor"
 SUPERVISOR_TIMEOUT_SECONDS = 90.0
 SERVICE_TIMEOUT_SECONDS = 2.0
+STAY_INACTIVE_OBSERVATION_SECONDS = 3.0
 
 
 @pytest.mark.launch_test
@@ -67,3 +69,16 @@ class TestRobotLaunchWithGate(unittest.TestCase):
                 self.assertEqual(driver.read_state_id(), State.PRIMARY_STATE_ACTIVE, f"{node_name} is not active")
             finally:
                 driver.destroy()
+
+    # unittest runs the methods in alphabetical order: "every_node" above runs before this one deactivates the gate.
+    def test_gate_stopped_after_startup_stays_inactive(self, proc_info):
+        # `ros2 lifecycle set /safety_gate_node deactivate` is the stop procedure of the robot (CLAUDE.md). Nothing in the
+        # launch may activate the gate again once the supervisor has finished (the old OnStateTransition handler did).
+        proc_info.assertWaitForShutdown(process=SUPERVISOR_PROCESS_NAME, timeout=SUPERVISOR_TIMEOUT_SECONDS)
+        driver = RclpyLifecycleNodeDriver(self.helper_node, "safety_gate_node", SERVICE_TIMEOUT_SECONDS)
+        try:
+            self.assertTrue(driver.request_transition(Transition.TRANSITION_DEACTIVATE))
+            time.sleep(STAY_INACTIVE_OBSERVATION_SECONDS)
+            self.assertEqual(driver.read_state_id(), State.PRIMARY_STATE_INACTIVE)
+        finally:
+            driver.destroy()

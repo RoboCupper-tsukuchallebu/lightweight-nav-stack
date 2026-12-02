@@ -34,6 +34,7 @@ FAST_POLICY = BringUpPolicy(max_attempts=40, retry_interval_seconds=0.1)
 SERVICE_TIMEOUT_SECONDS = 0.5
 LATE_START_DELAY_SECONDS = 1.0
 CONFIGURE_WAIT_SECONDS = 20.0
+STAY_INACTIVE_OBSERVATION_SECONDS = 3.0
 
 
 class ConfigurableLifecycleNode(LifecycleNode):
@@ -116,6 +117,20 @@ def test_node_left_inactive_is_activated(background_nodes, supervisor_node):
     # Assert
     assert exit_code_for(results) == 0
     assert driver.read_state_id() == State.PRIMARY_STATE_ACTIVE
+
+
+def test_node_deactivated_after_the_supervisor_finished_stays_inactive(background_nodes, supervisor_node):
+    # The stop procedure of the robot (`ros2 lifecycle set /safety_gate_node deactivate`) must not be undone: the
+    # supervisor runs once and does not watch. The old OnStateTransition handler activated again on every `inactive`.
+    background_nodes.add(ConfigurableLifecycleNode(FIRST_NODE_NAME))
+    driver = make_driver(supervisor_node, FIRST_NODE_NAME)
+    results = bring_up_nodes({FIRST_NODE_NAME: driver}, FAST_POLICY, logging.getLogger("test_supervisor"))
+    assert exit_code_for(results) == 0
+
+    assert driver.request_transition(Transition.TRANSITION_DEACTIVATE)
+    time.sleep(STAY_INACTIVE_OBSERVATION_SECONDS)
+
+    assert driver.read_state_id() == State.PRIMARY_STATE_INACTIVE
 
 
 def test_unconfigured_nodes_become_active(background_nodes, supervisor_node):

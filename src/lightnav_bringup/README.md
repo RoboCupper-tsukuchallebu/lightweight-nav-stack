@@ -38,6 +38,8 @@ launch の `OnStateTransition`（`transition_event` を待って activate を送
 4. `max_attempts` 回で active にならなければ、そのノードを失敗として記録し、残りのノードの処理を続ける。1 つのノードの失敗で他を止めない（`safety_gate_node` は前のノードが失敗しても処理される）。
 5. 全部が終わったら終了する（ノード自体は動き続ける）。
 
+**起動役は 1 回で終わり、その後は見張らない。** 以前の launch は `inactive` に入るたびに activate を送り直していたので、`ros2 lifecycle set /safety_gate_node deactivate` で止めた gate が active に戻りうる状態だった。今は起動役が終わった後に deactivate したノード（gate）は `inactive` のまま残る（安全側の挙動変更）。止めた後に動かすには、手で `activate` を送るか `nav` を再起動する。
+
 | パラメータ | 既定 | 意味 |
 |---|---|---|
 | `node_names` | （必須） | 処理する順のノード名（ルート名前空間） |
@@ -62,8 +64,8 @@ launch の `OnStateTransition`（`transition_event` を待って activate を送
 `test/` に次を置く（`pixi run test` / CI の `docker` ジョブで走る）。
 
 - `test_lifecycle_bringup.py`: 状態機械の模擬ノードで、各状態からの遷移・リトライ・上限・順序・終了コードを確かめる（ROS 不要）。
-- `test_lifecycle_supervisor.py`: プロセス内の本物の rclpy lifecycle ノードで確かめる。他の誰かが configure して `inactive` のまま残ったノードを active にする試験が、Issue #82 の回帰試験。遅れて起動するノードを待つ試験と、`run_supervisor` の終了コードの試験もある。
+- `test_lifecycle_supervisor.py`: プロセス内の本物の rclpy lifecycle ノードで確かめる。他の誰かが configure して `inactive` のまま残ったノードを active にする試験が、Issue #82 の回帰試験。遅れて起動するノードを待つ試験、起動役が終わった後に deactivate したノードが `inactive` のまま残る試験と、`run_supervisor` の終了コードの試験もある。
 - `test_robot_launch_structure.py`: `robot.launch.py` が `OnStateTransition` などのイベントハンドラーを登録せず、起動役が 1 つ付き、`safety_gate_node` が最後になることを確かめる。
-- `test_robot_launch_with_gate.py`: `safety_gate:=true`（既定）で 6 ノードが active になり、起動役が終了コード 0 で終わることを launch_testing で確かめる。
+- `test_robot_launch_with_gate.py`: `safety_gate:=true`（既定）で 6 ノードが active になり、起動役が終了コード 0 で終わること、その後 deactivate した gate が `inactive` のまま残ることを launch_testing で確かめる。
 - `test_robot_launch_without_gate.py`: `safety_gate:=false` で `safety_gate_node` が起動せず `/cmd_vel` の publisher が無いことを launch_testing で確かめる。`docker/config/robot.yaml` を読む。
 - `test_robot_config_frames.py`: `docker/config/robot.yaml` の frame の整合。

@@ -32,6 +32,8 @@ After the start, in `docker compose logs nav`:
   supervisor dies with exit code 1. The other nodes keep running, and the launch is not stopped. Check the node with
   `docker compose exec nav bash -lc 'ros2 lifecycle get /<node>'`; finish it by hand with `ros2 lifecycle set /<node> configure`
   and `activate`, or restart `nav`.
+- The supervisor runs once and does not watch: a node stopped afterwards (`ros2 lifecycle set /safety_gate_node deactivate`) stays
+  `inactive` until someone activates it or `nav` restarts (the old launch activated it again).
 - `safety_gate_node` is activated even when a node before it failed (it then sends Twist 0 because its inputs are stale), so
   do not read "the gate is active" as "the stack is up": look for the `all N nodes are active` line.
 
