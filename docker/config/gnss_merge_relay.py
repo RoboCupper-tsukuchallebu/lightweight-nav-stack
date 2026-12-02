@@ -1,13 +1,17 @@
 """Publishes one GNSS topic for lightnav: the RTK solution while it is Float/Fix, the receiver's single-point fix otherwise.
 
-A switch between the two sources makes the position jump by several metres, and the map then turns to follow it.
-So at a switch the jump is spread out: the output keeps the offset (previous output minus the new source) and lets it
-shrink linearly to zero over BLEND_SECONDS. While blending, the fix is published with status 0 (single point), so lightnav
-weighs it like a single-point fix (sigma 2 m) instead of RTK.
+lightnav (robot.yaml: gps_topic /gnss/merged, user decision 2026-11-30) listens to this topic only.
+
+A switch between the two sources can make the position jump by several metres. With blend_seconds > 0 the jump is spread
+out: the output keeps the offset (previous output minus the new source) and lets it shrink linearly to zero over
+blend_seconds. While blending, the fix is published with status 0 (single point), so lightnav weighs it like a
+single-point fix (gps_std_m_by_status[0], 15.0 m in robot.yaml) instead of RTK.
 
 /rtk/fix_all with status >= 1 (Float = 1, Fix = 2) counts as RTK. /fix_all (single point, status 0) is used only when no
 Float/Fix arrived within FALLBACK_AFTER_S of its header stamp. Header stamps decide, so it works under bag replay.
-Output: /gnss/merged (sensor_msgs/NavSatFix). Parameter blend_seconds (0 = no blending, as the first version).
+Output: /gnss/merged (sensor_msgs/NavSatFix).
+Parameter blend_seconds: the default is 60.0, but docker/compose.yaml passes 0.0 (no blending: the switch is a plain
+switch, and the output keeps the status of the source). 0 is what ran on 2026-11-30.
 """
 import copy
 

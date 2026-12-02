@@ -15,6 +15,8 @@
 #       LIGHTNAV_LOCALIZATION_MODE=mapping docker compose up -d localization
 # Indoors without GNSS: set LIGHTNAV_LOCALIZATION_PARAMS=/config/localization_indoor.yaml in .env (default /config/robot.yaml, see docker/README.md).
 # Outdoors without GNSS (outdoor tuning kept): LIGHTNAV_LOCALIZATION_PARAMS=/config/localization_outdoor_nognss.yaml.
+# `up localization` also starts `gnss_merge` (publishes /gnss/merged, the gps_topic of robot.yaml; no /cmd_vel). Stop it with
+#       `docker compose stop gnss_merge` when it is not needed.
 # Change mode: `docker compose stop localization`, then start it again with the new mode (the mode is read at `up`).
 # Stop: `docker compose stop localization`. `stop_signal: SIGINT` makes `ros2 launch` shut the node down, which saves a map still being
 #       recorded (without SIGINT, SIGTERM kills the node without saving). Do NOT add `tty` or `stdin_open`: launch then sends no SIGINT to the node.
@@ -64,6 +66,10 @@ services:
       - ./config/localization_indoor.yaml:/config/localization_indoor.yaml:ro
       - ./config/localization_outdoor_nognss.yaml:/config/localization_outdoor_nognss.yaml:ro
       - ./data:/data
+    # The default gps_topic of robot.yaml (/gnss/merged) is published only by gnss_merge. `up localization` starts it too;
+    # without it there is no GNSS and mapping cannot decide its origin (it waits). Stopping localization leaves gnss_merge running.
+    depends_on:
+      - gnss_merge
 
   # /gnss/merged for robot.yaml gps_topic (user decision 2026-11-30): RTK (/rtk/fix_all, Float/Fix) while it arrives,
   # the receiver's single point (/fix_all) when no Float/Fix came for 3 s. Publishes no /cmd_vel; it may run always.

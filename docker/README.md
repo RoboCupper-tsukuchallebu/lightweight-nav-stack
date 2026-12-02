@@ -23,15 +23,20 @@ processes outside containers too, and do not start ROS during cleanup.
 
 - GNSS: `gps_topic: /gnss/merged`, which the `gnss_merge` service publishes from `config/gnss_merge_relay.py`: RTK
   (`/rtk/fix_all`, Float/Fix) while it arrives, the receiver's single point (`/fix_all`) when no Float/Fix came for 3 s.
-  Start it once with `docker compose up -d gnss_merge` (`restart: unless-stopped`; it publishes no `/cmd_vel`).
+  `docker compose up -d localization` starts it too (`depends_on`); alone: `docker compose up -d gnss_merge`
+  (`restart: unless-stopped`; it publishes no `/cmd_vel`). Without it nothing publishes `/gnss/merged`: there is no
+  GNSS, and mapping waits for an origin.
   Weights `gps_std_m_by_status: [15.0, 1.0, 0.3]` (single very weak), GNSS height ignored.
 - Obstacle memory: `memory_frame: map`, `memory_max_age_s: 5`, `blind_radius_m: 0`, `memory_max_range_m: 0.1`.
   The last one turns the memory practically off: cells in the blind spot (about 1.1 m around the body) were never
   cleared and the robot spun in place (STUCK).
-- `config/localization_outdoor_nognss.yaml` is `robot.yaml` without GNSS, for localizing on a map whose GNSS fit is
-  poor: `LIGHTNAV_LOCALIZATION_PARAMS=/config/localization_outdoor_nognss.yaml docker compose up -d localization`, then
+- `config/localization_outdoor_nognss.yaml` is the `localization_node` section of `robot.yaml` of 2026-11-30 without
+  GNSS, for localizing on a map whose GNSS fit is poor:
+  `LIGHTNAV_LOCALIZATION_PARAMS=/config/localization_outdoor_nognss.yaml docker compose up -d localization`, then
   `set_initial_pose` with x, y, **z** and yaw of the start pose on the map (with z 0 the yaw match found no inliers).
-  Keep its values in step with `robot.yaml`.
+  It is not exactly `robot.yaml` minus GNSS: it has `gps_gate_mahalanobis: 10.0` and lacks
+  `wheel_yaw_slip_threshold_rad` (as it ran on X13); `test_localization_outdoor_nognss_params.py` pins the differences.
+  Change a value of `robot.yaml` in both files. `deploy.sh` compares only `config/robot.yaml` of the robot.
 
 ## Indoors, without GNSS (Issue #43 section 12)
 
