@@ -7,3 +7,6 @@ __pycache__/
 .ruff_cache/
 docker/.env
 docker/data/
+# Site tuning of the robot PC, written by tsukuchalle_viewer (docker/README.md); never part of the repository
+robot.local.yaml
+robot.local.yaml.bak-*
