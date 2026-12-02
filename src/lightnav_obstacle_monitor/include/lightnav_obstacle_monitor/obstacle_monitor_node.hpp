@@ -15,6 +15,7 @@
 #include <rclcpp_lifecycle/lifecycle_node.hpp>
 #include <sensor_msgs/msg/laser_scan.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
+#include <std_srvs/srv/trigger.hpp>
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
 
@@ -57,6 +58,10 @@ private:
   bool updateMemory(const ObstacleGrid & grid, const Eigen::Isometry3d & baseFromSensor,
     const builtin_interfaces::msg::Time & stamp, bool & memoryTfStale);
   void publishResult(SteadyClock::time_point frameStart, bool shouldUpdateHysteresis);
+  // Reports obstacle_memory_reset for memory_reset_report_s and drops the per-sensor cells.
+  void reportMemoryReset();
+  void handleClearMemory(std_srvs::srv::Trigger::Response & response);
+  std::optional<BodyBox> readBodyBox() const;
   void reportOptionalScanAvailability(const std::vector<std::string> & staleSources);
   void releaseActiveResources();
 
@@ -72,7 +77,7 @@ private:
   GridGeometry geometry_{};
   std::string baseFrame_;
   std::string memoryFrame_;
-  double blindRadiusMeters_, memoryMaxAgeSeconds_, jumpDistanceMeters_, jumpAngleRadians_, memoryMaxRangeMeters_, tfMaxAgeSeconds_, memoryResetReportSeconds_;
+  double blindRadiusMeters_, memoryMaxAgeSeconds_, memoryUnobservedMaxAgeSeconds_, jumpDistanceMeters_, jumpAngleRadians_, memoryMaxRangeMeters_, tfMaxAgeSeconds_, memoryResetReportSeconds_;
   std::optional<ObstacleMemory> memory_;
   std::optional<Eigen::Isometry3d> worldFromBase_;
   std::optional<SteadyClock::time_point> poseUpdate_, memoryReset_;
@@ -99,6 +104,7 @@ private:
     statusPublisher_;
   rclcpp_lifecycle::LifecyclePublisher<nav_msgs::msg::OccupancyGrid>::SharedPtr gridPublisher_;
   rclcpp::TimerBase::SharedPtr watchdogTimer_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr clearMemoryService_;
 };
 
 }  // namespace lightnav
