@@ -54,7 +54,7 @@ The nearest point is searched forward from the previous index within `search_win
 - A single right-angle corner (about 1.57 rad) is not skipped. A turn sharper than the limit, such as a U-turn, is skipped until the vehicle has rotated toward the new direction; the existing in-place rotation does that.
 - When a path starts behind the vehicle (just after a replan), `closest_index` stays 0 and the vehicle rotates in place; once it faces the path the points become candidates again.
 - A duplicated waypoint takes the direction of the next real segment. A path without any real segment is not filtered.
-- Any value above pi (for example 3.15) disables the filter and restores the previous behavior. This is the default of the code from Issue #113 (user decision S2=a on 2026-12-02, which changes the behavior of outdoor runs too); a course that needs the previous behavior can set 3.15 in its YAML.
+- The filter is enabled by default (2.0 rad; user decision S2=a of Issue #113), so it also affects outdoor runs. Any value above pi (for example 3.15) disables it and restores the previous behavior; a course that needs that sets 3.15 in its YAML.
 - While the vehicle faces away from the path direction (for example after an avoidance detour that leaves it heading opposite to the path), `closest_index`, `remaining_distance_m` and `path_deviation_m` hold the value of the last accepted point until the heading comes back within the limit.
 
 ### Avoidance arc visualization
