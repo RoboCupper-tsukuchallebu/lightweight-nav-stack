@@ -669,6 +669,8 @@ TEST(MapBuilder, SavedKeyframesPairWithTheTrajectoryByStampAfterAWindowRestart) 
     EXPECT_EQ(match.trajectory[position].node_index, keyframes[position].node_index);
     if (rows[position].node_index != keyframes[position].node_index) ++keyframes_numbered_differently_by_row;
   }
+  // The restart really happened: the node index skips a number, so the row numbers drift from it.
+  EXPECT_GT(keyframes_numbered_differently_by_row, 0);
   std::printf("[ KEYFRAMES ] keyframes=%zu rows=%zu last_node_index=%d numbered_differently_by_row=%d\n",
               keyframes.size(), rows.size(), keyframes.back().node_index, keyframes_numbered_differently_by_row);
   std::error_code error;

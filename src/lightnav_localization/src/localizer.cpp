@@ -859,6 +859,7 @@ bool Localizer::save_map(const MapOutputParameters& parameters, MapOutputResult&
   output_parameters.has_gps_origin = self.gps_origin.has_value();
   if (self.gps_origin) output_parameters.gps_origin = *self.gps_origin;
   std::string stage_report;
+  std::vector<std::string> warnings;  // of every stage (write_map_outputs reports them per call)
   std::vector<LoopClosure> closures;
   std::string closure_report;
   const auto write_stage = [&](const char* stage_name, MapSaveStage stage, const std::vector<BatchPose>& poses) {
@@ -871,6 +872,7 @@ bool Localizer::save_map(const MapOutputParameters& parameters, MapOutputResult&
             : std::nullopt;
     result = write_map_outputs(output_parameters, self.mapping_keyframes,
                                make_trajectory(self.mapping_keyframes, poses));
+    warnings.insert(warnings.end(), result.warnings.begin(), result.warnings.end());
     // The keyframe clouds do not depend on the poses: the first stage has written them.
     output_parameters.should_keep_existing_keyframe_clouds = parameters.should_write_keyframe_clouds;
     output_parameters.should_write_keyframe_clouds = false;
@@ -920,6 +922,7 @@ bool Localizer::save_map(const MapOutputParameters& parameters, MapOutputResult&
   result.loop_closure_count = closures.size();
   result.loop_closure_report = closure_report;
   result.stage_report = stage_report;
+  result.warnings = warnings;
   result.save_duration_s = elapsed_ms(start) / kMillisecondsPerSecond;
   return true;
 }

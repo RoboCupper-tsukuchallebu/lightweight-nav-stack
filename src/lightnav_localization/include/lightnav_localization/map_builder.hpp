@@ -40,13 +40,15 @@ struct MapOutputParameters {
   std::string created;  // ISO-8601 UTC, e.g. 2026-01-02T03:04:05Z
   // Also writes keyframes.bin (every keyframe cloud in its base frame). Large: about 84 MB per 37 min
   // (1900 keyframes, 7 million points; measured on a Mac with the 2026-11-25 drive).
-  // Written like the other outputs (under kTemporarySuffix, then renamed), so a failure leaves the
-  // previous keyframes.bin as it was. When false, an existing keyframes.bin is deleted after the new map is in
-  // place (it belongs to an older map): unless should_keep_existing_keyframe_clouds is set.
+  // Written after the three map files are in place, under kTemporarySuffix and then renamed. If that write fails,
+  // the map stays, keyframes.bin is left out and result.warnings says why (the old keyframes.bin is renamed
+  // to keyframes.bin + kStaleSuffix, as below). When false, an existing keyframes.bin (it belongs to an older map)
+  // is renamed to keyframes.bin + kStaleSuffix after the new map is in place, replacing an older one, unless
+  // should_keep_existing_keyframe_clouds is set.
   bool should_write_keyframe_clouds = false;
   // Set by a caller that writes the same map several times (Localizer::save_map stages): the keyframes.bin
   // already in the directory was written by this save, so a later write with should_write_keyframe_clouds
-  // false must not delete it.
+  // false must not move it aside.
   bool should_keep_existing_keyframe_clouds = false;
   // Localizer::save_map only: runs the loop closing between the optimized and the final stage. The caller
   // decides (the node passes true only for ~/save_map), so the stop-time save never closes loops.
@@ -62,6 +64,9 @@ struct MapOutputResult {
   std::string loop_closure_report;  // one line per detection round; empty when detection is off
   std::string stage_report;  // when each stage of Localizer::save_map() reached the disk
   double save_duration_s = 0.0;  // Localizer::save_map(): the whole save
+  // Things that went wrong after the map was in place (keyframes.bin not written, an old one not moved aside).
+  // The save succeeded; the caller logs them.
+  std::vector<std::string> warnings;
 };
 
 // Transforms every keyframe cloud by its trajectory pose, concatenates them and voxel-downsamples
@@ -117,12 +122,16 @@ std::string describe_trajectory_mismatch(const TrajectoryMatch& match);
 
 // Appended to each output name while it is being written.
 constexpr const char* kTemporarySuffix = ".tmp";
+// Appended to an old keyframes.bin that does not belong to the map just saved.
+constexpr const char* kStaleSuffix = ".stale";
 
-// Creates `map_output_dir` if needed and writes map.pcd (binary, x y z), map.yaml and
-// trajectory.csv, and keyframes.bin when should_write_keyframe_clouds is set. Each file is written under its
-// name + kTemporarySuffix, then renamed in the order map.pcd, trajectory.csv, keyframes.bin, map.yaml. If
-// writing fails, the previous files are left untouched. Without should_write_keyframe_clouds, an existing
-// keyframes.bin is deleted after the renames (see MapOutputParameters). Throws std::runtime_error on failure.
+// Creates `map_output_dir` if needed and writes map.pcd (binary, x y z), trajectory.csv and map.yaml. Each is
+// written under its name + kTemporarySuffix, then renamed in the order map.pcd, trajectory.csv, map.yaml. If a
+// write or a rename fails, the temporary files are removed and std::runtime_error is thrown; a failed write
+// leaves the previous files as they were (a failed rename in the middle can leave a mix of new and old files;
+// the guarantee is for a process that dies, not for a power loss: nothing is fsync-ed). After that,
+// keyframes.bin is written (should_write_keyframe_clouds) or an old one is set aside; neither fails the save
+// (MapOutputResult::warnings). Throws std::runtime_error on failure of the map files.
 MapOutputResult write_map_outputs(const MapOutputParameters& parameters,
                                   const std::vector<KeyframeCloud>& keyframes,
                                   const std::vector<TrajectoryPoint>& trajectory);

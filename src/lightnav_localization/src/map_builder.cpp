@@ -33,11 +33,11 @@ std::string join_path(const std::string& directory, const std::string& name) {
   return (std::filesystem::path(directory) / name).string();
 }
 
-// The outputs in the order they are renamed into place: map.yaml (the origin that makes the map usable)
-// comes last, so a new map.pcd is never paired with an old map.yaml by a half-done save. keyframes.bin is
-// optional: it is renamed only when it was written.
+// The map outputs in the order they are renamed into place: map.yaml (the origin that makes the map usable)
+// comes last, so an old map.pcd is never paired with a new map.yaml by a half-done save (a new map.pcd next
+// to an old map.yaml is possible: nothing checks map.yaml against the other files yet).
 constexpr const char* kKeyframeCloudsName = "keyframes.bin";
-constexpr const char* kOutputNames[] = {"map.pcd", "trajectory.csv", kKeyframeCloudsName, "map.yaml"};
+constexpr const char* kOutputNames[] = {"map.pcd", "trajectory.csv", "map.yaml"};
 
 std::string temporary_name(const std::string& name) { return name + kTemporarySuffix; }
 
@@ -48,9 +48,8 @@ void remove_temporary_outputs(const std::string& directory) {
   }
 }
 
-void rename_outputs_into_place(const std::string& directory, bool has_keyframe_clouds) {
+void rename_outputs_into_place(const std::string& directory) {
   for (const char* name : kOutputNames) {
-    if (!has_keyframe_clouds && std::string(name) == kKeyframeCloudsName) continue;
     std::error_code rename_error;
     std::filesystem::rename(join_path(directory, temporary_name(name)),
                             join_path(directory, name), rename_error);
@@ -60,14 +59,48 @@ void rename_outputs_into_place(const std::string& directory, bool has_keyframe_c
   }
 }
 
-// A keyframes.bin left from an older save must not stay next to the new trajectory.csv.
-void remove_stale_keyframe_clouds(const std::string& directory) {
-  std::error_code remove_error;
-  std::filesystem::remove(join_path(directory, kKeyframeCloudsName), remove_error);
-  if (remove_error) {
-    throw std::runtime_error(std::string("cannot remove the old ") + kKeyframeCloudsName + ": " +
-                             remove_error.message());
+// A keyframes.bin killed in the middle of its write leaves up to 84 MB under the temporary name, and a save
+// that does not write keyframes.bin would never overwrite it. Only a regular file is removed.
+void remove_leftover_keyframe_clouds_temporary(const std::string& directory) {
+  const std::string path = join_path(directory, temporary_name(kKeyframeCloudsName));
+  std::error_code ignored;
+  if (std::filesystem::is_regular_file(path, ignored)) std::filesystem::remove(path, ignored);
+}
+
+// A keyframes.bin of an older save does not belong to the new trajectory.csv. It is kept under another name
+// (replacing an older .stale), never deleted: it can be a real drive. A failure is a warning only: the new
+// map is already in place.
+void set_aside_old_keyframe_clouds(const std::string& directory, std::vector<std::string>& warnings) {
+  const std::string path = join_path(directory, kKeyframeCloudsName);
+  std::error_code exists_error;
+  if (!std::filesystem::exists(path, exists_error)) return;
+  std::error_code rename_error;
+  std::filesystem::rename(path, path + kStaleSuffix, rename_error);
+  if (rename_error) {
+    warnings.push_back(std::string("cannot rename the old ") + kKeyframeCloudsName + " to " + kKeyframeCloudsName +
+                       kStaleSuffix + " (it does not match the new map): " + rename_error.message());
   }
+}
+
+// Written after the map files are in place, under the temporary name and then renamed. A failure drops
+// keyframes.bin only (the map stays) and is returned as a warning; the old keyframes.bin is set aside.
+void write_keyframe_clouds_after_map(const std::string& directory, const std::vector<KeyframeCloud>& keyframes,
+                                     std::vector<std::string>& warnings) {
+  const std::string temporary_path = join_path(directory, temporary_name(kKeyframeCloudsName));
+  std::string failure;
+  try {
+    write_keyframe_clouds(temporary_path, keyframes);
+    std::error_code rename_error;
+    std::filesystem::rename(temporary_path, join_path(directory, kKeyframeCloudsName), rename_error);
+    if (rename_error) failure = "cannot rename: " + rename_error.message();
+  } catch (const std::exception& exception) {
+    failure = exception.what();
+  }
+  if (failure.empty()) return;
+  std::error_code ignored;
+  std::filesystem::remove_all(temporary_path, ignored);
+  warnings.push_back(std::string(kKeyframeCloudsName) + " was not written (the map is saved): " + failure);
+  set_aside_old_keyframe_clouds(directory, warnings);
 }
 
 }  // namespace
@@ -254,7 +287,7 @@ TrajectoryMatch match_trajectory_to_keyframes(const std::vector<KeyframeCloud>& 
     if (!std::isfinite(stamp)) continue;
     const auto first_candidate = std::lower_bound(
         positions_by_stamp.begin(), positions_by_stamp.end(), stamp - stamp_tolerance_s,
-        [&keyframes](std::size_t position, double lower_bound) { return keyframes[position].stamp_sec < lower_bound; });
+        [&keyframes](std::size_t position, double earliest_stamp) { return keyframes[position].stamp_sec < earliest_stamp; });
     const auto is_within_tolerance = [&keyframes, stamp, stamp_tolerance_s](std::size_t position) {
       return std::abs(keyframes[position].stamp_sec - stamp) <= stamp_tolerance_s;
     };
@@ -337,20 +370,21 @@ MapOutputResult write_map_outputs(const MapOutputParameters& parameters,
   // Write every file under a temporary name first; any failure leaves the previous files as
   // they were. Directory-level rename is not used (it fails with ENOTEMPTY on a non-empty directory).
   const std::string& directory = parameters.map_output_dir;
+  remove_leftover_keyframe_clouds_temporary(directory);
   try {
     write_pcd(join_path(directory, temporary_name("map.pcd")), map_points, PcdEncoding::kBinary);
     write_trajectory_csv(join_path(directory, temporary_name("trajectory.csv")), trajectory);
-    if (parameters.should_write_keyframe_clouds) {
-      write_keyframe_clouds(join_path(directory, temporary_name(kKeyframeCloudsName)), keyframes);
-    }
     write_map_metadata(join_path(directory, temporary_name("map.yaml")), metadata);
-    rename_outputs_into_place(directory, parameters.should_write_keyframe_clouds);
-    if (!parameters.should_write_keyframe_clouds && !parameters.should_keep_existing_keyframe_clouds) {
-      remove_stale_keyframe_clouds(directory);
-    }
+    rename_outputs_into_place(directory);
   } catch (...) {
     remove_temporary_outputs(directory);
     throw;
+  }
+  // The map is final from here on: nothing below makes the save fail.
+  if (parameters.should_write_keyframe_clouds) {
+    write_keyframe_clouds_after_map(directory, keyframes, result.warnings);
+  } else if (!parameters.should_keep_existing_keyframe_clouds) {
+    set_aside_old_keyframe_clouds(directory, result.warnings);
   }
   return result;
 }

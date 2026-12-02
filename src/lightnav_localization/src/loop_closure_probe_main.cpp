@@ -102,7 +102,8 @@ int main(int argument_count, char** arguments) {
   }
   try {
     const std::vector<KeyframeCloud> keyframes = read_keyframe_clouds(directory + "/keyframes.bin");
-    // trajectory.csv has no node index column and leaves out the keyframes without a pose: pair by stamp.
+    // trajectory.csv has no node index column: pair its rows with the keyframes by stamp. Any keyframe without a
+    // row (or row without a keyframe) stops the probe with exit code 1.
     const TrajectoryMatch match = match_trajectory_to_keyframes(
         keyframes, read_trajectory_csv(directory + "/trajectory.csv"));
     if (!match.is_complete()) {

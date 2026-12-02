@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "lightnav_localization/map_builder.hpp"
+#include "lightnav_localization/map_metadata.hpp"
 
 using namespace lightnav_localization;
 
@@ -144,20 +145,69 @@ TEST(KeyframeClouds, NoTemporaryFileRemainsAfterASuccessfulSave) {
   std::filesystem::remove_all(directory);
 }
 
-// A save without keyframes.bin deletes the one of an older map: it would sit next to a trajectory.csv that
-// it no longer belongs to.
-TEST(KeyframeClouds, ASaveWithoutKeyframesDeletesAnOldKeyframesBin) {
-  const std::filesystem::path directory = unique_directory("delete_stale");
+// A save without keyframes.bin moves the one of an older map aside: it no longer belongs to trajectory.csv, but it
+// can be a real drive, so it is kept under another name.
+TEST(KeyframeClouds, ASaveWithoutKeyframesRenamesAnOldKeyframesBinToStale) {
+  const std::filesystem::path directory = unique_directory("set_aside");
   const std::vector<KeyframeCloud> keyframes = make_keyframes({0, 1, 2}, 10.0);
   write_map_outputs(make_output_parameters(directory, true), keyframes, make_trajectory_rows(keyframes));
-  ASSERT_TRUE(std::filesystem::exists(directory / "keyframes.bin"));
+  const std::string old_content = read_whole_file(directory / "keyframes.bin");
 
-  write_map_outputs(make_output_parameters(directory, false), keyframes, make_trajectory_rows(keyframes));
+  const MapOutputResult result =
+      write_map_outputs(make_output_parameters(directory, false), keyframes, make_trajectory_rows(keyframes));
 
   EXPECT_FALSE(std::filesystem::exists(directory / "keyframes.bin"));
+  EXPECT_EQ(old_content, read_whole_file(directory / (std::string("keyframes.bin") + kStaleSuffix)));
+  EXPECT_TRUE(result.warnings.empty());
   for (const char* name : {"map.pcd", "trajectory.csv", "map.yaml"}) {
     EXPECT_TRUE(std::filesystem::exists(directory / name)) << name;
   }
+  std::filesystem::remove_all(directory);
+}
+
+TEST(KeyframeClouds, AnOlderStaleFileIsReplaced) {
+  const std::filesystem::path directory = unique_directory("replace_stale");
+  const std::filesystem::path stale_path = directory / (std::string("keyframes.bin") + kStaleSuffix);
+  std::ofstream(stale_path, std::ios::binary) << "the oldest keyframes";
+  const std::vector<KeyframeCloud> keyframes = make_keyframes({0, 1, 2}, 10.0);
+  write_map_outputs(make_output_parameters(directory, true), keyframes, make_trajectory_rows(keyframes));
+  const std::string old_content = read_whole_file(directory / "keyframes.bin");
+
+  write_map_outputs(make_output_parameters(directory, false), keyframes, make_trajectory_rows(keyframes));
+
+  EXPECT_EQ(old_content, read_whole_file(stale_path));
+  std::filesystem::remove_all(directory);
+}
+
+// A save that finds no old keyframes.bin writes no .stale file either.
+TEST(KeyframeClouds, NothingIsSetAsideWhenThereIsNoOldKeyframesBin) {
+  const std::filesystem::path directory = unique_directory("nothing_to_set_aside");
+  const std::vector<KeyframeCloud> keyframes = make_keyframes({0, 1, 2}, 10.0);
+
+  const MapOutputResult result =
+      write_map_outputs(make_output_parameters(directory, false), keyframes, make_trajectory_rows(keyframes));
+
+  EXPECT_FALSE(std::filesystem::exists(directory / (std::string("keyframes.bin") + kStaleSuffix)));
+  EXPECT_TRUE(result.warnings.empty());
+  std::filesystem::remove_all(directory);
+}
+
+// A rename that fails (the .stale name is a non-empty directory) is a warning: the new map is in place.
+TEST(KeyframeClouds, AFailedSetAsideIsAWarningAndTheSaveSucceeds) {
+  const std::filesystem::path directory = unique_directory("set_aside_fails");
+  const std::vector<KeyframeCloud> first_keyframes = make_keyframes({0, 1, 2}, 10.0);
+  write_map_outputs(make_output_parameters(directory, true), first_keyframes, make_trajectory_rows(first_keyframes));
+  const std::filesystem::path blocker = directory / (std::string("keyframes.bin") + kStaleSuffix);
+  std::filesystem::create_directory(blocker);
+  std::ofstream(blocker / "occupied") << "x";
+  const std::vector<KeyframeCloud> second_keyframes = make_keyframes({0, 1, 2, 3, 4}, 20.0);
+
+  const MapOutputResult result = write_map_outputs(make_output_parameters(directory, false), second_keyframes,
+                                                   make_trajectory_rows(second_keyframes));
+
+  EXPECT_EQ(result.warnings.size(), 1U);
+  EXPECT_EQ(read_map_metadata((directory / "map.yaml").string()).keyframe_count, 5);
+  EXPECT_EQ(read_trajectory_csv((directory / "trajectory.csv").string()).size(), 5U);
   std::filesystem::remove_all(directory);
 }
 
@@ -173,6 +223,7 @@ TEST(KeyframeClouds, ALaterStageOfTheSameSaveKeepsTheFileTheFirstStageWrote) {
   write_map_outputs(later_stage, keyframes, make_trajectory_rows(keyframes));
 
   EXPECT_EQ(before, read_whole_file(directory / "keyframes.bin"));
+  EXPECT_FALSE(std::filesystem::exists(directory / (std::string("keyframes.bin") + kStaleSuffix)));
   std::filesystem::remove_all(directory);
 }
 
@@ -182,49 +233,57 @@ TEST(KeyframeClouds, ASaveWithKeyframesOverwritesAnOldKeyframesBin) {
   write_map_outputs(make_output_parameters(directory, true), first_keyframes, make_trajectory_rows(first_keyframes));
   const std::vector<KeyframeCloud> second_keyframes = make_keyframes({0, 1, 2, 3, 4}, 20.0);
 
-  write_map_outputs(make_output_parameters(directory, true), second_keyframes, make_trajectory_rows(second_keyframes));
+  const MapOutputResult result = write_map_outputs(make_output_parameters(directory, true), second_keyframes,
+                                                   make_trajectory_rows(second_keyframes));
 
   expect_same_keyframes(second_keyframes, read_keyframe_clouds((directory / "keyframes.bin").string()));
+  EXPECT_TRUE(result.warnings.empty());
+  EXPECT_FALSE(std::filesystem::exists(directory / (std::string("keyframes.bin") + kStaleSuffix)));
   std::filesystem::remove_all(directory);
 }
 
-// Deleting the old keyframes.bin comes after the new map is in place: a failed save keeps the old one.
-TEST(KeyframeClouds, AFailedSaveWithoutKeyframesKeepsTheOldKeyframesBin) {
-  const std::filesystem::path directory = unique_directory("delete_after_failure");
-  const std::vector<KeyframeCloud> keyframes = make_keyframes({0, 1, 2}, 10.0);
-  write_map_outputs(make_output_parameters(directory, true), keyframes, make_trajectory_rows(keyframes));
-  std::filesystem::create_directory(temporary_path(directory, "map.yaml"));
-
-  EXPECT_THROW(write_map_outputs(make_output_parameters(directory, false), keyframes, make_trajectory_rows(keyframes)),
-               std::runtime_error);
-
-  EXPECT_TRUE(std::filesystem::exists(directory / "keyframes.bin"));
-  std::filesystem::remove_all(directory);
-}
-
-// A directory where keyframes.bin's temporary file should go makes its write fail. Before this change the
-// failure came after map.pcd, trajectory.csv and map.yaml were already replaced.
-TEST(KeyframeClouds, FailedKeyframesWriteKeepsEveryPreviousFile) {
+// keyframes.bin is the optional part: when only its write fails (a directory sits where its temporary file
+// goes), the new map is in place, keyframes.bin is left out with a warning, and the old one is set aside.
+TEST(KeyframeClouds, AFailedKeyframesWriteKeepsTheNewMapAndDropsKeyframesBinWithAWarning) {
   const std::filesystem::path directory = unique_directory("failed_keyframes");
   const std::vector<KeyframeCloud> first_keyframes = make_keyframes({0, 1, 2}, 10.0);
   write_map_outputs(make_output_parameters(directory, true), first_keyframes, make_trajectory_rows(first_keyframes));
-  const std::vector<std::string> names = {"map.pcd", "trajectory.csv", "keyframes.bin", "map.yaml"};
-  std::vector<std::string> before;
-  for (const std::string& name : names) before.push_back(read_whole_file(directory / name));
+  const std::string old_content = read_whole_file(directory / "keyframes.bin");
 
   std::filesystem::create_directory(temporary_path(directory, "keyframes.bin"));
   const std::vector<KeyframeCloud> second_keyframes = make_keyframes({0, 1, 2, 3, 4}, 20.0);
-  EXPECT_THROW(write_map_outputs(make_output_parameters(directory, true), second_keyframes,
-                                 make_trajectory_rows(second_keyframes)),
-               std::runtime_error);
+  const MapOutputResult result = write_map_outputs(make_output_parameters(directory, true), second_keyframes,
+                                                   make_trajectory_rows(second_keyframes));
 
-  for (std::size_t index = 0; index < names.size(); ++index) {
-    EXPECT_EQ(before[index], read_whole_file(directory / names[index])) << names[index];
+  EXPECT_EQ(read_map_metadata((directory / "map.yaml").string()).keyframe_count, 5);
+  EXPECT_EQ(read_trajectory_csv((directory / "trajectory.csv").string()).size(), 5U);
+  EXPECT_FALSE(std::filesystem::exists(directory / "keyframes.bin"));
+  EXPECT_EQ(old_content, read_whole_file(directory / (std::string("keyframes.bin") + kStaleSuffix)));
+  ASSERT_EQ(result.warnings.size(), 1U);
+  EXPECT_NE(result.warnings[0].find("keyframes.bin was not written"), std::string::npos) << result.warnings[0];
+  for (const char* name : {"map.pcd", "trajectory.csv", "map.yaml"}) {
+    EXPECT_FALSE(std::filesystem::exists(temporary_path(directory, name))) << name;
   }
   std::filesystem::remove_all(directory);
 }
 
-// The other direction: a later failure (map.yaml) must not leave a new keyframes.bin behind either.
+// The first save into a directory: the failed keyframes.bin leaves no keyframes.bin and a complete map.
+TEST(KeyframeClouds, AFailedKeyframesWriteInANewDirectoryStillLeavesTheMap) {
+  const std::filesystem::path directory = unique_directory("failed_keyframes_new");
+  std::filesystem::create_directory(temporary_path(directory, "keyframes.bin"));
+  const std::vector<KeyframeCloud> keyframes = make_keyframes({0, 1, 2}, 10.0);
+
+  const MapOutputResult result =
+      write_map_outputs(make_output_parameters(directory, true), keyframes, make_trajectory_rows(keyframes));
+
+  EXPECT_EQ(result.warnings.size(), 1U);
+  EXPECT_FALSE(std::filesystem::exists(directory / "keyframes.bin"));
+  EXPECT_EQ(read_map_metadata((directory / "map.yaml").string()).keyframe_count, 3);
+  std::filesystem::remove_all(directory);
+}
+
+// A failure while writing the map files leaves the previous map and the previous keyframes.bin untouched
+// (keyframes.bin is not touched before the map is in place).
 TEST(KeyframeClouds, FailedMapYamlWriteKeepsThePreviousKeyframes) {
   const std::filesystem::path directory = unique_directory("failed_yaml");
   const std::vector<KeyframeCloud> first_keyframes = make_keyframes({0, 1, 2}, 10.0);
@@ -238,6 +297,33 @@ TEST(KeyframeClouds, FailedMapYamlWriteKeepsThePreviousKeyframes) {
                std::runtime_error);
 
   EXPECT_EQ(before, read_whole_file(directory / "keyframes.bin"));
+  EXPECT_FALSE(std::filesystem::exists(temporary_path(directory, "keyframes.bin")));
+  EXPECT_FALSE(std::filesystem::exists(directory / (std::string("keyframes.bin") + kStaleSuffix)));
+  std::filesystem::remove_all(directory);
+}
+
+TEST(KeyframeClouds, AFailedSaveWithoutKeyframesKeepsTheOldKeyframesBin) {
+  const std::filesystem::path directory = unique_directory("set_aside_after_failure");
+  const std::vector<KeyframeCloud> keyframes = make_keyframes({0, 1, 2}, 10.0);
+  write_map_outputs(make_output_parameters(directory, true), keyframes, make_trajectory_rows(keyframes));
+  std::filesystem::create_directory(temporary_path(directory, "map.yaml"));
+
+  EXPECT_THROW(write_map_outputs(make_output_parameters(directory, false), keyframes, make_trajectory_rows(keyframes)),
+               std::runtime_error);
+
+  EXPECT_TRUE(std::filesystem::exists(directory / "keyframes.bin"));
+  std::filesystem::remove_all(directory);
+}
+
+// A keyframes.bin.tmp left by a killed save (up to 84 MB) is removed by the next save, even one that does not
+// write keyframes.bin.
+TEST(KeyframeClouds, ALeftoverTemporaryKeyframesFileIsRemovedByTheNextSave) {
+  const std::filesystem::path directory = unique_directory("leftover");
+  std::ofstream(temporary_path(directory, "keyframes.bin"), std::ios::binary) << "half written";
+  const std::vector<KeyframeCloud> keyframes = make_keyframes({0, 1, 2}, 10.0);
+
+  write_map_outputs(make_output_parameters(directory, false), keyframes, make_trajectory_rows(keyframes));
+
   EXPECT_FALSE(std::filesystem::exists(temporary_path(directory, "keyframes.bin")));
   std::filesystem::remove_all(directory);
 }
