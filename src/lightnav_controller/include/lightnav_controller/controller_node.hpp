@@ -19,6 +19,7 @@
 #include "lightnav_controller/freshness.hpp"
 #include "lightnav_controller/local_plan_layer.hpp"
 #include "lightnav_controller/local_plan_markers.hpp"
+#include "lightnav_controller/local_plan_wiring.hpp"
 #include "lightnav_msgs/msg/follow_status.hpp"
 #include "lightnav_msgs/msg/obstacle_status.hpp"
 #include "lightnav_msgs/msg/path_with_id.hpp"
@@ -204,8 +205,7 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
     local_plan_publisher_.reset();
     if (get_parameter("local_plan_enabled").as_bool()) {
       local_plan_layer_ = std::make_unique<LocalPlanLayer>(makeLocalPlanParameters());
-      local_plan_counters_ = LocalPlanCounters{};
-      logged_local_plan_state_ = LocalPlanState::kIdle;
+      local_plan_log_tracker_ = LocalPlanLogTracker{};
       local_plan_publisher_ = create_publisher<visualization_msgs::msg::MarkerArray>(
           "/lightnav/controller/local_plan", rclcpp::QoS(1).reliable());
     }
@@ -446,11 +446,7 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
     // frame of this pose. Empty when no fresh pose had been received.
     std::optional<Pose2D> pose_at_grid;
   };
-  struct LocalPlanCounters {
-    std::uint64_t local_plan_cycles{0};
-    std::uint64_t arc_cycles{0};
-    std::uint64_t follow_cycles{0};
-  };
+
   struct ReceivedObstacleStatus {
     lightnav_msgs::msg::ObstacleStatus message;
     rclcpp::Time received_at;
@@ -540,32 +536,23 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
       }
       follow_result = follow_layer_->compute(pose, follow_inputs);
       arbitration_input.follow = follow_result.output;
-      const std::optional<Twist2D> local_plan_command = computeLocalPlan(
-          pose, follow_result, follow_inputs, is_grid_fresh, current_time.seconds());
+      const std::optional<Twist2D> local_plan_command = computeLocalPlanCommand(
+          local_plan_layer_.get(), *follow_layer_, follow_result, follow_inputs,
+          pose, is_grid_fresh ? &last_grid_->grid : nullptr,
+          is_grid_fresh ? last_grid_->pose_at_grid : std::nullopt, current_time.seconds());
       arbitration_input.avoid = avoid_layer_->compute(AvoidContext{
           pose, follow_layer_->pathPoints(), follow_result.closest_index,
           arbitration_input.is_grid_fresh, is_grid_fresh ? &last_grid_->grid : nullptr,
           current_time.seconds(),
           follow_result.remaining_distance_m, follow_inputs.is_stop_zone_occupied,
           follow_inputs.is_obstacle_status_fresh, local_plan_command.has_value()});
-      if (local_plan_command.has_value()) {
-        // The local plan command is the avoid layer's output while avoiding, otherwise the
-        // follow layer's (issue #113, 3.4). arbitrate is unchanged.
-        LayerOutput local_plan_output;
-        local_plan_output.is_asserted = true;
-        local_plan_output.twist = *local_plan_command;
-        local_plan_output.reason = StopReason::kOk;
-        (avoid_layer_->isAvoiding() ? arbitration_input.avoid : arbitration_input.follow) =
-            local_plan_output;
-      }
+      applyLocalPlanCommand(local_plan_command, avoid_layer_->isAvoiding(), arbitration_input);
       recordLocalPlanCycle(local_plan_command.has_value(), arbitration_input);
       publishLocalPlanMarkers(pose, current_time);
     }
     if (!is_pose_fresh) {
       avoid_layer_->resetWaiting();
-      if (local_plan_layer_) {
-        local_plan_layer_->reset();
-      }
+      resetLocalPlanOnStalePose(local_plan_layer_.get());
     }
     const bool marker_active = arcMarkersActive(is_pose_fresh, arbitration_input.avoid.is_asserted);
     const auto marker_time = std::chrono::steady_clock::now().time_since_epoch();
@@ -581,52 +568,15 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
     publish(result, follow_result);
   }
 
-  // nullopt when the local plan is disabled, a premise is missing, or the layer gives no command.
-  std::optional<Twist2D> computeLocalPlan(const Pose2D& pose, const FollowResult& follow_result,
-                                          const FollowInputs& follow_inputs, bool is_grid_fresh,
-                                          double now_s) {
-    if (!local_plan_layer_) {
-      return std::nullopt;
-    }
-    const bool has_path = follow_layer_->pathId() != 0 && !follow_layer_->pathPoints().empty();
-    if (!has_path || !is_grid_fresh || !last_grid_->pose_at_grid.has_value()) {
-      local_plan_layer_->reset();
-      return std::nullopt;
-    }
-    return local_plan_layer_->compute(LocalPlanContext{
-        pose, *last_grid_->pose_at_grid, follow_layer_->pathPoints(), follow_layer_->sessionId(),
-        follow_layer_->pathId(), follow_result.closest_index, follow_result.remaining_distance_m,
-        &last_grid_->grid, now_s, follow_inputs.is_obstacle_status_fresh,
-        follow_inputs.is_stop_zone_occupied, follow_inputs.is_slow_zone_occupied});
-  }
-
-  // Counts which layer moved the robot and logs a line when the A* state changes (E-7). The
-  // rosout log can be counted in a rosbag to see how often the arcs were needed.
   void recordLocalPlanCycle(bool did_use_local_plan, const ArbitrationInput& arbitration_input) {
     if (!local_plan_layer_) {
       return;
     }
-    if (did_use_local_plan) {
-      ++local_plan_counters_.local_plan_cycles;
-    } else if (arbitration_input.avoid.is_asserted && arbitration_input.avoid.reason == StopReason::kOk) {
-      ++local_plan_counters_.arc_cycles;
-    } else if (arbitration_input.follow.is_asserted) {
-      ++local_plan_counters_.follow_cycles;
+    const auto line = local_plan_log_tracker_.update(local_plan_layer_->diagnostics(),
+                                                     did_use_local_plan, arbitration_input);
+    if (line.has_value()) {
+      RCLCPP_INFO(get_logger(), "%s", line->c_str());
     }
-    const LocalPlanDiagnostics& diagnostics = local_plan_layer_->diagnostics();
-    if (diagnostics.state == logged_local_plan_state_) {
-      return;
-    }
-    RCLCPP_INFO(get_logger(),
-                "local plan %s -> %s (searches=%lu succeeded=%lu local_plan_cycles=%lu arc_cycles=%lu "
-                "follow_cycles=%lu)",
-                toString(logged_local_plan_state_), toString(diagnostics.state),
-                static_cast<unsigned long>(diagnostics.search_count),
-                static_cast<unsigned long>(diagnostics.search_success_count),
-                static_cast<unsigned long>(local_plan_counters_.local_plan_cycles),
-                static_cast<unsigned long>(local_plan_counters_.arc_cycles),
-                static_cast<unsigned long>(local_plan_counters_.follow_cycles));
-    logged_local_plan_state_ = diagnostics.state;
   }
 
   void publishLocalPlanMarkers(const Pose2D& pose, const rclcpp::Time& stamp) {
@@ -700,8 +650,7 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
   std::unique_ptr<FollowLayer> follow_layer_;
   std::unique_ptr<ArcAvoidLayer> avoid_layer_;
   std::unique_ptr<LocalPlanLayer> local_plan_layer_;  // null unless local_plan_enabled
-  LocalPlanCounters local_plan_counters_;
-  LocalPlanState logged_local_plan_state_{LocalPlanState::kIdle};
+  LocalPlanLogTracker local_plan_log_tracker_;
   double local_plan_publish_rate_hz_{0.0};
   ArcMarkerRate local_plan_marker_rate_;
   rclcpp_lifecycle::LifecyclePublisher<visualization_msgs::msg::MarkerArray>::SharedPtr

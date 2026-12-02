@@ -79,7 +79,7 @@ struct LocalPlanDiagnostics {
 class LocalPlanLayer {
  public:
   explicit LocalPlanLayer(const LocalPlanParameters& parameters);
-  void updateParameters(const LocalPlanParameters& parameters) { parameters_ = parameters; }
+  void updateParameters(const LocalPlanParameters& parameters);
 
   // nullopt: no command from this layer in this cycle.
   std::optional<Twist2D> compute(const LocalPlanContext& context);
@@ -91,6 +91,8 @@ class LocalPlanLayer {
  private:
   void discardHeldPath();
   bool isHeldPathBlocked(const LocalPlanContext& context) const;
+  bool isHeldPathConsumed() const;
+  LocalPlanState commandBlockedState() const;
   void trimHeldPathToProjection(const Point2D& position);
   void tryReplan(const LocalPlanContext& context);
   std::vector<Point2D> thinPath(const LocalGrid& grid, const std::vector<Point2D>& path_points_in_body) const;
@@ -106,6 +108,7 @@ class LocalPlanLayer {
   std::uint32_t held_path_id_{0};
   double next_attempt_s_{-std::numeric_limits<double>::infinity()};
   bool is_aligning_{false};
+  LocalPlanState last_search_state_{LocalPlanState::kIdle};
 };
 
 }  // namespace lightnav_controller

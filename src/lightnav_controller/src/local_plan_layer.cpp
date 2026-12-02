@@ -4,6 +4,8 @@
 #include <chrono>
 #include <cmath>
 
+#include "lightnav_controller/grid_line.hpp"
+#include "lightnav_controller/occupancy_threshold.hpp"
 #include "lightnav_controller/path_geometry.hpp"
 #include "lightnav_controller/pure_pursuit.hpp"
 
@@ -11,9 +13,8 @@ namespace lightnav_controller {
 
 namespace {
 
-// The line of sight check looks at the cells it passes every half cell.
-constexpr double kLineSampleCellRatio = 0.5;
 constexpr double kMinimumCommandLinearMps = 1e-6;
+constexpr double kConsumedPathLengthM = 0.05;
 
 LocalPlanState stateFromSearchStatus(GridPathSearchStatus status) {
   switch (status) {
@@ -70,6 +71,16 @@ const char* toString(LocalPlanState state) {
 
 LocalPlanLayer::LocalPlanLayer(const LocalPlanParameters& parameters) : parameters_(parameters) {}
 
+void LocalPlanLayer::updateParameters(const LocalPlanParameters& parameters) {
+  // The held path was planned with the old hard clearance, and the safety parameter only grows, so a
+  // changed clearance drops it: the next cycle plans again with the new value.
+  const bool is_clearance_changed = parameters.search.min_clearance_m != parameters_.search.min_clearance_m;
+  parameters_ = parameters;
+  if (is_clearance_changed) {
+    discardHeldPath();
+  }
+}
+
 void LocalPlanLayer::discardHeldPath() {
   const bool had_path = !held_path_in_map_.empty();
   held_path_in_map_.clear();
@@ -88,28 +99,42 @@ void LocalPlanLayer::reset() {
   held_path_id_ = 0;
   next_attempt_s_ = -std::numeric_limits<double>::infinity();
   diagnostics_.state = LocalPlanState::kIdle;
+  last_search_state_ = LocalPlanState::kIdle;
 }
 
-// Samples the held path every half cell: a thinned path has long segments with no vertex between.
+// Every cell that a segment of the held path touches must be free (supercover traversal): a thinned
+// path has long segments, and a grazed cell corner must not be missed.
 bool LocalPlanLayer::isHeldPathBlocked(const LocalPlanContext& context) const {
   const LocalGrid& grid = *context.grid;
-  const double step_m = grid.resolution_m * kLineSampleCellRatio;
+  const auto isOccupiedCell = [&grid](std::size_t column, std::size_t row) {
+    return grid.cells[row * grid.width_cells + column] >= kOccupiedCellThreshold;
+  };
   for (std::size_t index = 0; index < held_path_in_map_.size(); ++index) {
-    const Point2D& end = held_path_in_map_[index];
-    const Point2D& start = index == 0 ? end : held_path_in_map_[index - 1];
-    const int sample_count =
-        std::max(1, static_cast<int>(std::ceil(distanceBetween(start, end) / step_m)));
-    for (int sample = index == 0 ? sample_count : 1; sample <= sample_count; ++sample) {
-      const double ratio = static_cast<double>(sample) / static_cast<double>(sample_count);
-      const Point2D point_in_body = toBody(
-          context.pose_at_grid, Point2D{start.x_m + ratio * (end.x_m - start.x_m),
-                                        start.y_m + ratio * (end.y_m - start.y_m)});
-      if (grid.isOccupiedInBody(point_in_body.x_m, point_in_body.y_m)) {
-        return true;
-      }
+    const Point2D end = toBody(context.pose_at_grid, held_path_in_map_[index]);
+    const Point2D start =
+        index == 0 ? end : toBody(context.pose_at_grid, held_path_in_map_[index - 1]);
+    if (isAnyCellOnSegmentBlocked(grid, start, end, /*outside_blocks=*/false, isOccupiedCell)) {
+      return true;
     }
   }
   return false;
+}
+
+// When the last search failed and the held path cannot be followed either, the state shows why
+// the search failed (NO_PATH, ...); otherwise COMMAND_BLOCKED.
+LocalPlanState LocalPlanLayer::commandBlockedState() const {
+  const bool did_last_search_fail = last_search_state_ != LocalPlanState::kFollowing &&
+                                    last_search_state_ != LocalPlanState::kIdle;
+  return did_last_search_fail ? last_search_state_ : LocalPlanState::kCommandBlocked;
+}
+
+// The rest of the held path is too short to steer by (the robot reached its end).
+bool LocalPlanLayer::isHeldPathConsumed() const {
+  double length_m = 0.0;
+  for (std::size_t index = 1; index < held_path_in_map_.size(); ++index) {
+    length_m += distanceBetween(held_path_in_map_[index - 1], held_path_in_map_[index]);
+  }
+  return length_m < kConsumedPathLengthM;
 }
 
 // The held path becomes the projection of the position onto it followed by the vertices ahead.
@@ -144,18 +169,15 @@ void LocalPlanLayer::trimHeldPathToProjection(const Point2D& position) {
   held_path_in_map_.insert(held_path_in_map_.begin(), projection);
 }
 
+// Passable means passable in the last search: not occupied, not forbidden, not inside the hard
+// clearance. Cells outside the grid are not passable.
 bool LocalPlanLayer::isLineClear(const LocalGrid& grid, const Point2D& from, const Point2D& to) const {
-  const double length_m = distanceBetween(from, to);
-  const double step_m = grid.resolution_m * kLineSampleCellRatio;
-  const int sample_count = std::max(1, static_cast<int>(std::ceil(length_m / step_m)));
-  for (int sample = 1; sample <= sample_count; ++sample) {
-    const double ratio = static_cast<double>(sample) / static_cast<double>(sample_count);
-    const Point2D point{from.x_m + ratio * (to.x_m - from.x_m), from.y_m + ratio * (to.y_m - from.y_m)};
-    if (!search_.wasPassableInLastSearch(grid, point)) {
-      return false;
-    }
-  }
-  return true;
+  return !isAnyCellOnSegmentBlocked(
+      grid, from, to, /*outside_blocks=*/true, [&](std::size_t column, std::size_t row) {
+        const Point2D center{grid.origin_x_m + (static_cast<double>(column) + 0.5) * grid.resolution_m,
+                             grid.origin_y_m + (static_cast<double>(row) + 0.5) * grid.resolution_m};
+        return !search_.wasPassableInLastSearch(grid, center);
+      });
 }
 
 // K17: the 8-direction polyline of A* is cut short where the straight line is passable. The
@@ -185,12 +207,21 @@ std::vector<Point2D> LocalPlanLayer::thinPath(const LocalGrid& grid,
 void LocalPlanLayer::tryReplan(const LocalPlanContext& context) {
   next_attempt_s_ = context.now_s + parameters_.replan_period_s;
   const LocalGrid& grid = *context.grid;
+  // last_search_ms covers the whole attempt: the local goal, the corridor, A* and the thinning.
+  const auto attempt_started = std::chrono::steady_clock::now();
+  const auto recordElapsed = [&]() {
+    diagnostics_.last_search_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - attempt_started)
+            .count();
+  };
 
   const std::optional<LocalGoal> goal =
       selectLocalGoal(context.path_points, context.closest_index, context.pose_at_grid, grid,
                       parameters_.goal);
   if (!goal.has_value()) {
-    diagnostics_.state = LocalPlanState::kNoGoal;
+    recordElapsed();
+    last_search_state_ = LocalPlanState::kNoGoal;
+    diagnostics_.state = last_search_state_;
     return;
   }
 
@@ -215,21 +246,20 @@ void LocalPlanLayer::tryReplan(const LocalPlanContext& context) {
     }
   }
 
-  const auto search_started = std::chrono::steady_clock::now();
   const GridPathSearchResult result = search_.search(
       grid, toBody(context.pose_at_grid, goal->point_in_map), forbidden_cells_, parameters_.search);
-  diagnostics_.last_search_ms =
-      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - search_started)
-          .count();
   diagnostics_.last_expanded_cell_count = result.expanded_cell_count;
   ++diagnostics_.search_count;
   if (result.status != GridPathSearchStatus::kFound) {
+    recordElapsed();
     // K8: a failed search keeps the held path if it is still valid, otherwise there is none.
-    diagnostics_.state = stateFromSearchStatus(result.status);
+    last_search_state_ = stateFromSearchStatus(result.status);
+    diagnostics_.state = last_search_state_;
     return;
   }
   ++diagnostics_.search_success_count;
   const std::vector<Point2D> thinned = thinPath(grid, result.path_points_in_body);
+  recordElapsed();
   held_path_in_map_.clear();
   // The held path starts where the grid was taken, so that every segment has a start.
   held_path_in_map_.push_back(Point2D{context.pose_at_grid.x_m, context.pose_at_grid.y_m});
@@ -239,29 +269,38 @@ void LocalPlanLayer::tryReplan(const LocalPlanContext& context) {
   held_session_id_ = context.session_id;
   held_path_id_ = context.path_id;
   diagnostics_.goal_in_map = goal->point_in_map;
+  last_search_state_ = LocalPlanState::kFollowing;
   diagnostics_.state = LocalPlanState::kFollowing;
 }
 
-// The same checks as for an arc: no occupied cell and not farther than max_path_deviation_m from
-// the global path. Points are taken from the current pose and converted to the grid frame.
+// The same checks as for an arc, but a straight segment between consecutive arc samples is checked
+// cell by cell (supercover), so no cell between two samples is skipped. Points are taken from the
+// current pose and converted to the grid frame. Cells outside the grid count as free, like an arc.
 bool LocalPlanLayer::isCommandFeasible(const LocalPlanContext& context, const Twist2D& command) const {
+  const LocalGrid& grid = *context.grid;
   const double curvature_per_m = command.angular_rps / command.linear_mps;
   const std::size_t first_index = std::min(context.closest_index, context.path_points.size() - 1);
   const std::size_t last_index = windowEnd(
       context.path_points, first_index,
       parameters_.goal.goal_distance_m + parameters_.goal.search_ahead_m +
           2.0 * parameters_.max_path_deviation_m);
+  const auto isOccupiedCell = [&grid](std::size_t column, std::size_t row) {
+    return grid.cells[row * grid.width_cells + column] >= kOccupiedCellThreshold;
+  };
+  Point2D previous_in_grid = toBody(context.pose_at_grid, Point2D{context.pose.x_m, context.pose.y_m});
   for (double travelled_m = parameters_.arc_step_m;
        travelled_m <= parameters_.command_check_m + 1e-9; travelled_m += parameters_.arc_step_m) {
     const Point2D point_in_map = toWorld(context.pose, arcPointInBody(curvature_per_m, travelled_m));
     const Point2D point_in_grid = toBody(context.pose_at_grid, point_in_map);
-    if (context.grid->isOccupiedInBody(point_in_grid.x_m, point_in_grid.y_m)) {
+    if (isAnyCellOnSegmentBlocked(grid, previous_in_grid, point_in_grid, /*outside_blocks=*/false,
+                                  isOccupiedCell)) {
       return false;
     }
     if (distanceToPath(point_in_map, context.path_points, first_index, last_index) >
         parameters_.max_path_deviation_m) {
       return false;
     }
+    previous_in_grid = point_in_grid;
   }
   return true;
 }
@@ -286,8 +325,8 @@ std::optional<Twist2D> LocalPlanLayer::compute(const LocalPlanContext& context) 
   const Point2D position{context.pose.x_m, context.pose.y_m};
   if (!held_path_in_map_.empty()) {
     trimHeldPathToProjection(position);
-    if (isHeldPathBlocked(context)) {
-      discardHeldPath();
+    if (isHeldPathBlocked(context) || isHeldPathConsumed()) {
+      discardHeldPath();  // blocked, or the robot is at its end: plan again at once
     }
   }
   const bool is_replan_due = context.now_s >= next_attempt_s_;
@@ -327,12 +366,12 @@ std::optional<Twist2D> LocalPlanLayer::compute(const LocalPlanContext& context) 
       makePursuitParameters(parameters_));
   is_aligning_ = pursuit.is_aligning;
   if (!pursuit.output.is_asserted) {
-    diagnostics_.state = LocalPlanState::kCommandBlocked;
+    diagnostics_.state = commandBlockedState();
     return std::nullopt;
   }
   const Twist2D command = pursuit.output.twist;
   if (command.linear_mps > kMinimumCommandLinearMps && !isCommandFeasible(context, command)) {
-    diagnostics_.state = LocalPlanState::kCommandBlocked;
+    diagnostics_.state = commandBlockedState();
     return std::nullopt;
   }
   diagnostics_.state = LocalPlanState::kFollowing;
