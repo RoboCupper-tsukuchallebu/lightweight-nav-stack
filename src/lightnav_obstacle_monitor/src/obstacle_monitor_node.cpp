@@ -36,6 +36,8 @@ ObstacleMonitorNode::ObstacleMonitorNode(const rclcpp::NodeOptions & options)
   declare_parameter("points_topic", "/velodyne_points", readOnly);
   declare_parameter("points_qos_reliability", "reliable", readOnly);
   declare_parameter("scan_topic", "", readOnly);
+  // true: a stale scan stops the robot (is_input_stale). false: points alone decide while the scan is unavailable.
+  declare_parameter("scan_required", true);
   declare_parameter("base_frame", "base_link", readOnly);
   declare_parameter("memory_frame", "odom", readOnly);
   declare_parameter("blind_radius_m", 0.6);
@@ -101,6 +103,17 @@ rcl_interfaces::msg::SetParametersResult ObstacleMonitorNode::validateParameters
       continue;  // rclcpp declares read-only QoS overrides when subscriptions are created.
     }
     if (name == "use_sim_time") {return reject("use_sim_time is read-only after construction");}
+    if (name == "scan_required") {
+      if (parameter.get_type() != rclcpp::ParameterType::PARAMETER_BOOL) {
+        return reject(name + ": wrong type");
+      }
+      // Making the scan optional lowers safety, so a running node may only return to the startup value or to true.
+      if (runtime && startupParameters_.at(name).as_bool() && !parameter.as_bool()) {
+        return reject(name + ": must be on the conservative side of startup value (baseline=" +
+          startupParameters_.at(name).value_to_string() + ", requested=" + parameter.value_to_string() + ")");
+      }
+      continue;
+    }
     if (!increasing.count(name) && !decreasing.count(name)) {
       return reject(name + ": read-only parameter");
     }
@@ -176,6 +189,7 @@ void ObstacleMonitorNode::applyParameters(const std::vector<rclcpp::Parameter> &
     if (name == "tf_timeout_s") {tfTimeout = value.as_double();}
     if (name == "blind_radius_m") {blindRadiusMeters_ = value.as_double();}
     if (name == "memory_max_age_s") {memoryMaxAgeSeconds_ = value.as_double();}
+    if (name == "scan_required") {isScanRequired_ = value.as_bool();}
   }
   parameters_ = updated;
   pointsTimeoutSeconds_ = pointsTimeout;
@@ -230,6 +244,7 @@ ObstacleMonitorNode::CallbackReturn ObstacleMonitorNode::on_configure(const rclc
   jumpAngleRadians_ = get_parameter("memory_jump_angle_rad").as_double();
   pointsTopic_ = get_parameter("points_topic").as_string();
   scanTopic_ = get_parameter("scan_topic").as_string();
+  isScanRequired_ = get_parameter("scan_required").as_bool();
   const std::string pointsQosReliability = get_parameter("points_qos_reliability").as_string();
   pointsTimeoutSeconds_ = get_parameter("points_timeout_s").as_double();
   scanTimeoutSeconds_ = get_parameter("scan_timeout_s").as_double();
@@ -258,7 +273,8 @@ ObstacleMonitorNode::CallbackReturn ObstacleMonitorNode::on_configure(const rclc
   const bool isValid = parameters_.cellSizeMeters > 0.0 && parameters_.gridSizeMeters > 0.0 &&
     std::isfinite(parameters_.stepNeighborRadiusMeters) &&
     parameters_.stepNeighborRadiusMeters >= 0.0 && watchdogHz_ > 0.0 &&
-    (!pointsTopic_.empty() || !scanTopic_.empty()) && !memoryFrame_.empty() &&
+    (!pointsTopic_.empty() || !scanTopic_.empty()) && (isScanRequired_ || !pointsTopic_.empty()) &&
+    !memoryFrame_.empty() &&
     std::isfinite(blindRadiusMeters_) && blindRadiusMeters_ >= 0.0 &&
     std::isfinite(memoryMaxAgeSeconds_) && memoryMaxAgeSeconds_ > 0.0 &&
     std::isfinite(memoryMaxRangeMeters_) && memoryMaxRangeMeters_ > 0.0 &&
@@ -267,7 +283,7 @@ ObstacleMonitorNode::CallbackReturn ObstacleMonitorNode::on_configure(const rclc
     std::isfinite(jumpDistanceMeters_) && jumpDistanceMeters_ > 0.0 &&
     std::isfinite(jumpAngleRadians_) && jumpAngleRadians_ > 0.0;
   if (!isValid) {
-    RCLCPP_ERROR(get_logger(), "invalid parameters: sizes and watchdog_hz must be positive, step_neighbor_radius_m must be finite and nonnegative, at least one input topic and memory_frame are needed; blind_radius_m must be finite and nonnegative; memory_max_age_s, memory_max_range_m, tf_max_age_s, memory_reset_report_s, memory_jump_distance_m and memory_jump_angle_rad must be finite and positive");
+    RCLCPP_ERROR(get_logger(), "invalid parameters: sizes and watchdog_hz must be positive, step_neighbor_radius_m must be finite and nonnegative, at least one input topic and memory_frame are needed; scan_required=false needs points_topic; blind_radius_m must be finite and nonnegative; memory_max_age_s, memory_max_range_m, tf_max_age_s, memory_reset_report_s, memory_jump_distance_m and memory_jump_angle_rad must be finite and positive");
     return CallbackReturn::FAILURE;
   }
   geometry_ = GridGeometry::fromParameters(parameters_);
@@ -281,6 +297,7 @@ ObstacleMonitorNode::CallbackReturn ObstacleMonitorNode::on_configure(const rclc
     parameters_.minCellCount, parameters_.occupiedMinFrames, parameters_.clearHoldSeconds);
   pointsState_ = {};
   scanState_ = {};
+  hasReportedScanUnavailable_ = false;
   lastPublish_.reset();
 
   tfBuffer_ = std::make_unique<tf2_ros::Buffer>(get_clock());
@@ -469,6 +486,28 @@ void ObstacleMonitorNode::handleWatchdog()
   }
 }
 
+// ObstacleStatus has no field for a degraded optional input (contract: Issue #1), so a change is logged once.
+void ObstacleMonitorNode::reportOptionalScanAvailability(const std::vector<std::string> & staleSources)
+{
+  const bool isUnavailable = !staleSources.empty();
+  if (isUnavailable == hasReportedScanUnavailable_) {
+    return;
+  }
+  hasReportedScanUnavailable_ = isUnavailable;
+  if (!isUnavailable) {
+    RCLCPP_INFO(get_logger(), "scan recovered: using it again (scan_required=false)");
+    return;
+  }
+  std::string causes;
+  for (const auto & cause : staleSources) {
+    causes += (causes.empty() ? "" : ", ") + cause;
+  }
+  RCLCPP_WARN(
+    get_logger(),
+    "scan unavailable (%s): not marking the input stale because scan_required=false; deciding with points only",
+    causes.c_str());
+}
+
 void ObstacleMonitorNode::publishResult(
   SteadyClock::time_point frameStart, bool shouldUpdateHysteresis)
 {
@@ -484,23 +523,31 @@ void ObstacleMonitorNode::publishResult(
   lightnav_msgs::msg::ObstacleStatus status;
   std::vector<std::uint8_t> occupiedCells;
   const auto collect = [&](const char * name, const std::string & topic, const SensorState & state,
-      double timeoutSeconds) {
+      double timeoutSeconds, bool isRequired) {
       if (topic.empty()) {
         return;
       }
       const auto staleSources = findStaleSources(
         name, state.sensorFrame, toSeconds(state.lastUpdate), state.hasLastTransformFailed,
         nowSeconds, timeoutSeconds);
+      if (!isRequired) {
+        // An optional input never makes the status stale and adds nothing to the grid while unavailable.
+        reportOptionalScanAvailability(staleSources);
+        if (staleSources.empty()) {
+          occupiedCells = combineOccupiedCells(occupiedCells, state.occupiedCells);
+        }
+        return;
+      }
       status.stale_sources.insert(
         status.stale_sources.end(), staleSources.begin(), staleSources.end());
       if (staleSources.empty()) {
         occupiedCells = combineOccupiedCells(occupiedCells, state.occupiedCells);
       }
     };
-  collect("points", pointsTopic_, pointsState_, pointsTimeoutSeconds_);
-  collect("scan", scanTopic_, scanState_, scanTimeoutSeconds_);
+  collect("points", pointsTopic_, pointsState_, pointsTimeoutSeconds_, true);
+  collect("scan", scanTopic_, scanState_, scanTimeoutSeconds_, isScanRequired_);
   if ((!pointsTopic_.empty() && pointsState_.memoryTfStale) ||
-    (!scanTopic_.empty() && scanState_.memoryTfStale) || !poseUpdate_ || secondsSince(*poseUpdate_, now) > tfMaxAgeSeconds_) {
+    (!scanTopic_.empty() && isScanRequired_ && scanState_.memoryTfStale) || !poseUpdate_ || secondsSince(*poseUpdate_, now) > tfMaxAgeSeconds_) {
     status.stale_sources.push_back("tf:" + memoryFrame_);
   }
   if (memoryReset_ && secondsSince(*memoryReset_, now) < memoryResetReportSeconds_) {

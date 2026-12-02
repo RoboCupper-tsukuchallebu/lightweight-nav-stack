@@ -7,7 +7,7 @@
 - 3D: 点数が `min_points_per_cell` 以上で、セル内の z の最大 − 最小、または近傍との段差が `height_diff_threshold_m` を超えたセルを占有にする。段差は、中心間のユークリッド距離が `step_neighbor_radius_m` 以下の他セルのうち点数条件を満たすセルの最小 z を G とし、対象セルの最大 z − G で判定する。近傍がなければ段差判定では占有にしない。高い側だけを占有にする。既定値では 10 度の一様な坂や 10 cm の縁石は占有にしない。
 - 2D: `scan_max_use_range_m` 以内の返りだけ占有。
 - stop / slow zone は膨張前のセル数で判定し、`occupied_min_frames` 連続・`clear_hold_s` 保持でヒステリシスをかける。
-- 入力途絶・TF 不在は `stale_sources` と `is_input_stale` に出し、10 Hz のウォッチドッグで status を出し続ける。
+- 入力途絶・TF 不在は `stale_sources` と `is_input_stale` に出し、10 Hz のウォッチドッグで status を出し続ける。2D LiDAR だけは `scan_required=false` で任意入力にできる（既定は `true`、下の「2D LiDAR の途絶の扱い」）。
 
 ## 点群の QoS
 
@@ -18,6 +18,22 @@
 | `points_qos_reliability` | `reliable` | 点群購読の信頼性（`reliable` / `best_effort`）。それ以外の値は configure で拒否 |
 
 1.5 MB の `/velodyne_points` を best-effort で受けると rmw_fastrtps の共有メモリ 512 KiB があふれてフレームが欠けるため、既定は reliable（tsukuchalle_drivers #19 が直れば best_effort に戻せる）。
+
+## 2D LiDAR の途絶の扱い（`scan_required`）
+
+`scan_topic` を指定したときに、2D LiDAR が途切れた場合の扱いを `scan_required` で選ぶ。
+
+| パラメータ | 既定値 | 意味 |
+|---|---|---|
+| `scan_required` | `true` | `true`: scan が `scan_timeout_s` を超えて来ない・TF が無いと `stale_sources` に `scan`（または `tf:<frame>`）を入れ、`is_input_stale=true` にする（safety_gate と controller が止まる。従来どおり）。`false`: scan が使えない間は stale にせず、scan の占有を格子・zone に足さない（古いスキャンの点は使わない）。3D（`points`）だけで判定する。scan が戻れば自動でまた使う |
+
+- `false` にしても 3D の扱いは変わらない。`points` の途絶・TF 不在は従来どおり stale にする。
+- `ObstacleStatus` は契約（Issue #1）のため変えない。`false` のとき scan が使えない間、`is_input_stale` は立たないので、状態が変わったときだけ次のログを 1 回出す。
+  - WARN `scan unavailable (<原因>): not marking the input stale because scan_required=false; deciding with points only`
+  - INFO `scan recovered: using it again (scan_required=false)`
+- 障害物の記憶（上記）は scan の占有も保存するので、scan が途切れても、記憶に入った scan 由来のセルは 3D が空きと観測するか車体から `memory_max_range_m` を超えるまで残る（止まる側）。
+- `false` は安全側ではない（scan だけが見える障害物を見逃す）。実行時パラメータは、起動時が `true` なら `false` にできない（起動時が `false` の間は `true` と、起動時の値に戻すことだけできる）。
+- `points_topic` が空（scan だけで運用）のときに `false` にすると、stale を出せる入力が無くなるので configure で拒否する。
 
 ## 3D 占有判定のパラメータ
 
@@ -93,6 +109,7 @@ LiDAR 高さ 0.7 m、80×80 セル、`step_neighbor_radius_m = 0.5`。ctest の�
 | `points_timeout_s` | safety | ↓ | はい |
 | `scan_timeout_s` | safety | ↓ | はい |
 | `tf_timeout_s` | safety | ↓ | はい |
+| `scan_required` | safety | `true` | はい（`false` へは不可。起動時の値か `true` へのみ） |
 | `step_neighbor_radius_m` | read_only | なし | いいえ |
 | `grid_size_m` | read_only | なし | いいえ |
 | `cell_size_m` | read_only | なし | いいえ |
