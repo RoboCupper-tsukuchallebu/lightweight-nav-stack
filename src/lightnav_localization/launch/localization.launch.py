@@ -8,12 +8,22 @@ Launch arguments:
   local_params_file
               Parameters tuned on site (default /config/robot.local.yaml, written by tsukuchalle_viewer). Read after
               params_file (also when params_file is not robot.yaml), so its values win; mode, map_file and map_yaml
-              of this launch file still win over it. A missing, empty or comment-only file is ignored.
+              of this launch file still win over it. A missing, empty or comment-only file is ignored. Only localization_node
+              may appear in it (every node needs a non-empty ros__parameters mapping of scalars or uniform arrays);
+              anything else stops the launch with the file and the node named. The file is read once and the node gets
+              a copy of the checked bytes; its sha256 and parameter names are logged at INFO.
 """
 
+import atexit
+import hashlib
+import math
 import os
+import shutil
+import tempfile
 from pathlib import Path
+from typing import NamedTuple
 
+import launch.logging
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
@@ -34,32 +44,114 @@ SUPPORTED_MODES = ("localization", "mapping")
 DEFAULT_LOCAL_PARAMS_FILE = "/config/robot.local.yaml"
 
 
-def find_local_overlay(local_params_path):
-    """The path of the on-site overlay when it holds parameters, else None.
+ALLOWED_OVERLAY_NODE_NAMES = ("localization_node",)
+PARAMETERS_KEY = "ros__parameters"
+OVERLAY_LOGGER_NAME = "localization.launch"
+
+
+class LocalOverlay(NamedTuple):
+    applied_path: str  # the copy every node reads: the bytes that were checked, not the file that may change meanwhile
+    source_path: str
+    sha256: str
+    parameter_names: tuple  # "node.parameter", for the log
+
+
+def is_scalar_parameter_value(value):
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return isinstance(value, (bool, int, str))
+
+
+def is_valid_parameter_value(value):
+    """A scalar, or a non-empty array of scalars that all have the same type (what rcl can read)."""
+    if isinstance(value, list):
+        return (
+            len(value) > 0
+            and all(is_scalar_parameter_value(item) for item in value)
+            and len({type(item) for item in value}) == 1
+        )
+    return is_scalar_parameter_value(value)
+
+
+def check_overlay_shape(source_path, content):
+    """Return the "node.parameter" names of a well-formed overlay, else raise RuntimeError naming the file and the problem.
+
+    Well-formed: a mapping of node name -> {ros__parameters: non-empty mapping of name -> valid value}, and only the
+    nodes in ALLOWED_OVERLAY_NODE_NAMES. Everything else (safety_gate_node and its ceilings, wildcards such as /**,
+    nodes the viewer does not tune) must go through robot.yaml and a PR, so a file on the robot cannot lift a limit.
+    """
+    if not isinstance(content, dict):
+        raise RuntimeError(f"{source_path}: the top level must be a mapping of node name to parameters")  # noqa: TRY004 (one error type for the launch)
+    parameter_names = []
+    for node_name, node_content in content.items():
+        if node_name not in ALLOWED_OVERLAY_NODE_NAMES:
+            raise RuntimeError(
+                f"{source_path}: node '{node_name}' is not allowed in the overlay "
+                f"(allowed: {', '.join(ALLOWED_OVERLAY_NODE_NAMES)})"
+            )
+        parameters = node_content.get(PARAMETERS_KEY) if isinstance(node_content, dict) else None
+        if not isinstance(parameters, dict) or not parameters:
+            raise RuntimeError(f"{source_path}: node '{node_name}' needs a non-empty '{PARAMETERS_KEY}' mapping")
+        for parameter_name, value in parameters.items():
+            if not isinstance(parameter_name, str) or not is_valid_parameter_value(value):
+                raise RuntimeError(
+                    f"{source_path}: node '{node_name}' parameter '{parameter_name}' must be a finite scalar "
+                    "or a non-empty array of one type"
+                )
+            parameter_names.append(f"{node_name}.{parameter_name}")
+    return tuple(parameter_names)
+
+
+def write_applied_copy(raw_bytes):
+    directory = tempfile.mkdtemp(prefix="lightnav_localization_local_")
+    atexit.register(shutil.rmtree, directory, ignore_errors=True)
+    applied_path = Path(directory) / "robot.local.yaml"
+    applied_path.write_bytes(raw_bytes)
+    return str(applied_path)
+
+
+def read_local_overlay(local_config_path):
+    """The checked overlay, or None when there is nothing to apply.
 
     The overlay is optional: no file, a directory (what Docker makes of a missing bind-mount source) and a file
-    without any YAML content (empty, or comments only) all mean "nothing tuned on site". A file with content that
-    is not valid YAML is an error: starting with half of the site values silently dropped would be worse.
+    without any YAML content (empty, or comments only) all mean "nothing tuned on site". Anything else must be
+    readable, valid YAML of the shape check_overlay_shape accepts, or the launch stops: starting with half of the
+    site values silently dropped would be worse. The file is read once; the nodes get a copy of exactly these bytes.
     (lightnav_bringup/launch/robot.launch.py has the same rule; the two packages do not depend on each other.)
     """
-    if not local_params_path:
+    if not local_config_path:
         return None
-    local_params = Path(local_params_path)
-    if not local_params.is_file():
+    source = Path(local_config_path)
+    if not source.is_file():
         return None
     try:
-        content = yaml.safe_load(local_params.read_text(encoding="utf-8"))
-    except yaml.YAMLError as error:
-        raise RuntimeError(f"{local_params} is not valid YAML: {error}") from error
-    return None if content is None else str(local_params)
+        raw_bytes = source.read_bytes()
+        content = yaml.safe_load(raw_bytes.decode("utf-8"))
+    except OSError as error:
+        raise RuntimeError(f"{source} cannot be read: {error}") from error
+    except (UnicodeDecodeError, yaml.YAMLError) as error:
+        raise RuntimeError(f"{source} is not valid YAML: {error}") from error
+    if content is None:
+        return None
+    parameter_names = check_overlay_shape(source, content)
+    overlay = LocalOverlay(
+        applied_path=write_applied_copy(raw_bytes),
+        source_path=str(source),
+        sha256=hashlib.sha256(raw_bytes).hexdigest(),
+        parameter_names=parameter_names,
+    )
+    launch.logging.get_logger(OVERLAY_LOGGER_NAME).info(
+        f"applied {overlay.source_path} sha256={overlay.sha256} parameters: {', '.join(parameter_names)}"
+    )
+    return overlay
 
 
 def build_parameters(params_file, local_params_file, overrides):
     """Parameters of localization_node: params_file, then the on-site overlay, then the launch arguments (the later wins)."""
     parameters = [params_file]
-    local_overlay = find_local_overlay(local_params_file)
+    local_overlay = read_local_overlay(local_params_file)
     if local_overlay is not None:
-        parameters.append(local_overlay)
+        parameters.append(local_overlay.applied_path)
     parameters.append(overrides)
     return parameters
 

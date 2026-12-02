@@ -1,10 +1,14 @@
-"""The structure of what robot.launch.py passes to every node: robot.yaml first, then robot.local.yaml when it exists.
+"""What robot.launch.py passes to every node: robot.yaml first, then a checked copy of robot.local.yaml when it exists.
 
 No node is started here (test_robot_launch_local_overlay.py checks that an overlaid value reaches a running node).
-Later parameter files win in ROS 2, so the order of the list is the whole contract.
+Later parameter files win in ROS 2, so the order of the list is the first part of the contract; the second part is
+that the overlay can only hold the nodes the viewer tunes (never safety_gate_node's ceilings) in a shape rcl accepts,
+and that every node reads the bytes that were checked.
 """
 
+import hashlib
 import importlib.util
+import os
 from pathlib import Path
 
 import pytest
@@ -20,7 +24,11 @@ EXPECTED_NODE_NAMES = (
     "controller_node",
     "safety_gate_node",
 )
-VALID_OVERLAY = "controller_node:\n  ros__parameters:\n    v_max: 0.25\n"
+VALID_OVERLAY = (
+    "controller_node:\n  ros__parameters:\n    v_max: 0.25\n    arc_candidate_count: 7\n"
+    "obstacle_monitor:\n  ros__parameters:\n    stop_zone_x_m: 0.40\n"
+    "lightnav_mission:\n  ros__parameters:\n    default_arrival_radius_m: 1.50\n"
+)
 
 
 def load_robot_launch_module():
@@ -42,6 +50,14 @@ def robot_config_path(tmp_path):
     return path
 
 
+def launch_configurations_for(robot_config_path, overlay_path, safety_gate="true"):
+    return {
+        "robot_config": str(robot_config_path),
+        "robot_local_config": str(overlay_path),
+        "safety_gate": safety_gate,
+    }
+
+
 def collect_node_parameters(robot_launch, monkeypatch, launch_configurations):
     """Run launch_setup and return {node name: [evaluated parameter file paths]} of the nodes it creates."""
     collected = {}
@@ -61,23 +77,70 @@ def collect_node_parameters(robot_launch, monkeypatch, launch_configurations):
     }
 
 
-def test_overlay_is_passed_after_robot_config_to_every_node(robot_launch, robot_config_path, tmp_path, monkeypatch):
+def test_overlay_copy_is_passed_after_robot_config_to_every_node(
+    robot_launch, robot_config_path, tmp_path, monkeypatch
+):
     overlay_path = tmp_path / "robot.local.yaml"
     overlay_path.write_text(VALID_OVERLAY, encoding="utf-8")
 
     node_parameters = collect_node_parameters(
-        robot_launch,
-        monkeypatch,
-        {
-            "robot_config": str(robot_config_path),
-            "robot_local_config": str(overlay_path),
-            "safety_gate": "true",
-        },
+        robot_launch, monkeypatch, launch_configurations_for(robot_config_path, overlay_path)
     )
 
     assert set(node_parameters) == set(EXPECTED_NODE_NAMES)
+    applied_paths = set()
     for name, parameter_files in node_parameters.items():
-        assert parameter_files == [robot_config_path, overlay_path], name
+        assert len(parameter_files) == 2, name
+        assert parameter_files[0] == robot_config_path, name
+        applied_paths.add(parameter_files[1])
+    # Every node gets the same copy, with the bytes that were checked.
+    assert len(applied_paths) == 1
+    (applied_path,) = applied_paths
+    assert applied_path != overlay_path
+    assert applied_path.read_text(encoding="utf-8") == VALID_OVERLAY
+
+
+def test_nodes_read_the_checked_bytes_even_when_the_file_changes_afterwards(
+    robot_launch, robot_config_path, tmp_path, monkeypatch
+):
+    overlay_path = tmp_path / "robot.local.yaml"
+    overlay_path.write_text(VALID_OVERLAY, encoding="utf-8")
+    node_parameters = collect_node_parameters(
+        robot_launch, monkeypatch, launch_configurations_for(robot_config_path, overlay_path)
+    )
+
+    # What a viewer writing in place (or a rename) could do before the node processes start.
+    overlay_path.write_text("safety_gate_node:\n  ros__parameters:\n    v_max_ceiling: .nan\n", encoding="utf-8")
+
+    for parameter_files in node_parameters.values():
+        assert parameter_files[1].read_text(encoding="utf-8") == VALID_OVERLAY
+
+
+def test_applied_overlay_sha256_and_parameter_names_are_logged_at_info(robot_launch, tmp_path, monkeypatch):
+    overlay_path = tmp_path / "robot.local.yaml"
+    overlay_path.write_text(VALID_OVERLAY, encoding="utf-8")
+    messages = []
+
+    class RecordingLogger:
+        def info(self, message):
+            messages.append(message)
+
+    monkeypatch.setattr(robot_launch.launch.logging, "get_logger", lambda name: RecordingLogger())
+
+    overlay = robot_launch.read_local_overlay(str(overlay_path))
+
+    expected_hash = hashlib.sha256(VALID_OVERLAY.encode("utf-8")).hexdigest()
+    assert overlay.sha256 == expected_hash
+    assert len(messages) == 1
+    assert expected_hash in messages[0]
+    assert str(overlay_path) in messages[0]
+    for parameter_name in (
+        "controller_node.v_max",
+        "controller_node.arc_candidate_count",
+        "obstacle_monitor.stop_zone_x_m",
+        "lightnav_mission.default_arrival_radius_m",
+    ):
+        assert parameter_name in messages[0]
 
 
 @pytest.mark.parametrize(
@@ -97,18 +160,20 @@ def test_missing_or_contentless_overlay_leaves_only_robot_config(
         overlay_path.write_text(overlay_content, encoding="utf-8")
 
     node_parameters = collect_node_parameters(
-        robot_launch,
-        monkeypatch,
-        {
-            "robot_config": str(robot_config_path),
-            "robot_local_config": str(overlay_path),
-            "safety_gate": "true",
-        },
+        robot_launch, monkeypatch, launch_configurations_for(robot_config_path, overlay_path)
     )
 
     assert set(node_parameters) == set(EXPECTED_NODE_NAMES)
     for name, parameter_files in node_parameters.items():
         assert parameter_files == [robot_config_path], name
+
+
+def test_empty_overlay_argument_leaves_only_robot_config(robot_launch, robot_config_path, monkeypatch):
+    node_parameters = collect_node_parameters(
+        robot_launch, monkeypatch, launch_configurations_for(robot_config_path, "")
+    )
+
+    assert all(parameter_files == [robot_config_path] for parameter_files in node_parameters.values())
 
 
 def test_overlay_that_is_a_directory_is_ignored(robot_launch, robot_config_path, tmp_path, monkeypatch):
@@ -117,33 +182,114 @@ def test_overlay_that_is_a_directory_is_ignored(robot_launch, robot_config_path,
     overlay_directory.mkdir()
 
     node_parameters = collect_node_parameters(
-        robot_launch,
-        monkeypatch,
-        {
-            "robot_config": str(robot_config_path),
-            "robot_local_config": str(overlay_directory),
-            "safety_gate": "false",
-        },
+        robot_launch, monkeypatch, launch_configurations_for(robot_config_path, overlay_directory, safety_gate="false")
     )
 
     assert "safety_gate_node" not in node_parameters
     assert all(parameter_files == [robot_config_path] for parameter_files in node_parameters.values())
 
 
-def test_overlay_that_is_not_valid_yaml_stops_the_launch(robot_launch, robot_config_path, tmp_path, monkeypatch):
-    overlay_path = tmp_path / "robot.local.yaml"
-    overlay_path.write_text("controller_node: [unclosed\n", encoding="utf-8")
+def assert_launch_stops(robot_launch, robot_config_path, overlay_path, monkeypatch, message_pattern):
+    with pytest.raises(RuntimeError, match=message_pattern) as raised:
+        collect_node_parameters(robot_launch, monkeypatch, launch_configurations_for(robot_config_path, overlay_path))
+    assert str(overlay_path) in str(raised.value)
 
-    with pytest.raises(RuntimeError, match="not valid YAML"):
-        collect_node_parameters(
-            robot_launch,
-            monkeypatch,
-            {
-                "robot_config": str(robot_config_path),
-                "robot_local_config": str(overlay_path),
-                "safety_gate": "true",
-            },
-        )
+
+@pytest.mark.parametrize(
+    ("overlay_content", "rejected_node_name"),
+    [
+        pytest.param(
+            "safety_gate_node:\n  ros__parameters:\n    v_max_ceiling: 3.0\n", "safety_gate_node", id="safety-gate-ceiling"
+        ),
+        pytest.param(
+            "safety_gate_node:\n  ros__parameters:\n    v_max_ceiling: .nan\n", "safety_gate_node", id="safety-gate-nan"
+        ),
+        pytest.param("/**:\n  ros__parameters:\n    v_max_ceiling: 2.5\n", "/**", id="wildcard"),
+        pytest.param("/controller_node:\n  ros__parameters:\n    v_max: 0.2\n", "/controller_node", id="slash-name"),
+        pytest.param("pose_adapter_node:\n  ros__parameters:\n    x: 1.0\n", "pose_adapter_node", id="pose-adapter"),
+        pytest.param("planner_node:\n  ros__parameters:\n    x: 1.0\n", "planner_node", id="planner"),
+        pytest.param("localization_node:\n  ros__parameters:\n    x: 1.0\n", "localization_node", id="localization"),
+        pytest.param(
+            VALID_OVERLAY + "safety_gate_node:\n  ros__parameters:\n    w_max_ceiling: 9.0\n",
+            "safety_gate_node",
+            id="allowed-nodes-do-not-excuse-a-forbidden-one",
+        ),
+    ],
+)
+def test_node_outside_the_allowlist_stops_the_launch_naming_file_and_node(
+    robot_launch, robot_config_path, tmp_path, monkeypatch, overlay_content, rejected_node_name
+):
+    overlay_path = tmp_path / "robot.local.yaml"
+    overlay_path.write_text(overlay_content, encoding="utf-8")
+
+    with pytest.raises(RuntimeError) as raised:
+        collect_node_parameters(robot_launch, monkeypatch, launch_configurations_for(robot_config_path, overlay_path))
+
+    assert str(overlay_path) in str(raised.value)
+    assert f"'{rejected_node_name}'" in str(raised.value)
+    assert "not allowed" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    "overlay_content",
+    [
+        pytest.param("controller_node: [unclosed\n", id="broken-syntax"),
+        pytest.param("- controller_node\n- obstacle_monitor\n", id="top-level-list"),
+        pytest.param("just a string\n", id="top-level-scalar"),
+        pytest.param("controller_node:\n  ros__parameters:\n", id="empty-ros-parameters"),
+        pytest.param("controller_node:\n", id="node-without-content"),
+        pytest.param("controller_node:\n  v_max: 0.25\n", id="no-ros-parameters-key"),
+        pytest.param("controller_node:\n  ros__parameters: 0.25\n", id="ros-parameters-not-a-mapping"),
+        pytest.param("controller_node:\n  ros__parameters:\n    v_max: .nan\n", id="nan-value"),
+        pytest.param("controller_node:\n  ros__parameters:\n    v_max: .inf\n", id="inf-value"),
+        pytest.param("controller_node:\n  ros__parameters:\n    v_max: {a: 1.0}\n", id="mapping-value"),
+        pytest.param("controller_node:\n  ros__parameters:\n    v_max: null\n", id="null-value"),
+        pytest.param("controller_node:\n  ros__parameters:\n    values: [1, 2.5]\n", id="mixed-array"),
+        pytest.param("controller_node:\n  ros__parameters:\n    values: []\n", id="empty-array"),
+        pytest.param("controller_node:\n  ros__parameters:\n    values: [[1.0], [2.0]]\n", id="nested-array"),
+    ],
+)
+def test_malformed_overlay_stops_the_launch_naming_the_file(
+    robot_launch, robot_config_path, tmp_path, monkeypatch, overlay_content
+):
+    overlay_path = tmp_path / "robot.local.yaml"
+    overlay_path.write_text(overlay_content, encoding="utf-8")
+
+    assert_launch_stops(robot_launch, robot_config_path, overlay_path, monkeypatch, "valid YAML|must be|needs a non-empty")
+
+
+def test_overlay_that_is_not_utf8_stops_the_launch(robot_launch, robot_config_path, tmp_path, monkeypatch):
+    overlay_path = tmp_path / "robot.local.yaml"
+    overlay_path.write_bytes(b"controller_node:\n  ros__parameters:\n    v_max: \xff\xfe\n")
+
+    assert_launch_stops(robot_launch, robot_config_path, overlay_path, monkeypatch, "not valid YAML")
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read a file with mode 000")
+def test_overlay_that_cannot_be_read_stops_the_launch(robot_launch, robot_config_path, tmp_path, monkeypatch):
+    overlay_path = tmp_path / "robot.local.yaml"
+    overlay_path.write_text(VALID_OVERLAY, encoding="utf-8")
+    overlay_path.chmod(0o000)
+    try:
+        assert_launch_stops(robot_launch, robot_config_path, overlay_path, monkeypatch, "cannot be read")
+    finally:
+        overlay_path.chmod(0o600)
+
+
+def test_overlay_values_of_the_viewer_form_are_accepted(robot_launch, tmp_path):
+    overlay_path = tmp_path / "robot.local.yaml"
+    overlay_path.write_text(
+        "# written by the viewer\ncontroller_node:\n  ros__parameters:\n    v_max: 0.30\n    waypoints: [1.0, 2.0]\n",
+        encoding="utf-8",
+    )
+
+    overlay = robot_launch.read_local_overlay(str(overlay_path))
+
+    assert overlay.parameter_names == ("controller_node.v_max", "controller_node.waypoints")
+
+
+def test_allowlist_is_exactly_the_nodes_the_viewer_tunes(robot_launch):
+    assert robot_launch.ALLOWED_OVERLAY_NODE_NAMES == ("obstacle_monitor", "controller_node", "lightnav_mission")
 
 
 def test_overlay_argument_defaults_to_the_container_path(robot_launch):

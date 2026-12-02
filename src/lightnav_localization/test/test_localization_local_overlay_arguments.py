@@ -1,7 +1,8 @@
-"""The structure of the parameters localization.launch.py passes to localization_node.
+"""The parameters localization.launch.py passes to localization_node.
 
-Order (the later one wins in ROS 2): params_file, then robot.local.yaml (site tuning written by tsukuchalle_viewer)
-when it holds parameters, then the launch arguments mode / map_file / map_yaml. No node is started here.
+Order (the later one wins in ROS 2): params_file, then a checked copy of robot.local.yaml (site tuning written by
+tsukuchalle_viewer) when it holds parameters, then the launch arguments mode / map_file / map_yaml. Only
+localization_node may appear in the overlay, in a shape rcl accepts. No node is started here.
 """
 
 import importlib.util
@@ -74,11 +75,25 @@ def test_overlay_comes_after_params_file_and_before_the_launch_arguments(
         localization_launch, monkeypatch, build_launch_configurations(params_file_path, overlay_path, mode="mapping")
     )
 
-    assert parameters == [
-        str(params_file_path),
-        str(overlay_path),
-        {"mode": "mapping", "map_file": "/data/map/map.pcd", "map_yaml": "/data/map/map.yaml"},
-    ]
+    assert len(parameters) == 3
+    assert parameters[0] == str(params_file_path)
+    assert parameters[1] != str(overlay_path)
+    assert Path(parameters[1]).read_text(encoding="utf-8") == VALID_OVERLAY
+    assert parameters[2] == {"mode": "mapping", "map_file": "/data/map/map.pcd", "map_yaml": "/data/map/map.yaml"}
+
+
+def test_node_reads_the_checked_bytes_even_when_the_file_changes_afterwards(
+    localization_launch, params_file_path, tmp_path, monkeypatch
+):
+    overlay_path = tmp_path / "robot.local.yaml"
+    overlay_path.write_text(VALID_OVERLAY, encoding="utf-8")
+    parameters = collect_node_parameters(
+        localization_launch, monkeypatch, build_launch_configurations(params_file_path, overlay_path)
+    )
+
+    overlay_path.write_text("localization_node:\n  ros__parameters:\n    gps_min_interval_s: .nan\n", encoding="utf-8")
+
+    assert Path(parameters[1]).read_text(encoding="utf-8") == VALID_OVERLAY
 
 
 @pytest.mark.parametrize(
@@ -106,14 +121,63 @@ def test_missing_or_contentless_overlay_leaves_the_parameters_as_before(
     ]
 
 
-def test_overlay_that_is_not_valid_yaml_stops_the_launch(localization_launch, params_file_path, tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "overlay_content",
+    [
+        pytest.param("localization_node: [unclosed\n", id="broken-syntax"),
+        pytest.param("- localization_node\n", id="top-level-list"),
+        pytest.param("localization_node:\n  ros__parameters:\n", id="empty-ros-parameters"),
+        pytest.param("localization_node:\n  gps_min_interval_s: 2.0\n", id="no-ros-parameters-key"),
+        pytest.param("localization_node:\n  ros__parameters:\n    gps_min_interval_s: .nan\n", id="nan-value"),
+        pytest.param("localization_node:\n  ros__parameters:\n    gps_min_interval_s: {a: 1.0}\n", id="mapping-value"),
+        pytest.param("localization_node:\n  ros__parameters:\n    values: [1, 2.5]\n", id="mixed-array"),
+    ],
+)
+def test_malformed_overlay_stops_the_launch_naming_the_file(
+    localization_launch, params_file_path, tmp_path, monkeypatch, overlay_content
+):
     overlay_path = tmp_path / "robot.local.yaml"
-    overlay_path.write_text("localization_node: [unclosed\n", encoding="utf-8")
+    overlay_path.write_text(overlay_content, encoding="utf-8")
 
-    with pytest.raises(RuntimeError, match="not valid YAML"):
+    with pytest.raises(RuntimeError) as raised:
         collect_node_parameters(
             localization_launch, monkeypatch, build_launch_configurations(params_file_path, overlay_path)
         )
+
+    assert str(overlay_path) in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("overlay_content", "rejected_node_name"),
+    [
+        pytest.param("safety_gate_node:\n  ros__parameters:\n    v_max_ceiling: 3.0\n", "safety_gate_node", id="safety-gate"),
+        pytest.param("/**:\n  ros__parameters:\n    gps_min_interval_s: 2.0\n", "/**", id="wildcard"),
+        pytest.param("controller_node:\n  ros__parameters:\n    v_max: 0.2\n", "controller_node", id="nav-node"),
+        pytest.param(
+            VALID_OVERLAY + "pose_adapter_node:\n  ros__parameters:\n    x: 1.0\n",
+            "pose_adapter_node",
+            id="allowed-node-does-not-excuse-another",
+        ),
+    ],
+)
+def test_node_other_than_localization_node_stops_the_launch_naming_file_and_node(
+    localization_launch, params_file_path, tmp_path, monkeypatch, overlay_content, rejected_node_name
+):
+    overlay_path = tmp_path / "robot.local.yaml"
+    overlay_path.write_text(overlay_content, encoding="utf-8")
+
+    with pytest.raises(RuntimeError) as raised:
+        collect_node_parameters(
+            localization_launch, monkeypatch, build_launch_configurations(params_file_path, overlay_path)
+        )
+
+    assert str(overlay_path) in str(raised.value)
+    assert f"'{rejected_node_name}'" in str(raised.value)
+    assert "not allowed" in str(raised.value)
+
+
+def test_allowlist_is_localization_node_only(localization_launch):
+    assert localization_launch.ALLOWED_OVERLAY_NODE_NAMES == ("localization_node",)
 
 
 def test_overlay_argument_defaults_to_the_container_path(localization_launch):

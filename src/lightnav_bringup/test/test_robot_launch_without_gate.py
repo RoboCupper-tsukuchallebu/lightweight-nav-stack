@@ -38,7 +38,8 @@ def generate_test_description():
         PythonLaunchDescriptionSource(
             str(Path(get_package_share_directory("lightnav_bringup")) / "launch" / "robot.launch.py")
         ),
-        launch_arguments={"safety_gate": "false", "robot_config": str(ROBOT_CONFIG_PATH)}.items(),
+        # robot_local_config is empty: a /config/robot.local.yaml on the machine running the test must not change the result.
+        launch_arguments={"safety_gate": "false", "robot_config": str(ROBOT_CONFIG_PATH), "robot_local_config": ""}.items(),
     )
     return LaunchDescription([robot_launch, launch_testing.actions.ReadyToTest()])
 
