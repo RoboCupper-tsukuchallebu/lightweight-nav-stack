@@ -24,6 +24,13 @@
 # and scripts/deploy.sh never sends, deletes or compares it. The whole ./config directory is mounted read-only (in addition to the
 # files below) because a bind mount of a single file that does not exist yet would make Docker create a directory in its place, and
 # a single-file mount keeps pointing at the old inode when the file is replaced by writing a new one and renaming it.
+#
+# `gamepad-waypoints` (lightnav_mission gamepad_waypoints, Issue #109) registers a waypoint with a pad button (default RB = 5) and undoes the last one
+# (LB = 4). It publishes no /cmd_vel and sends no mission goal; it reads /joy, /lightnav/localization/odom and /lightnav/localization/status.
+# A start makes a new ./data/waypoints/gamepad_<UTC date and time>.yaml; a restart makes another file, so to carry on in the previous one
+# put LIGHTNAV_GAMEPAD_RESUME_FILE=/data/waypoints/gamepad_<...>.yaml in .env (docker/README.md).
+# Start: docker compose up -d gamepad-waypoints   Stop: docker compose stop gamepad-waypoints (SIGINT; a point is saved at each press, nothing is lost).
+# With an override that replaces the DDS profile (e.g. docker/config/field/), give this service the same /fastdds_profiles.xml mount as nav.
 x-ros-common: &ros-common
   image: lightnav:latest
   network_mode: host
@@ -69,4 +76,18 @@ services:
       - ./config:/config:ro
       - ./config/robot.yaml:/config/robot.yaml:ro
       - ./config/localization_indoor.yaml:/config/localization_indoor.yaml:ro
+      - ./data:/data
+
+  gamepad-waypoints:
+    <<: *ros-common
+    # The executable is run directly: `ros2 run` ignores SIGINT in its own process, so `stop` (SIGINT to PID 1) would not reach the node and the 10 s timeout would SIGKILL it.
+    stop_signal: SIGINT
+    command:
+      - /ws/install/lib/lightnav_mission/gamepad_waypoints
+      - --ros-args
+      - -p
+      - output_directory:=/data/waypoints
+      - -p
+      - resume_file:=${LIGHTNAV_GAMEPAD_RESUME_FILE:-""}  # "" = a new file. A bare `resume_file:=` fails to parse in rcl
+    volumes:
       - ./data:/data
