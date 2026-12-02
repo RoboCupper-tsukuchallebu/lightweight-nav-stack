@@ -7,10 +7,10 @@
 # robot, not this file.
 #
 # It is the copy of the X13 file of 2026-11-30 (docker/config/field/x13-20261130/), made from robot.yaml of that day.
-# Differences of localization_node from robot.yaml, kept as they ran (src/lightnav_localization/test/test_localization_outdoor_nognss_params.py pins them):
+# Differences of localization_node from robot.yaml (src/lightnav_localization/test/test_localization_outdoor_nognss_params.py pins them):
 #   - GNSS off: gps_topic is a topic nobody publishes, allow_mapping_without_gps is true, gps_gate_mahalanobis is 10.0.
-#   - wheel_yaw_slip_threshold_rad (0.05 in robot.yaml) is absent here, so the slip detection is off (code default 0).
-#     OPEN QUESTION for the user: add it or not (adding it changes the setting that ran on 2026-11-30).
+# wheel_yaw_slip_threshold_rad (0.05) is the same as in robot.yaml: user decision 2026-12-02, wheel slip does not depend on
+# GNSS. The X13 file of 2026-11-30 did not have it, so this file differs from what ran that day by this one key.
 # Any other value changed in robot.yaml has to be changed here too.
 #
 # points_qos_reliability of obstacle_monitor also stays at its default (reliable) until tsukuchalle_drivers #19 is in.
@@ -88,6 +88,10 @@ localization_node:
     # the container does not (its 45 s limit is too short): call save_map before stopping to get a map with loops.
     # lidar_odom_gate_yaw_rad stays at the code default 0.1 (0.5 made another scene worse).
     loop_closure_enabled: true
+    # User decision 2026-12-02: the same as robot.yaml (wheel slip is a property of the wheels, with or without GNSS).
+    # When an accepted LiDAR match and the wheels disagree on the yaw between keyframes by more than this, the wheel yaw
+    # sigma is widened to at least the difference (0 = off).
+    wheel_yaw_slip_threshold_rad: 0.05
     # Same directory as the map localization reads: back up /data/map before starting mapping.
     map_output_dir: /data/map
     base_frame: base_footprint

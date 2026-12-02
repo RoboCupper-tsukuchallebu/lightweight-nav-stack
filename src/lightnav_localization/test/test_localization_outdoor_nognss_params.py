@@ -20,14 +20,12 @@ NODE_SOURCE_PATH = Path(__file__).resolve().parents[1] / "src" / "localization_n
 GNSS_TOPICS_IN_USE = ("/gps/fix", "/fix", "/fix_all", "/rtk/fix", "/rtk/fix_all", "/gnss/merged")
 DISABLED_GNSS_TOPIC = "/lightnav/gnss_disabled"
 
-# The keys of localization_node whose value or presence differs between the two files, as they ran on X13 on 2026-11-30.
+# The keys of localization_node whose value or presence differs between the two files.
+# (wheel_yaw_slip_threshold_rad is in both since the user decision of 2026-12-02.)
 EXPECTED_DIFFERENT_KEYS = {
     "gps_topic",
     "allow_mapping_without_gps",
     "gps_gate_mahalanobis",
-    # Absent in the no-GNSS file (slip detection off). Whether to add it is an open question for the user: if it is
-    # added, remove it from this set and say so in the PR.
-    "wheel_yaw_slip_threshold_rad",
 }
 
 
@@ -75,3 +73,11 @@ def test_only_the_known_keys_differ_from_robot_yaml():
 
 def test_robot_yaml_listens_to_the_merged_gnss_topic():
     assert read_localization_parameters(ROBOT_PARAMS_PATH)["gps_topic"] == "/gnss/merged"
+
+
+def test_wheel_slip_detection_and_loop_closure_are_on_without_gnss_too():
+    """User decision 2026-12-02: neither depends on GNSS."""
+    robot_parameters = read_localization_parameters(ROBOT_PARAMS_PATH)
+    nognss_parameters = read_localization_parameters(NOGNSS_PARAMS_PATH)
+    assert nognss_parameters["wheel_yaw_slip_threshold_rad"] == robot_parameters["wheel_yaw_slip_threshold_rad"] == 0.05
+    assert nognss_parameters["loop_closure_enabled"] is True

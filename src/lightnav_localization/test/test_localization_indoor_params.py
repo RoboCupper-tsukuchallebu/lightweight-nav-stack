@@ -40,3 +40,11 @@ def test_both_robot_parameter_files_use_the_external_gyro():
         with path.open() as params_file:
             parameters = yaml.safe_load(params_file)["localization_node"]["ros__parameters"]
         assert parameters["imu_topic"] == "/imu/data_raw", path.name
+
+
+def test_loop_closure_is_on_indoors_as_in_robot_yaml():
+    """User decision 2026-12-02: the indoor file replaces robot.yaml (not layered), so it must switch loop closure on itself."""
+    with ROBOT_PARAMS_PATH.open() as params_file:
+        robot_parameters = yaml.safe_load(params_file)["localization_node"]["ros__parameters"]
+    assert robot_parameters["loop_closure_enabled"] is True
+    assert read_indoor_parameters()["loop_closure_enabled"] is True

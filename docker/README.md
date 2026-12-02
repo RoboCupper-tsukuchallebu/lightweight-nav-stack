@@ -34,8 +34,9 @@ processes outside containers too, and do not start ROS during cleanup.
   GNSS, for localizing on a map whose GNSS fit is poor:
   `LIGHTNAV_LOCALIZATION_PARAMS=/config/localization_outdoor_nognss.yaml docker compose up -d localization`, then
   `set_initial_pose` with x, y, **z** and yaw of the start pose on the map (with z 0 the yaw match found no inliers).
-  It is not exactly `robot.yaml` minus GNSS: it has `gps_gate_mahalanobis: 10.0` and lacks
-  `wheel_yaw_slip_threshold_rad` (as it ran on X13); `test_localization_outdoor_nognss_params.py` pins the differences.
+  It is not exactly `robot.yaml` minus GNSS: it has `gps_gate_mahalanobis: 10.0` (it also has
+  `wheel_yaw_slip_threshold_rad: 0.05`, user decision 2026-12-02, which the X13 file of 2026-11-30 did not);
+  `test_localization_outdoor_nognss_params.py` pins the differences.
   Change a value of `robot.yaml` in both files. `deploy.sh` compares only `config/robot.yaml` of the robot.
 
 ## Indoors, without GNSS (Issue #43 section 12)
@@ -53,6 +54,9 @@ is selected with an environment variable of compose.
 3. Start localization with the same params file, put the vehicle on the mark in the same direction, and call
    `set_initial_pose` with (0, 0, 0) and yaw 0 (`covariance[35]` stays 0). Check that `state` becomes `TRACKING`.
 4. Drive, come back to the mark and record the difference of `/lightnav/pose` from (0, 0, 0).
+
+Loop closure is on indoors too (`loop_closure_enabled: true`, user decision 2026-12-02): `save_map` closes loops; the
+other loop keys are the code defaults (see the PR for the 50 m minimum path gap).
 
 The details (why `gps_topic` is a topic nobody publishes, the `set_initial_pose` call) are in
 `src/lightnav_localization/README.md`, section "室内（GNSS 無し）".
