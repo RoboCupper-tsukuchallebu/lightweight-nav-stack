@@ -152,7 +152,8 @@ def test_malformed_overlay_stops_the_launch_naming_the_file(
     [
         pytest.param("safety_gate_node:\n  ros__parameters:\n    v_max_ceiling: 3.0\n", "safety_gate_node", id="safety-gate"),
         pytest.param("/**:\n  ros__parameters:\n    gps_min_interval_s: 2.0\n", "/**", id="wildcard"),
-        pytest.param("controller_node:\n  ros__parameters:\n    v_max: 0.2\n", "controller_node", id="nav-node"),
+        pytest.param("/ns/localization_node:\n  ros__parameters:\n    x: 1.0\n", "/ns/localization_node", id="namespaced"),
+        pytest.param("planner_node:\n  ros__parameters:\n    x: 1.0\n", "planner_node", id="planner"),
         pytest.param(
             VALID_OVERLAY + "pose_adapter_node:\n  ros__parameters:\n    x: 1.0\n",
             "pose_adapter_node",
@@ -160,7 +161,7 @@ def test_malformed_overlay_stops_the_launch_naming_the_file(
         ),
     ],
 )
-def test_node_other_than_localization_node_stops_the_launch_naming_file_and_node(
+def test_node_outside_the_allowlist_stops_the_launch_naming_file_and_node(
     localization_launch, params_file_path, tmp_path, monkeypatch, overlay_content, rejected_node_name
 ):
     overlay_path = tmp_path / "robot.local.yaml"
@@ -176,8 +177,61 @@ def test_node_other_than_localization_node_stops_the_launch_naming_file_and_node
     assert "not allowed" in str(raised.value)
 
 
-def test_allowlist_is_localization_node_only(localization_launch):
-    assert localization_launch.ALLOWED_OVERLAY_NODE_NAMES == ("localization_node",)
+def test_allowlist_is_the_viewer_nodes_and_localization_node(localization_launch):
+    assert localization_launch.ALLOWED_OVERLAY_NODE_NAMES == (
+        "obstacle_monitor",
+        "controller_node",
+        "lightnav_mission",
+        "localization_node",
+    )
+
+
+def test_file_with_the_nodes_of_both_launches_is_accepted_and_passed_whole(
+    localization_launch, params_file_path, tmp_path, monkeypatch
+):
+    # One robot.local.yaml serves nav and localization; rcl ignores the sections of the nodes that are not in a process.
+    overlay_path = tmp_path / "robot.local.yaml"
+    overlay_content = (
+        "controller_node:\n  ros__parameters:\n    v_max: 0.25\n"
+        "obstacle_monitor:\n  ros__parameters:\n    stop_zone_x_m: 0.40\n"
+        "lightnav_mission:\n  ros__parameters:\n    default_arrival_radius_m: 1.50\n" + VALID_OVERLAY
+    )
+    overlay_path.write_text(overlay_content, encoding="utf-8")
+
+    parameters = collect_node_parameters(
+        localization_launch, monkeypatch, build_launch_configurations(params_file_path, overlay_path)
+    )
+
+    assert Path(parameters[1]).read_text(encoding="utf-8") == overlay_content
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["inf", "-inf", "nan", "Infinity", "1e3", "y", "n", "'yes'", '"no"', "'on'", "'1.5'", "'0x10'"],
+)
+def test_string_that_rcl_could_read_as_a_bool_or_a_number_stops_the_launch(
+    localization_launch, params_file_path, tmp_path, monkeypatch, value
+):
+    # PyYAML keeps these as strings, rcl turns plain y/n/yes/no/on/off into bools and inf/nan/1e3 into doubles.
+    overlay_path = tmp_path / "robot.local.yaml"
+    overlay_path.write_text(f"localization_node:\n  ros__parameters:\n    gps_topic: {value}\n", encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="must be a finite scalar") as raised:
+        collect_node_parameters(
+            localization_launch, monkeypatch, build_launch_configurations(params_file_path, overlay_path)
+        )
+
+    assert str(overlay_path) in str(raised.value)
+
+
+@pytest.mark.parametrize("value", ["/fix", "/gnss/merged", "base_footprint", "1.0", "true"])
+def test_ordinary_values_are_accepted(localization_launch, tmp_path, value):
+    overlay_path = tmp_path / "robot.local.yaml"
+    overlay_path.write_text(f"localization_node:\n  ros__parameters:\n    gps_topic: {value}\n", encoding="utf-8")
+
+    overlay = localization_launch.read_local_overlay(str(overlay_path))
+
+    assert overlay.parameter_names == ("localization_node.gps_topic",)
 
 
 def test_overlay_argument_defaults_to_the_container_path(localization_launch):

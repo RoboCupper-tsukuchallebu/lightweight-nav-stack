@@ -5,8 +5,9 @@ Launch arguments:
   robot_local_config
                 YAML with the parameters tuned on site (default /config/robot.local.yaml, written by tsukuchalle_viewer).
                 Read after robot_config, so its values win. A missing, empty or comment-only file is ignored. Only
-                obstacle_monitor, controller_node and lightnav_mission may appear in it (never safety_gate_node, a wildcard
-                or another node), and every node needs a non-empty ros__parameters mapping of scalars or uniform arrays;
+                obstacle_monitor, controller_node, lightnav_mission and localization_node may appear in it (the same list
+                as localization.launch.py: one file serves both, and a node ignores the sections of the others; never
+                safety_gate_node, a wildcard, a namespace or another node), and every node needs a non-empty ros__parameters mapping of scalars or uniform arrays;
                 anything else stops the launch with the file and the node named. The file is read once and the nodes get
                 a copy of the checked bytes; its sha256 and parameter names are logged at INFO.
   safety_gate   "true" (default) also starts safety_gate_node, the only node of the stack that publishes /cmd_vel.
@@ -51,7 +52,9 @@ SAFETY_GATE_NODE = ("lightnav_safety_gate", "safety_gate_node", "safety_gate_nod
 DEFAULT_ROBOT_LOCAL_CONFIG = "/config/robot.local.yaml"
 
 
-ALLOWED_OVERLAY_NODE_NAMES = ("obstacle_monitor", "controller_node", "lightnav_mission")
+# The nodes of robot.local.yaml: the viewer's three (nav) and localization_node. The same list in both launch files, because one file
+# serves both launches and rcl ignores the section of a node that is not in the process. safety_gate_node and the rest are not here.
+ALLOWED_OVERLAY_NODE_NAMES = ("obstacle_monitor", "controller_node", "lightnav_mission", "localization_node")
 PARAMETERS_KEY = "ros__parameters"
 OVERLAY_LOGGER_NAME = "robot.launch"
 
@@ -63,10 +66,34 @@ class LocalOverlay(NamedTuple):
     parameter_names: tuple  # "node.parameter", for the log
 
 
+# What rcl reads as a bool from a plain scalar, besides true/false. PyYAML reads some of these as strings (y, n), rcl does not.
+BOOLEAN_LIKE_WORDS = frozenset({"y", "n", "yes", "no", "on", "off", "true", "false"})
+
+
+def is_string_that_rcl_could_read_differently(text):
+    """A string that rcl may turn into a bool or a number although PyYAML kept it a string (y, 1e3, inf, Infinity, nan, 0x10).
+
+    The check does not look at quotes: such a string is rejected even when it is quoted, which is simpler than
+    reproducing both parsers. No parameter the overlay may set needs one.
+    """
+    stripped = text.strip()
+    if stripped.lower() in BOOLEAN_LIKE_WORDS:
+        return True
+    for convert in (float, lambda candidate: int(candidate, 0)):
+        try:
+            convert(stripped)
+        except ValueError:
+            continue
+        return True
+    return False
+
+
 def is_scalar_parameter_value(value):
     if isinstance(value, float):
         return math.isfinite(value)
-    return isinstance(value, (bool, int, str))
+    if isinstance(value, str):
+        return not is_string_that_rcl_could_read_differently(value)
+    return isinstance(value, (bool, int))
 
 
 def is_valid_parameter_value(value):
@@ -85,7 +112,7 @@ def check_overlay_shape(source_path, content):
 
     Well-formed: a mapping of node name -> {ros__parameters: non-empty mapping of name -> valid value}, and only the
     nodes in ALLOWED_OVERLAY_NODE_NAMES. Everything else (safety_gate_node and its ceilings, wildcards such as /**,
-    nodes the viewer does not tune) must go through robot.yaml and a PR, so a file on the robot cannot lift a limit.
+    nodes the viewer does not tune, namespaced names) must go through robot.yaml and a PR, so a file on the robot cannot lift a limit.
     """
     if not isinstance(content, dict):
         raise RuntimeError(f"{source_path}: the top level must be a mapping of node name to parameters")  # noqa: TRY004 (one error type for the launch)
@@ -103,7 +130,7 @@ def check_overlay_shape(source_path, content):
             if not isinstance(parameter_name, str) or not is_valid_parameter_value(value):
                 raise RuntimeError(
                     f"{source_path}: node '{node_name}' parameter '{parameter_name}' must be a finite scalar "
-                    "or a non-empty array of one type"
+                    "or a non-empty array of one type (a string that reads as a bool or a number is refused)"
                 )
             parameter_names.append(f"{node_name}.{parameter_name}")
     return tuple(parameter_names)

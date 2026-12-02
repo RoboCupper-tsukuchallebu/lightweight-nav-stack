@@ -208,7 +208,8 @@ def assert_launch_stops(robot_launch, robot_config_path, overlay_path, monkeypat
         pytest.param("/controller_node:\n  ros__parameters:\n    v_max: 0.2\n", "/controller_node", id="slash-name"),
         pytest.param("pose_adapter_node:\n  ros__parameters:\n    x: 1.0\n", "pose_adapter_node", id="pose-adapter"),
         pytest.param("planner_node:\n  ros__parameters:\n    x: 1.0\n", "planner_node", id="planner"),
-        pytest.param("localization_node:\n  ros__parameters:\n    x: 1.0\n", "localization_node", id="localization"),
+        pytest.param("/ns/controller_node:\n  ros__parameters:\n    v_max: 0.2\n", "/ns/controller_node", id="namespaced"),
+        pytest.param("some_other_node:\n  ros__parameters:\n    x: 1.0\n", "some_other_node", id="unknown-node"),
         pytest.param(
             VALID_OVERLAY + "safety_gate_node:\n  ros__parameters:\n    w_max_ceiling: 9.0\n",
             "safety_gate_node",
@@ -288,8 +289,62 @@ def test_overlay_values_of_the_viewer_form_are_accepted(robot_launch, tmp_path):
     assert overlay.parameter_names == ("controller_node.v_max", "controller_node.waypoints")
 
 
-def test_allowlist_is_exactly_the_nodes_the_viewer_tunes(robot_launch):
-    assert robot_launch.ALLOWED_OVERLAY_NODE_NAMES == ("obstacle_monitor", "controller_node", "lightnav_mission")
+def test_allowlist_is_the_viewer_nodes_and_localization_node(robot_launch):
+    assert robot_launch.ALLOWED_OVERLAY_NODE_NAMES == (
+        "obstacle_monitor",
+        "controller_node",
+        "lightnav_mission",
+        "localization_node",
+    )
+
+
+def test_file_with_the_nodes_of_both_launches_is_accepted_and_passed_whole(
+    robot_launch, robot_config_path, tmp_path, monkeypatch
+):
+    # One robot.local.yaml serves nav and localization; rcl ignores the sections of the nodes that are not in a process.
+    overlay_path = tmp_path / "robot.local.yaml"
+    overlay_content = VALID_OVERLAY + "localization_node:\n  ros__parameters:\n    gps_min_interval_s: 2.0\n"
+    overlay_path.write_text(overlay_content, encoding="utf-8")
+
+    node_parameters = collect_node_parameters(
+        robot_launch, monkeypatch, launch_configurations_for(robot_config_path, overlay_path)
+    )
+
+    for parameter_files in node_parameters.values():
+        assert parameter_files[1].read_text(encoding="utf-8") == overlay_content
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["inf", "-inf", "nan", "Infinity", "-Infinity", "1e3", "1E-2", "y", "n", "Y", "'yes'", '"no"', "'on'", "'false'", "'1.5'", "'0x10'", "'12'"],
+)
+def test_string_that_rcl_could_read_as_a_bool_or_a_number_stops_the_launch(
+    robot_launch, robot_config_path, tmp_path, monkeypatch, value
+):
+    # PyYAML keeps these as strings, rcl turns plain y/n/yes/no/on/off into bools and inf/nan/1e3 into doubles.
+    overlay_path = tmp_path / "robot.local.yaml"
+    overlay_path.write_text(f"controller_node:\n  ros__parameters:\n    v_max: {value}\n", encoding="utf-8")
+
+    assert_launch_stops(robot_launch, robot_config_path, overlay_path, monkeypatch, "must be a finite scalar")
+
+
+def test_string_in_an_array_that_rcl_could_read_differently_stops_the_launch(
+    robot_launch, robot_config_path, tmp_path, monkeypatch
+):
+    overlay_path = tmp_path / "robot.local.yaml"
+    overlay_path.write_text("controller_node:\n  ros__parameters:\n    names: [a, inf]\n", encoding="utf-8")
+
+    assert_launch_stops(robot_launch, robot_config_path, overlay_path, monkeypatch, "must be a finite scalar")
+
+
+@pytest.mark.parametrize("value", ["base_footprint", "/fix", "robot_1", "0.30", "7", "true", "-0.5", "[0.1, 0.2]"])
+def test_ordinary_values_are_accepted(robot_launch, tmp_path, value):
+    overlay_path = tmp_path / "robot.local.yaml"
+    overlay_path.write_text(f"controller_node:\n  ros__parameters:\n    some_parameter: {value}\n", encoding="utf-8")
+
+    overlay = robot_launch.read_local_overlay(str(overlay_path))
+
+    assert overlay.parameter_names == ("controller_node.some_parameter",)
 
 
 def test_overlay_argument_defaults_to_the_container_path(robot_launch):
