@@ -392,3 +392,31 @@ TEST_F(ControllerNodeAvoidWiring, RuntimeSpeedLimitChangesNextPublishedCommand) 
   ASSERT_TRUE(last_status_.has_value());
   EXPECT_NEAR(last_status_->commanded_linear_mps, 0.3, 1e-5);
 }
+
+TEST_F(ControllerNodeLifecycle, SecondSegmentParametersDefaultToDisabledAndAreReadOnly) {
+  EXPECT_FALSE(node_->get_parameter("arc_second_segment_enabled").as_bool());
+  EXPECT_DOUBLE_EQ(node_->get_parameter("arc_second_segment_length_m").as_double(), 0.4);
+  configureAndActivate();
+  const auto enabled_result = node_->set_parameter(rclcpp::Parameter("arc_second_segment_enabled", true));
+  EXPECT_FALSE(enabled_result.successful);
+  EXPECT_FALSE(enabled_result.reason.empty());
+  const auto length_result = node_->set_parameter(rclcpp::Parameter("arc_second_segment_length_m", 0.3));
+  EXPECT_FALSE(length_result.successful);
+  EXPECT_FALSE(length_result.reason.empty());
+}
+
+TEST_F(ControllerNodeLifecycle, ConfigureFailsWhenEnabledSecondSegmentIsNotShorterThanArc) {
+  for (const double invalid_length_m : {0.0, -0.1, 2.0, 3.0}) {
+    SCOPED_TRACE(invalid_length_m);
+    auto node = std::make_shared<lightnav_controller::ControllerNode>(rclcpp::NodeOptions().parameter_overrides({
+        rclcpp::Parameter("max_path_deviation_m", 2.5), rclcpp::Parameter("grid_frame", "base_footprint"),
+        rclcpp::Parameter("arc_second_segment_enabled", true),
+        rclcpp::Parameter("arc_second_segment_length_m", invalid_length_m)}));
+    EXPECT_NE(node->configure().label(), "inactive");
+  }
+  auto valid_node = std::make_shared<lightnav_controller::ControllerNode>(rclcpp::NodeOptions().parameter_overrides({
+      rclcpp::Parameter("max_path_deviation_m", 2.5), rclcpp::Parameter("grid_frame", "base_footprint"),
+      rclcpp::Parameter("arc_second_segment_enabled", true),
+      rclcpp::Parameter("arc_second_segment_length_m", 0.5)}));
+  EXPECT_EQ(valid_node->configure().label(), "inactive");
+}
