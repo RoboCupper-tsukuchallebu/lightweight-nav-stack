@@ -189,7 +189,11 @@ void ObstacleMonitorNode::applyParameters(const std::vector<rclcpp::Parameter> &
     if (name == "tf_timeout_s") {tfTimeout = value.as_double();}
     if (name == "blind_radius_m") {blindRadiusMeters_ = value.as_double();}
     if (name == "memory_max_age_s") {memoryMaxAgeSeconds_ = value.as_double();}
-    if (name == "scan_required") {isScanRequired_ = value.as_bool();}
+    if (name == "scan_required" && isScanRequired_ != value.as_bool()) {
+      isScanRequired_ = value.as_bool();
+      // The availability log is not kept up to date while the scan is required, so report from scratch.
+      hasReportedScanUnavailable_ = false;
+    }
   }
   parameters_ = updated;
   pointsTimeoutSeconds_ = pointsTimeout;
@@ -323,6 +327,7 @@ ObstacleMonitorNode::CallbackReturn ObstacleMonitorNode::on_activate(const rclcp
 {
   statusPublisher_->on_activate();
   gridPublisher_->on_activate();
+  hasReportedScanUnavailable_ = false;
   watchdogTimer_ = create_wall_timer(
     std::chrono::duration_cast<std::chrono::nanoseconds>(
       std::chrono::duration<double>(1.0 / watchdogHz_)),
