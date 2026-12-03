@@ -86,7 +86,7 @@ void projectLaserScan(
     const double angle = scan.angle_min + static_cast<double>(beamIndex) * scan.angle_increment;
     const Eigen::Vector3d pointInBase =
       baseFromSensor * Eigen::Vector3d(range * std::cos(angle), range * std::sin(angle), 0.0);
-    grid.addScanHit(pointInBase.x(), pointInBase.y());
+    grid.addScanHit(pointInBase.x(), pointInBase.y(), pointInBase.z());
   }
 }
 

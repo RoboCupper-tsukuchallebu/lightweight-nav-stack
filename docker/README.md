@@ -110,3 +110,132 @@ is selected with an environment variable of compose.
 
 The details (why `gps_topic` is a topic nobody publishes, the `set_initial_pose` call) are in
 `src/lightnav_localization/README.md`, section "室内（GNSS 無し）".
+
+## Where the image is built (`scripts/deploy.sh`)
+
+`scripts/deploy.sh` builds `lightnav:<sha>` in one of three places, chosen with environment variables (never write a host name
+or address into the repository). `LIGHTNAV_ROBOT_HOST` is always required.
+
+| Place | How | Transfer |
+|---|---|---|
+| Build machine (the normal way) | `LIGHTNAV_BUILD_HOST=<ssh destination>` (`LIGHTNAV_BUILD_ON=host` is the default when it is set) | `docker save \| docker load` through this machine |
+| The robot PC itself | `LIGHTNAV_BUILD_ON=robot` | none: cloned, checked out and built on the robot |
+| This machine (an x86_64 Linux machine, **not a Mac**) | `LIGHTNAV_BUILD_ON=local` | `docker save \| docker load` from this machine |
+
+Preview a choice: `LIGHTNAV_ROBOT_HOST=<ssh destination> LIGHTNAV_BUILD_ON=robot scripts/deploy.sh --dry-run [git-ref]` (or with
+`LIGHTNAV_BUILD_HOST=...` instead of `LIGHTNAV_BUILD_ON`). The same variables as a real run are required. A dry run uses no
+ssh and no docker, but it still runs `git fetch origin` (to show the commit a real run would deploy) and, like a real run,
+stops when the working tree is not clean.
+
+When the build machine does not answer, the script stops within `LIGHTNAV_SSH_CONNECT_TIMEOUT` seconds (default 10) and lists
+the other places. It does **not** switch by itself: building on the robot is heavy, so a person chooses it. For the same
+reason `LIGHTNAV_BUILD_HOST` equal to `LIGHTNAV_ROBOT_HOST` is refused (exit 2); say `LIGHTNAV_BUILD_ON=robot`.
+
+### A build machine behind a jump host
+
+`deploy.sh` has no option for an ssh `ProxyJump` (`-J`): it passes `LIGHTNAV_BUILD_HOST` and `LIGHTNAV_ROBOT_HOST` to `ssh` as
+the destination and nothing else. Every connection it makes is a plain `ssh <destination>`, so `~/.ssh/config` on this machine
+applies. For a build machine reachable only through a jump host (e.g. a VM behind its hypervisor host), define a `Host` alias
+there and pass the alias. The names below are placeholders; keep the real ones in your own `~/.ssh/config`, never in this
+repository.
+
+```
+# ~/.ssh/config on the machine that runs deploy.sh
+Host lightnav-jump
+    HostName <jump host>
+    User <user on the jump host>
+    BatchMode yes
+    ConnectTimeout 10
+Host lightnav-build
+    HostName <address of the build machine, as the jump host sees it>
+    User <user on the build machine>
+    ProxyJump lightnav-jump
+```
+
+```
+LIGHTNAV_BUILD_HOST=lightnav-build LIGHTNAV_ROBOT_HOST=<ssh destination> scripts/deploy.sh [git-ref]
+```
+
+- The `-o` options of the script (`BatchMode=yes`, `ConnectTimeout=${LIGHTNAV_SSH_CONNECT_TIMEOUT}`, `ServerAlive...`) apply to
+  the build machine only, not to the jump host (`man ssh`, `-J`: options on the command line generally apply to the
+  destination, not to the jump hosts). So the jump host has its own `Host` entry with `BatchMode yes` and `ConnectTimeout`:
+  without them a jump host that does not answer is not given up after the script's time-out, and an unknown host key or a
+  password prompt of the jump host waits for input.
+- Both hops need key authentication, and both host keys must already be in `known_hosts` (connect once by hand).
+- Check it first: `ssh -o BatchMode=yes -o ConnectTimeout=10 lightnav-build uname -m` must print `x86_64` without asking
+  anything.
+- The image goes build machine -> this machine -> robot (`docker save | docker load`), so the robot never needs to reach the
+  build machine.
+- The build machine clones the URL of `git remote get-url origin` of this machine. With an `https://` URL it needs no GitHub key;
+  with `git@github.com:...` it needs its own key for GitHub.
+
+### Building on the robot PC
+
+```
+LIGHTNAV_ROBOT_HOST=<ssh destination> LIGHTNAV_BUILD_ON=robot scripts/deploy.sh [git-ref]
+```
+
+- **Do not drive while it builds.** The build uses most of the CPU and memory of the robot PC (about 7 GB of memory).
+  The script refuses to build while a `lightnav` Compose container is running on the robot; stop it first (CLAUDE.md,
+  "Docker"). Other containers (drivers) keep running and compete with the build: the safest time is with the motors off
+  and the vehicle not in use.
+- Parallelism has two limits, and the compile jobs at once are at most their product:
+  - `LIGHTNAV_BUILD_PARALLEL_WORKERS`: how many packages colcon builds at the same time (`--build-arg
+    COLCON_PARALLEL_WORKERS=...`, which becomes `colcon build --parallel-workers`). Default `1` for a build on the robot
+    (provisional, chosen for memory); colcon's own default is the number of CPUs.
+  - `LIGHTNAV_BUILD_MAKEFLAGS`: the make jobs of one package (`--build-arg MAKEFLAGS=...`). Default `-j2` for a build on
+    the robot (`-j2` passed on 2026-12-02).
+  - `MAKEFLAGS` alone does not bound the total: each package colcon builds at the same time runs its own make, so with the
+    colcon default the total is (packages at once) x 2, and there are five ament_cmake packages. If the build is killed for
+    memory, keep `LIGHTNAV_BUILD_PARALLEL_WORKERS=1` and lower `LIGHTNAV_BUILD_MAKEFLAGS` to `-j1`. Set either to an empty
+    string to drop that limit.
+- The robot needs network access to GitHub (the script clones the repository there) and to the Docker Hub (the ROS base
+  image), and at least 10 GiB free in its Docker storage (the check is stricter than the 3 GiB of the other places).
+- Time: not measured on the robot. It is longer than on the build machine; expect to wait. The first build also pulls the
+  base image and installs the apt packages; later builds reuse the cache in the robot's Docker.
+- The clone used is `~/deploy/lightweight-nav-stack` on the robot (only this script uses it).
+
+### Building on this machine
+
+`LIGHTNAV_BUILD_ON=local` builds from the exported commit, not the working tree. It is refused on a Mac (`uname -s` is
+`Darwin`, Intel or Apple silicon): CLAUDE.md says no `docker build` on the Mac. Use it when deploy.sh runs on an x86_64 Linux
+machine. On a Linux machine that is not x86_64 it uses `docker buildx build --platform linux/amd64`, which is emulated and slow;
+the script stops with a reason when `docker buildx inspect` shows no `linux/amd64` platform.
+
+### Test of the script
+
+`scripts/test_deploy.sh` runs `deploy.sh` with fake `ssh`, `docker` and `uname` commands (no machine is contacted, nothing
+is built; `git fetch` goes to a local bare repository). Run `shellcheck scripts/deploy.sh scripts/test_deploy.sh` too.
+
+## Registering waypoints with the pad (`gamepad-waypoints`, Issue #109)
+
+The `gamepad-waypoints` service of compose runs `ros2 launch lightnav_mission gamepad_waypoints.launch.py output_directory:=/data/waypoints resume_file:=${LIGHTNAV_GAMEPAD_RESUME_FILE:-none}` (the launch arguments become the node's parameters; CI requires every service to use `ros2 launch`, and the launch hands SIGINT of `docker compose stop` to the node): **RB (button 5) registers the current pose as a waypoint and LB
+(button 4) undoes the last one.** It reads `/joy`, `/lightnav/localization/odom` and `/lightnav/localization/status`, publishes only a Path and `/diagnostics`, and
+never touches `/cmd_vel` or a mission goal. It is a separate service so that restarting `nav` does not make a new file. Details of the node: `src/lightnav_mission/README.md`.
+
+```
+docker compose up -d gamepad-waypoints      # a new ./data/waypoints/gamepad_<UTC date and time>.yaml (0 points until the first RB)
+docker compose logs -f gamepad-waypoints    # registered / undone / why not registered
+docker compose stop gamepad-waypoints       # SIGINT. Each press is already saved, so nothing is lost
+```
+
+- It needs `/joy` (the drivers container) and `/lightnav/localization/odom` plus `/lightnav/localization/status` (the `localization` service), so start those first.
+  It does **not** need `nav` (the pose adapter, safety gate): it reads the localization odometry directly, because the pose adapter drops `/lightnav/pose` once the position variance exceeds its limit (about 100 m of GNSS-less mapping).
+  So a mapping run needs only `localization` (mode mapping) and the drivers; do not start `nav` just for this.
+  It registers in `TRACKING`, `ODOM_ONLY` (also while mapping) and `GPS_ONLY`, never in `LOST`, `INPUT_STALE` or `INITIALIZING`; change this with the `allowed_states` parameter.
+- Look at the result in the viewer's "status" tab (`/diagnostics`, `gamepad_waypoints: recorder`) or in the log: the pad does not vibrate, so outdoors you can press RB without noticing that it was rejected.
+- Mapping, then waypoints: register while driving the mapping run, or run `trajectory_to_waypoints` on its `trajectory.csv`.
+  **Points registered during mapping are online estimates, before the map is optimized (batch optimization, loop closure), so they drift from the saved map on a long run.** After `save_map`, pass them through
+  `ros2 run lightnav_mission refine_waypoints <gamepad_...yaml> /data/map/trajectory.csv --output waypoints.yaml` (inside the container, e.g. `docker compose exec`). Points with a correction over `--max-correction-m` (2.0 m)
+  get `flagged: large_correction` and points outside the trajectory get `flagged: no_trajectory` (exit code 2): check them on the map, delete or re-register them before use. Points registered in `TRACKING` are already in map coordinates.
+  Each point also records `position_std_m`; a large value means the pose had drifted (no GNSS, no map match).
+- **After a restart (the container fell, or it was restarted by mistake), go back to the previous file:** put `LIGHTNAV_GAMEPAD_RESUME_FILE=/data/waypoints/gamepad_<...>.yaml` in `.env` and
+  `docker compose up -d gamepad-waypoints`; the points of that file are read and new ones are appended. Delete the line afterwards, or the next start appends to the same file.
+  (compose passes `resume_file:=${LIGHTNAV_GAMEPAD_RESUME_FILE:-none}`: unset, or `LIGHTNAV_GAMEPAD_RESUME_FILE=` left empty in `.env`, becomes `none` = a new file. It is not an empty `resume_file:=`, which `ros2 launch` refuses as a malformed launch argument.)
+  Without it a restart makes a new file; join two files by hand (the `waypoints:` lists, the earlier run first). `./data/waypoints/*.tmp` may remain after a kill and can be deleted.
+- Do not start it twice (the same `/joy` registers in both). Two nodes make `/diagnostics` WARN (`other_nodes`).
+- An override that replaces the DDS profile (e.g. `config/field/x13-20261130/compose.override.yaml`, which mounts `fastdds_udp_only.xml` on `nav` and `localization`) must mount the same file on
+  `gamepad-waypoints`; otherwise the service uses the default profile and may not see the topics. That field record was not changed by this PR (it records the 2026-11-30 state).
+- Undoing after `send_waypoints` does not change the running mission: it keeps the points it was sent.
+- Before the first use on a robot, check the button numbers: `ros2 topic echo /joy` in any lightnav container (or the drivers container), press RB and LB, and see that `buttons[5]` and `buttons[4]` change.
+  Other pads number buttons differently (the node refuses to start with 0, 6 or 7, which drivers uses).
