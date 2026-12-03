@@ -108,3 +108,68 @@ def test_trajectory_rows_become_pose_samples_with_the_same_values():
     rows = [TrajectoryRow(stamp_sec=10.0, x=1.0, y=2.0, yaw=0.3), TrajectoryRow(stamp_sec=11.0, x=4.0, y=5.0, yaw=-0.6)]
     assert trajectory_rows_to_samples(rows) == [PoseSample(10.0, 1.0, 2.0, 0.3), PoseSample(11.0, 4.0, 5.0, -0.6)]
     assert trajectory_rows_to_samples([]) == []
+
+
+# ---- 到着時の行動の欄（Issue #108 PR 1）----
+
+def test_new_fields_default_to_the_current_behavior():
+    record = parse_waypoints_document({"waypoints": [{"x": 1, "y": 2}]})[0]
+    assert (record.profile, record.arrival_action, record.wait_s, record.align_heading) == ("", 0, 0.0, False)
+
+
+def test_default_record_does_not_write_the_new_fields():
+    from lightnav_mission.waypoint_files import waypoint_to_dict
+    assert waypoint_to_dict(WaypointRecord(x=1.0, y=2.0)) == {"x": 1.0, "y": 2.0}
+
+
+@pytest.mark.parametrize("name,value", [
+    ("pass", 0), ("stop", 1), ("wait", 2), ("pause", 3), ("manual", 4), ("STOP", 1), (1, 1), (3, 3)])
+def test_arrival_action_accepts_names_and_numbers(name, value):
+    records = parse_waypoints_document(
+        {"waypoints": [{"x": 0, "y": 0}, {"x": 1, "y": 0, "arrival_action": name}]})
+    assert records[1].arrival_action == value
+
+
+def test_all_new_fields_round_trip_through_the_document():
+    from lightnav_mission.waypoint_files import build_waypoints_document
+    original = (
+        WaypointRecord(x=0.0, y=0.0),
+        WaypointRecord(x=1.0, y=0.0, arrival_action=2, wait_s=4.5, profile="narrow"),
+        WaypointRecord(x=2.0, y=0.0, arrival_action=1, align_heading=True, heading_rad=-1.5),
+        WaypointRecord(x=3.0, y=0.0, arrival_action=3),
+    )
+    document = build_waypoints_document(original)
+    assert document["waypoints"][1]["arrival_action"] == "wait"
+    assert "arrival_action" not in document["waypoints"][0]
+    assert tuple(parse_waypoints_document(document)) == original
+
+
+@pytest.mark.parametrize("entry", [
+    {"arrival_action": "dash"},
+    {"arrival_action": 9},
+    {"arrival_action": True},
+    {"arrival_action": "wait", "wait_s": -1.0},
+    {"arrival_action": "wait", "wait_s": 601.0},
+    {"arrival_action": "wait", "wait_s": "3"},
+    {"align_heading": "yes"},
+    {"align_heading": True},  # heading_rad が無い
+    {"arrival_action": "stop", "align_heading": True, "heading_rad": float("nan")},
+    {"align_heading": True, "heading_rad": 1.0},  # PASS と向き合わせは両立しない
+    {"profile": 3},
+    {"heading_rad": "east"},
+])
+def test_invalid_new_fields_are_rejected(entry):
+    with pytest.raises(WaypointFileError):
+        parse_waypoints_document({"waypoints": [{"x": 0, "y": 0}, {"x": 1, "y": 0, **entry}]})
+
+
+def test_manual_and_profile_are_readable_even_though_the_mission_rejects_them_for_now():
+    records = parse_waypoints_document({"waypoints": [
+        {"x": 0, "y": 0, "arrival_action": "manual", "profile": "narrow"}]})
+    assert (records[0].arrival_action, records[0].profile) == (4, "narrow")
+
+
+def test_refine_keeps_the_new_fields():
+    record = WaypointRecord(x=2.0, y=0.0, stamp=2.0, arrival_action=2, wait_s=3.0, profile="p")
+    refined = refine_waypoints([record], _rows())[0]
+    assert (refined.arrival_action, refined.wait_s, refined.profile) == (2, 3.0, "p")

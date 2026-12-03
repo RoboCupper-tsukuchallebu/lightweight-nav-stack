@@ -1,6 +1,7 @@
 """mission_node を fake の PlanPath サーバ・FollowStatus・LocalizationStatus で動かす単体試験。"""
 
 import contextlib
+import math
 import threading
 import time
 
@@ -53,6 +54,7 @@ class Harness(Node):
         self.planner_requests = []
         self.received_paths = []
         self.pose_x = 0.0
+        self.pose_yaw_rad = 0.0
         self.is_pose_published = True
         self.create_service(PlanPath, "/lightnav/planner/plan_path", self._plan, callback_group=group)
         self.create_subscription(
@@ -78,7 +80,8 @@ class Harness(Node):
         message = PoseStamped()
         message.header.frame_id = "map"
         message.pose.position.x = self.pose_x
-        message.pose.orientation.w = 1.0
+        message.pose.orientation.z = math.sin(self.pose_yaw_rad / 2.0)
+        message.pose.orientation.w = math.cos(self.pose_yaw_rad / 2.0)
         self.pose_publisher.publish(message)
 
     def _plan(self, request, response):
@@ -114,6 +117,19 @@ class Harness(Node):
         goal = FollowWaypoints.Goal()
         goal.waypoints = [Waypoint(x=float(x), y=0.0) for x in waypoint_x_positions]
         future = self.action_client.send_goal_async(goal)
+        assert wait_until(future.done)
+        return future.result()
+
+    def send_waypoint_goal(self, waypoints, feedback_log=None):
+        """Waypoint のリストをそのまま送る。feedback_log を渡すと、feedback を (state, index) で溜める。"""
+        goal = FollowWaypoints.Goal()
+        goal.waypoints = list(waypoints)
+
+        def record_feedback(message):
+            feedback_log.append((message.feedback.state, message.feedback.current_waypoint_index))
+
+        future = self.action_client.send_goal_async(
+            goal, feedback_callback=record_feedback if feedback_log is not None else None)
         assert wait_until(future.done)
         return future.result()
 

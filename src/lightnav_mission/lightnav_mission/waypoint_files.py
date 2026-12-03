@@ -2,6 +2,7 @@
 
 import bisect
 import csv
+import errno
 import math
 import os
 import tempfile
@@ -10,9 +11,25 @@ from dataclasses import dataclass, replace
 
 import yaml
 
+from lightnav_mission.mission_logic import (
+    ARRIVAL_MANUAL,
+    ARRIVAL_PASS,
+    ARRIVAL_PAUSE,
+    ARRIVAL_STOP,
+    ARRIVAL_WAIT,
+    find_waypoint_problem,
+)
+
 EXPECTED_FRAME_ID = "map"
 FLAG_LARGE_CORRECTION = "large_correction"
 FLAG_NO_TRAJECTORY = "no_trajectory"
+# ディレクトリの fsync を受け付けないファイルシステム（一部のネットワーク・FUSE）の errno。
+_DIRECTORY_FSYNC_UNSUPPORTED = frozenset({errno.EINVAL, errno.ENOTSUP, errno.EBADF})
+ARRIVAL_ACTION_NAMES = {
+    "pass": ARRIVAL_PASS, "stop": ARRIVAL_STOP, "wait": ARRIVAL_WAIT,
+    "pause": ARRIVAL_PAUSE, "manual": ARRIVAL_MANUAL,
+}
+ARRIVAL_ACTION_NAME_BY_VALUE = {value: name for name, value in ARRIVAL_ACTION_NAMES.items()}
 TRAJECTORY_COLUMNS = (
     "stamp_sec", "x", "y", "z", "roll", "pitch", "yaw", "position_std_m",
 )
@@ -31,6 +48,13 @@ class WaypointRecord:
     arrival_radius_m: float = 0.0
     correction_m: float | None = None
     flagged: str | None = None
+    position_std_m: float | None = None  # 登録の時点の位置の標準偏差（gamepad_waypoints が残す）
+    # 到着時の行動（Issue #108）。既定は従来の動き（中間点 PASS、最後 STOP）。
+    profile: str = ""
+    arrival_action: int = ARRIVAL_PASS
+    wait_s: float = 0.0
+    align_heading: bool = False
+    heading_rad: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -61,6 +85,38 @@ def _finite_number(value, field_name: str) -> float:
     return float(value)
 
 
+def _parse_arrival_action(value, field_name: str) -> int:
+    """名前（pass / stop / wait / pause / manual。大文字小文字は問わない）か 0..4 の整数。"""
+    if isinstance(value, str) and value.lower() in ARRIVAL_ACTION_NAMES:
+        return ARRIVAL_ACTION_NAMES[value.lower()]
+    if isinstance(value, int) and not isinstance(value, bool) and value in ARRIVAL_ACTION_NAME_BY_VALUE:
+        return value
+    raise WaypointFileError(
+        f"{field_name} は {sorted(ARRIVAL_ACTION_NAMES)} のどれか（または 0..4）でなければならない: {value!r}")
+
+
+def _parse_action_fields(entry: dict, prefix: str) -> dict:
+    """到着時の行動の欄。省略した欄は WaypointRecord の既定（従来の動き）のまま。"""
+    fields = {}
+    if "arrival_action" in entry:
+        fields["arrival_action"] = _parse_arrival_action(entry["arrival_action"], prefix + ".arrival_action")
+    if "profile" in entry:
+        if not isinstance(entry["profile"], str):
+            raise WaypointFileError(f"{prefix}.profile は文字列でなければならない: {entry['profile']!r}")
+        fields["profile"] = entry["profile"]
+    if "wait_s" in entry:
+        fields["wait_s"] = _finite_number(entry["wait_s"], prefix + ".wait_s")
+    if "align_heading" in entry:
+        if not isinstance(entry["align_heading"], bool):
+            raise WaypointFileError(f"{prefix}.align_heading は true / false でなければならない: {entry['align_heading']!r}")
+        fields["align_heading"] = entry["align_heading"]
+    if "heading_rad" in entry:
+        fields["heading_rad"] = _finite_number(entry["heading_rad"], prefix + ".heading_rad")
+    if fields.get("align_heading") and "heading_rad" not in entry:
+        raise WaypointFileError(f"{prefix}: align_heading が true のときは heading_rad が必要")
+    return fields
+
+
 def parse_waypoints_document(document) -> list[WaypointRecord]:
     """YAML を読んだ辞書を検証して WaypointRecord の列にする。"""
     if not isinstance(document, dict):
@@ -81,7 +137,7 @@ def parse_waypoints_document(document) -> list[WaypointRecord]:
             raise WaypointFileError(f"{prefix}.arrival_radius_m は 0 以上")
         optional = {
             name: _finite_number(entry[name], f"{prefix}.{name}")
-            for name in ("yaw", "stamp")
+            for name in ("yaw", "stamp", "position_std_m")
             if entry.get(name) is not None
         }
         records.append(WaypointRecord(
@@ -91,7 +147,11 @@ def parse_waypoints_document(document) -> list[WaypointRecord]:
             correction_m=entry.get("correction_m"),
             flagged=entry.get("flagged"),
             **optional,
+            **_parse_action_fields(entry, prefix),
         ))
+        problem = find_waypoint_problem(records[-1])
+        if problem:
+            raise WaypointFileError(f"{prefix}: {problem}")
     return records
 
 
@@ -106,12 +166,21 @@ def load_waypoints_file(path: str) -> list[WaypointRecord]:
 
 def waypoint_to_dict(record: WaypointRecord) -> dict:
     entry = {"x": record.x, "y": record.y}
-    for name in ("yaw", "stamp", "correction_m", "flagged"):
+    for name in ("yaw", "stamp", "position_std_m", "correction_m", "flagged"):
         value = getattr(record, name)
         if value is not None:
             entry[name] = value
     if record.arrival_radius_m:
         entry["arrival_radius_m"] = record.arrival_radius_m
+    if record.profile:
+        entry["profile"] = record.profile
+    if record.arrival_action != ARRIVAL_PASS:
+        entry["arrival_action"] = ARRIVAL_ACTION_NAME_BY_VALUE[record.arrival_action]
+    if record.wait_s:
+        entry["wait_s"] = record.wait_s
+    if record.align_heading:
+        entry["align_heading"] = True
+        entry["heading_rad"] = record.heading_rad
     return entry
 
 
@@ -237,18 +306,45 @@ def refine_waypoints(
 
 # ---- 書き出し ----
 
-def write_yaml_atomically(path: str, document: dict) -> None:
-    """同一ディレクトリの一時ファイルに書いてから os.replace する（中断しても部分ファイルが残らない）。"""
+def _fsync_directory(directory: str) -> bool:
+    """置き換え（rename）自体をディスクに残す。残せたか、未対応のファイルシステムなら真。"""
+    try:
+        directory_descriptor = os.open(directory, os.O_RDONLY)
+    except OSError as error:
+        return error.errno in _DIRECTORY_FSYNC_UNSUPPORTED
+    try:
+        os.fsync(directory_descriptor)
+    except OSError as error:
+        return error.errno in _DIRECTORY_FSYNC_UNSUPPORTED
+    finally:
+        os.close(directory_descriptor)
+    return True
+
+
+def write_yaml_atomically(path: str, document: dict) -> bool:
+    """同一ディレクトリの一時ファイルに書き、fsync してから os.replace する。
+
+    中断しても半端なファイルは残らない。電源が切れても、置き換えたファイルが空になる
+    ことはなく、置き換え前の内容か新しい内容のどちらかが残る（一時ファイルと
+    ディレクトリを fsync するため。Issue #109 のレビュー M-1）。
+
+    戻り値は、置き換えをディスクに残せたことを確かめられたか。`os.replace` の後でディレクトリの
+    fsync が失敗したときは、ファイルはもう新しい内容なので例外にせず False を返す
+    （「書けたが、電源断で残るかは未確認」。呼び出し側がファイルと状態を食い違わせないため）。
+    """
     directory = os.path.dirname(os.path.abspath(path))
     file_descriptor, temporary_path = tempfile.mkstemp(dir=directory, suffix=".tmp")
     try:
         with os.fdopen(file_descriptor, "w", encoding="utf-8") as file:
             yaml.safe_dump(document, file, sort_keys=False)
+            file.flush()
+            os.fsync(file.fileno())
         os.replace(temporary_path, path)
     except BaseException:
         if os.path.exists(temporary_path):
             os.unlink(temporary_path)
         raise
+    return _fsync_directory(directory)
 
 
 def write_yaml_with_fallback(path: str, document: dict) -> str:
