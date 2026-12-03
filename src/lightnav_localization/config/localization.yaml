@@ -46,7 +46,12 @@ localization_node:
     init_inlier_ratio_min: 0.6
 
     # Mapping mode (Issue #2 sections 8-9).
+    # The active map directory: localization reads its map there, and only ~/save_map_with_options with
+    # overwrite: true writes it (Issue #134). ~/save_map and the stop-time save go to saved_maps_dir.
     map_output_dir: ""
+    # Issue #134: one directory per saved map. Empty: "maps" next to map_output_dir (next to the directory of
+    # map_file in localization mode), e.g. /data/map -> /data/maps.
+    saved_maps_dir: ""
     map_voxel_size_m: 0.2
     keyframe_cloud_voxel_m: 0.25
     batch_max_iterations: 100

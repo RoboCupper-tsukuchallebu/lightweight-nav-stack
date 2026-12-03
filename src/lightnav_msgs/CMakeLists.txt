@@ -17,6 +17,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/LocalizationStatus.msg"
   "srv/PlanPath.srv"
   "srv/SetInitialPose.srv"
+  "srv/SaveMap.srv"
+  "srv/UseMap.srv"
   "action/FollowWaypoints.action"
   DEPENDENCIES std_msgs geometry_msgs nav_msgs action_msgs
 )

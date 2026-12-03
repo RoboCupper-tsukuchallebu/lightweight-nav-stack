@@ -127,6 +127,39 @@ After the start, in `docker compose logs nav`:
 - `safety_gate_node` is activated even when a node before it failed (it then sends Twist 0 because its inputs are stale), so
   do not read "the gate is active" as "the stack is up": look for the `all N nodes are active` line.
 
+## Saved maps (Issue #134)
+
+`localization` reads its map from `./data/map/` (the active map, `/data/map` in the container). Mapping never overwrites it
+unless asked:
+
+| Request (node `/localization_node`) | Mode | Where the map goes |
+|---|---|---|
+| `~/save_map` (`std_srvs/Trigger`), or stopping mapping (`docker compose stop localization`) | mapping | a new `./data/maps/map-YYYYMMDD-HHMM/` (`-2`, `-3`, ... within the same minute). The time is the container's local time (UTC unless `TZ` is set) |
+| `~/save_map_with_options` (`lightnav_msgs/SaveMap`), `name: course_A`, `overwrite: false` | mapping | `./data/maps/course_A/`. A name that exists is refused. Names: letters, digits, `-`, `_`, up to 64 characters |
+| `~/save_map_with_options`, `name: ''`, `overwrite: true` | mapping | `./data/map/`. The map is written into a hidden directory of `./data/maps/` first; when the save succeeded, the old `./data/map/` is renamed to `./data/maps/map-YYYYMMDD-HHMM-replaced/` and the new one takes its place |
+| `~/use_map` (`lightnav_msgs/UseMap`), `name: course_A` | localization (active) | copies `./data/maps/course_A/` into `./data/map/` (the old one goes to `...-replaced` as above) and reloads it like `~/reload_map`: localize again afterwards (`set_initial_pose` or GNSS), do not call it while driving |
+
+- `map.pcd`, `trajectory.csv`, `map.yaml` (and `keyframes.bin` when `map_save_keyframe_clouds: true`) always stay together in one directory.
+- Nothing is deleted: `-replaced` directories pile up; delete the ones you do not need by hand.
+- After a successful save the recording stops. A later `save_map_with_options` with a name or with `overwrite: true` copies that saved map
+  (no second optimisation), so "save, then also make it the active map" works.
+- A robot PC without `./data/map/` yet cannot start `localization` (it needs a map), so `use_map` is not reachable there: make the first
+  map with `save_map_with_options` and `overwrite: true` in mapping, or copy a saved map to `./data/map/` by hand.
+- Mapping: `docker compose exec localization bash -lc "ros2 service call /localization_node/save_map_with_options lightnav_msgs/srv/SaveMap \"{name: course_A, overwrite: false}\""`.
+- `overwrite: true` that wrote the map but could not rename it into `./data/map/` (for example `EXDEV` when `./data/maps/` is on another
+  file system) answers `success: false` with the hidden `./data/maps/.saving-.../` in `saved_directory`. That map counts as saved: the
+  recording stops, a retry copies it, and stopping does not save again. Before the rename, the new map's files and directories are
+  flushed (`fsync`), so a power cut right after it never leaves an empty `./data/map/map.pcd`.
+
+### Deploying before the viewer follows (Issue #134 PR3)
+
+**With this version, stopping mapping no longer updates `./data/map/`.** tsukuchalle_viewer (until its #134 PR3 is in) still says
+"stopping overwrites the map in data/map" and calls `save_map` then stop: the map now goes to a new `./data/maps/map-.../` and
+`localization` keeps reading the old `./data/map/`, with no error. Either deploy this together with (or after) the viewer side, or tell
+the people in the field to make the new map the active one before driving in localization:
+`docker compose exec localization bash -lc "ros2 service call /localization_node/save_map_with_options lightnav_msgs/srv/SaveMap \"{name: '', overwrite: true}\""`
+in mapping before stopping (or `use_map` with the saved map's name in localization afterwards).
+
 ## Indoors, without GNSS (Issue #43 section 12)
 
 `config/localization_indoor.yaml` is the params file of `localization_node` for a room: it listens to no GNSS topic, so
@@ -139,6 +172,8 @@ is selected with an environment variable of compose.
 2. Put the vehicle on the floor mark (a taped cross, the front of the vehicle marked) and start mapping. **Stay still until
    `state` leaves `INITIALIZING`** (3 s after activation). The mark is the origin of the map and the front of the vehicle at
    that moment is +x. Then **drive straight ahead** and drive the course with the pad. Call `save_map` before stopping.
+   The map is saved into a new `data/maps/map-YYYYMMDD-HHMM/` (see "Saved maps" below); make it the map localization reads
+   before step 3 (`save_map_with_options` with `overwrite: true` instead of `save_map`, or `use_map` afterwards).
 3. Start localization with the same params file, put the vehicle on the mark in the same direction, and call
    `set_initial_pose` with (0, 0, 0) and yaw 0 (`covariance[35]` stays 0). Check that `state` becomes `TRACKING`.
 4. Drive, come back to the mark and record the difference of `/lightnav/pose` from (0, 0, 0).
@@ -265,7 +300,7 @@ docker compose stop gamepad-waypoints       # SIGINT. Each press is already save
 - Look at the result in the viewer's "status" tab (`/diagnostics`, `gamepad_waypoints: recorder`) or in the log: the pad does not vibrate, so outdoors you can press RB without noticing that it was rejected.
 - Mapping, then waypoints: register while driving the mapping run, or run `trajectory_to_waypoints` on its `trajectory.csv`.
   **Points registered during mapping are online estimates, before the map is optimized (batch optimization, loop closure), so they drift from the saved map on a long run.** After `save_map`, pass them through
-  `ros2 run lightnav_mission refine_waypoints <gamepad_...yaml> /data/map/trajectory.csv --output waypoints.yaml` (inside the container, e.g. `docker compose exec`). Points with a correction over `--max-correction-m` (2.0 m)
+  `ros2 run lightnav_mission refine_waypoints <gamepad_...yaml> /data/maps/<saved map>/trajectory.csv --output waypoints.yaml` (the directory `save_map` reported; `/data/map/trajectory.csv` once it is the active map) (inside the container, e.g. `docker compose exec`). Points with a correction over `--max-correction-m` (2.0 m)
   get `flagged: large_correction` and points outside the trajectory get `flagged: no_trajectory` (exit code 2): check them on the map, delete or re-register them before use. Points registered in `TRACKING` are already in map coordinates.
   Each point also records `position_std_m`; a large value means the pose had drifted (no GNSS, no map match).
 - **After a restart (the container fell, or it was restarted by mistake), go back to the previous file:** put `LIGHTNAV_GAMEPAD_RESUME_FILE=/data/waypoints/gamepad_<...>.yaml` in `.env` and

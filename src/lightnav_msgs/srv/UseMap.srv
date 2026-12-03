@@ -1,0 +1,12 @@
+# localization_node ~/use_map (Issue #134). Localization mode only, while the node is active (refused in mapping).
+# Copies the saved map <saved maps>/<name>/ into the active map directory (the directory of map_file, data/map)
+# and loads it like ~/reload_map: the robot must be localized again afterwards (set_initial_pose or GNSS), so do
+# not call it while driving. The current active map is first renamed to
+# <saved maps>/map-YYYYMMDD-HHMM-replaced/ (never deleted). The saved map itself stays where it is.
+# name: letters, digits, '-' and '_' only, 1 to 64 characters.
+string name
+---
+bool success
+string message
+# Where the previous active map went; empty when there was none or nothing was changed.
+string replaced_directory

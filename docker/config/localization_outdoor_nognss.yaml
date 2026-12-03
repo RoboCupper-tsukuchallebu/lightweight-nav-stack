@@ -59,7 +59,8 @@ localization_node:
     # When an accepted LiDAR match and the wheels disagree on the yaw between keyframes by more than this, the wheel yaw
     # sigma is widened to at least the difference (0 = off).
     wheel_yaw_slip_threshold_rad: 0.05
-    # Same directory as the map localization reads: back up /data/map before starting mapping.
+    # The map localization reads. Issue #134: ~/save_map and the stop of mapping save into /data/maps/<map-YYYYMMDD-HHMM>/
+    # instead; only ~/save_map_with_options with overwrite: true writes here (the old map is moved to /data/maps first).
     map_output_dir: /data/map
     base_frame: base_footprint
     gps_frame: gnss

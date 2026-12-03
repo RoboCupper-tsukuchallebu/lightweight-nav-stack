@@ -15,7 +15,8 @@ localization_node:
     gps_topic: /lightnav/gnss_disabled
     # Start mapping at the vehicle pose after gps_timeout_s (3 s): origin (0, 0, 0), yaw 0, +x = the front of the vehicle.
     allow_mapping_without_gps: true
-    # Same directory as the map that the localization mode reads (/data/map/map.pcd, map.yaml).
+    # The map localization reads. Issue #134: ~/save_map and the stop of mapping save into /data/maps/<map-YYYYMMDD-HHMM>/
+    # instead; only ~/save_map_with_options with overwrite: true writes here (the old map is moved to /data/maps first).
     map_output_dir: /data/map
     base_frame: base_footprint
     # Issue #92, user decision 2026-11-27/29: use the external gyro (Spresense multi-IMU, /imu/data_raw about 966 Hz).
