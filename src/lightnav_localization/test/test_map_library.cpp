@@ -188,3 +188,39 @@ TEST_F(MapLibraryTest, InstallOfAMissingNewMapKeepsTheActiveMap) {
   EXPECT_FALSE(error.empty());
   EXPECT_EQ(read_file(active_map_directory_ / "map.pcd"), "old:map.pcd");
 }
+
+TEST_F(MapLibraryTest, SyncDirectoryTreeFlushesSubdirectoriesAndSkipsSymbolicLinks) {
+  write_map(saved_maps_directory_ / ".staging", "new");
+  write_file(saved_maps_directory_ / ".staging" / "keyframe_clouds" / "000001.pcd", "cloud");
+  // A dangling link: following it would fail, and what a link points to is not part of the map.
+  std::filesystem::create_symlink(root_directory_ / "nowhere", saved_maps_directory_ / ".staging" / "link");
+  std::string error;
+  EXPECT_TRUE(sync_directory_tree(saved_maps_directory_ / ".staging", error)) << error;
+  EXPECT_TRUE(error.empty()) << error;
+}
+
+TEST_F(MapLibraryTest, SyncDirectoryTreeRefusesAMissingDirectoryOrAFile) {
+  std::string error;
+  EXPECT_FALSE(sync_directory_tree(saved_maps_directory_ / "missing", error));
+  EXPECT_NE(error.find("does not exist"), std::string::npos) << error;
+  write_file(saved_maps_directory_ / "file", "not a directory");
+  error.clear();
+  EXPECT_FALSE(sync_directory_tree(saved_maps_directory_ / "file", error));
+  EXPECT_FALSE(error.empty());
+}
+
+TEST_F(MapLibraryTest, InstallThatCannotMoveTheActiveMapAsideKeepsBothMaps) {
+  // A regular file where the active map directory should be: renaming it onto the empty "-replaced" directory
+  // fails (EISDIR), like a rename across file systems would (EXDEV).
+  write_file(active_map_directory_, "a file, not a map directory");
+  write_map(saved_maps_directory_ / ".staging", "new");
+  std::filesystem::path replaced = "not cleared";
+  std::string error;
+  EXPECT_FALSE(install_map_directory(saved_maps_directory_ / ".staging", active_map_directory_, saved_maps_directory_,
+                                     "map-20261203-0905", replaced, error));
+  EXPECT_NE(error.find("cannot move the active map"), std::string::npos) << error;
+  EXPECT_TRUE(replaced.empty());
+  EXPECT_EQ(read_file(active_map_directory_), "a file, not a map directory");
+  EXPECT_EQ(read_file(saved_maps_directory_ / ".staging" / "map.pcd"), "new:map.pcd");
+  EXPECT_FALSE(std::filesystem::exists(saved_maps_directory_ / "map-20261203-0905-replaced"));
+}

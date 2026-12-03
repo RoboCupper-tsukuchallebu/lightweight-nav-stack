@@ -251,3 +251,41 @@ TEST_F(LocalizationNodeSavedMapsTest, UseMapRefusesAMissingOrBrokenMapAndKeepsTh
   EXPECT_EQ(read_whole_file(active_directory() / "map.pcd"), previous_map);
   EXPECT_EQ(directories_in(maps_directory()), (std::vector<std::filesystem::path>{maps_directory() / "broken"}));
 }
+
+TEST_F(LocalizationNodeSavedMapsTest, AnOverwriteThatCannotReplaceTheActiveMapKeepsTheWrittenMapAsSaved) {
+  // A regular file where the active map directory should be: moving it aside fails (EISDIR), as a saved maps
+  // directory on another file system would (EXDEV), after the map has been written.
+  std::filesystem::create_directories(temp_directory_);
+  std::ofstream(active_directory()) << "not a map directory";
+  start_mapping_and_drive();
+
+  const auto first = call_save_map_with_options("", true);
+  ASSERT_NE(first, nullptr);
+  EXPECT_FALSE(first->success);
+  EXPECT_NE(first->message.find("could not replace the active map"), std::string::npos) << first->message;
+  const std::filesystem::path written_directory = first->saved_directory;
+  ASSERT_FALSE(written_directory.empty()) << first->message;
+  EXPECT_EQ(written_directory.parent_path(), maps_directory());
+  EXPECT_EQ(written_directory.filename().string().rfind(".saving-", 0), 0U) << written_directory;
+  EXPECT_FALSE(read_pcd((written_directory / "map.pcd").string()).empty());
+  const std::string written_map = read_whole_file(written_directory / "map.pcd");
+
+  // The recording stopped: a retry copies the written map instead of running the save (and loop closure) again.
+  const auto retry = call_save_map_with_options("", true);
+  ASSERT_NE(retry, nullptr);
+  EXPECT_FALSE(retry->success);
+  EXPECT_NE(retry->message.find("could not replace the active map"), std::string::npos) << retry->message;
+  EXPECT_EQ(std::filesystem::path(retry->saved_directory), written_directory);
+  const auto named = call_save_map_with_options("course_A", false);
+  ASSERT_NE(named, nullptr);
+  ASSERT_TRUE(named->success) << named->message;
+  EXPECT_NE(named->message.find("copied"), std::string::npos) << named->message;
+  EXPECT_EQ(read_whole_file(maps_directory() / "course_A" / "map.pcd"), written_map);
+
+  // Stopping saves nothing more: the written map and the named copy are all there is.
+  ASSERT_EQ(node_->deactivate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  EXPECT_EQ(directories_in(maps_directory()),
+            (std::vector<std::filesystem::path>{written_directory, maps_directory() / "course_A"}));
+  EXPECT_EQ(read_whole_file(written_directory / "map.pcd"), written_map);
+  EXPECT_EQ(read_whole_file(active_directory()), "not a map directory");
+}

@@ -1,6 +1,11 @@
 #include "lightnav_localization/map_library.hpp"
 
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <cerrno>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <stdexcept>
 #include <system_error>
@@ -19,6 +24,17 @@ bool is_saved_map_name_character(char character) {
 
 std::string numbered_name(const std::string& base_name, int number) {
   return number == 1 ? base_name : base_name + "-" + std::to_string(number);
+}
+
+// fsync of one file or directory (not following a symbolic link). Empty when it succeeded, otherwise why not.
+std::string sync_path(const std::filesystem::path& path, bool is_directory) {
+  const int flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | (is_directory ? O_DIRECTORY : 0);
+  const int file_descriptor = ::open(path.c_str(), flags);
+  if (file_descriptor < 0) return "cannot open " + path.string() + " to flush it: " + std::strerror(errno);
+  std::string error;
+  if (::fsync(file_descriptor) != 0) error = "cannot flush " + path.string() + ": " + std::strerror(errno);
+  ::close(file_descriptor);
+  return error;
 }
 
 }  // namespace
@@ -117,6 +133,31 @@ bool copy_map_directory(const std::filesystem::path& source_directory,
   return true;
 }
 
+bool sync_directory_tree(const std::filesystem::path& directory, std::string& error) {
+  std::error_code filesystem_error;
+  if (!std::filesystem::is_directory(std::filesystem::symlink_status(directory, filesystem_error))) {
+    error = "the map directory to flush does not exist: " + directory.string();
+    return false;
+  }
+  std::filesystem::recursive_directory_iterator entry_iterator(directory, filesystem_error);
+  for (const std::filesystem::recursive_directory_iterator end; !filesystem_error && entry_iterator != end;
+       entry_iterator.increment(filesystem_error)) {
+    const std::filesystem::file_status status = entry_iterator->symlink_status(filesystem_error);
+    if (filesystem_error) break;
+    // A symbolic link is not followed: what it points to is not part of the map directory.
+    if (!std::filesystem::is_regular_file(status) && !std::filesystem::is_directory(status)) continue;
+    error = sync_path(entry_iterator->path(), std::filesystem::is_directory(status));
+    if (!error.empty()) return false;
+  }
+  if (filesystem_error) {
+    error = "cannot list " + directory.string() + " to flush it: " + filesystem_error.message();
+    return false;
+  }
+  // The directory itself last: its entries name the files flushed above.
+  error = sync_path(directory, true);
+  return error.empty();
+}
+
 bool install_map_directory(const std::filesystem::path& new_map_directory,
                            const std::filesystem::path& active_map_directory,
                            const std::filesystem::path& saved_maps_directory, const std::string& replaced_base_name,
@@ -126,6 +167,8 @@ bool install_map_directory(const std::filesystem::path& new_map_directory,
     error = "the new map directory does not exist: " + new_map_directory.string();
     return false;
   }
+  // Before the rename: a power cut right after it must not leave a map.pcd whose data never reached the disk.
+  if (!sync_directory_tree(new_map_directory, error)) return false;
   std::error_code filesystem_error;
   if (std::filesystem::exists(std::filesystem::symlink_status(active_map_directory, filesystem_error))) {
     std::filesystem::path aside;
@@ -148,7 +191,13 @@ bool install_map_directory(const std::filesystem::path& new_map_directory,
   }
   std::filesystem::create_directories(active_map_directory.parent_path(), filesystem_error);
   std::filesystem::rename(new_map_directory, active_map_directory, filesystem_error);
-  if (!filesystem_error) return true;
+  if (!filesystem_error) {
+    // Makes the renames themselves durable. Not checked: without it a power cut can only undo the renames, which
+    // leaves the previous active map in place and the new map (already flushed) in the saved maps directory.
+    sync_path(saved_maps_directory, true);
+    sync_path(active_map_directory.parent_path(), true);
+    return true;
+  }
   error = "cannot move " + new_map_directory.string() + " to " + active_map_directory.string() + ": " +
           filesystem_error.message();
   if (!replaced_directory.empty()) {

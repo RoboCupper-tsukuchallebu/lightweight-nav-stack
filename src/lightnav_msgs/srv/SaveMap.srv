@@ -12,10 +12,13 @@
 #
 # After a successful save the recording stops. A later request with a name or with overwrite copies that saved map
 # (it is not optimised again); one with neither reports the earlier save in saved_directory.
+# overwrite true that wrote the map but could not replace the active map: success is false, saved_directory is the
+# hidden directory holding the map, and the recording stops as after a successful save (a retry copies that map).
 string name
 bool overwrite
 ---
 bool success
 string message
-# Where map.pcd, trajectory.csv, map.yaml (and keyframes.bin) are; empty when nothing was saved.
+# Where map.pcd, trajectory.csv, map.yaml (and keyframes.bin) are; empty when nothing was saved (also set when
+# success is false but the map was written, see above).
 string saved_directory

@@ -146,6 +146,19 @@ unless asked:
 - A robot PC without `./data/map/` yet cannot start `localization` (it needs a map), so `use_map` is not reachable there: make the first
   map with `save_map_with_options` and `overwrite: true` in mapping, or copy a saved map to `./data/map/` by hand.
 - Mapping: `docker compose exec localization bash -lc "ros2 service call /localization_node/save_map_with_options lightnav_msgs/srv/SaveMap \"{name: course_A, overwrite: false}\""`.
+- `overwrite: true` that wrote the map but could not rename it into `./data/map/` (for example `EXDEV` when `./data/maps/` is on another
+  file system) answers `success: false` with the hidden `./data/maps/.saving-.../` in `saved_directory`. That map counts as saved: the
+  recording stops, a retry copies it, and stopping does not save again. Before the rename, the new map's files and directories are
+  flushed (`fsync`), so a power cut right after it never leaves an empty `./data/map/map.pcd`.
+
+### Deploying before the viewer follows (Issue #134 PR3)
+
+**With this version, stopping mapping no longer updates `./data/map/`.** tsukuchalle_viewer (until its #134 PR3 is in) still says
+"stopping overwrites the map in data/map" and calls `save_map` then stop: the map now goes to a new `./data/maps/map-.../` and
+`localization` keeps reading the old `./data/map/`, with no error. Either deploy this together with (or after) the viewer side, or tell
+the people in the field to make the new map the active one before driving in localization:
+`docker compose exec localization bash -lc "ros2 service call /localization_node/save_map_with_options lightnav_msgs/srv/SaveMap \"{name: '', overwrite: true}\""`
+in mapping before stopping (or `use_map` with the saved map's name in localization afterwards).
 
 ## Indoors, without GNSS (Issue #43 section 12)
 

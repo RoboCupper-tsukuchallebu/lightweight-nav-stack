@@ -136,7 +136,9 @@ class LocalizationNode : public rclcpp_lifecycle::LifecycleNode {
     bool success = false;
     std::string message;
     std::filesystem::path saved_directory;  // empty when nothing was saved
-    bool did_save_now = false;  // false when the map had already been saved and was only reported or copied
+    // true when Localizer::save_map wrote the map now (also when the overwrite then failed to replace the active
+    // map: the map stays in saved_directory); false when it had already been saved and was only reported or copied
+    bool did_save_now = false;
   };
   // Saves into a new directory of the saved maps (named, or map-YYYYMMDD-HHMM when `name` is empty), or with
   // `should_overwrite` into the active map directory after moving the current one aside. See SaveMap.srv.

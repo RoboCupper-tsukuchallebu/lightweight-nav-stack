@@ -41,6 +41,8 @@ LiDAR・車輪オドメトリ・GPSをGTSAMの固定長窓の姿勢グラフで�
   - 応答の `saved_directory` が地図の場所。
 - 保存に成功すると記録を止める（今までどおり）。そのあとキーフレームが増えていないとき、`name` も `overwrite` も無い呼び出し（`~/save_map` を含む）は前の保存を報告するだけ。`name` か `overwrite` がある呼び出しは、前に保存したディレクトリをコピーする（もう一度最適化はしない。ループの拘束が二重に入るため）。
 - 保存が途中で失敗したとき、何か書けていればそのディレクトリは残し（`message` に場所が出る）、空なら消す。
+- `overwrite: true` で地図は書けたが active map との入れ替え（rename）だけ失敗したとき（例: `saved_maps_dir` が別のファイルシステムで `EXDEV`）: `success: false` で、`saved_directory` に `.saving-<日時>/` が入る。その地図を保存済みとして記録し、記録も止める（成功したときと同じ）。もう一度呼ぶとその地図のコピーで入れ替えを試し、停止時にも保存し直さない。`.saving-<日時>` は `use_map` の名前にできないので、使うときは手で別の名前に変えるか `data/map` にコピーする。
+- `overwrite: true` と `use_map` は、入れ替えの rename の前に新しい地図のファイルとディレクトリを `fsync` する。機体の電源が入れ替えの直後に落ちても、`data/map/map.pcd` が長さ 0 にならない。
 - `~/use_map`（`lightnav_msgs/UseMap`。localization モードで active のときだけ。mapping では拒否）: `<saved_maps_dir>/<name>/` の `map.pcd`（と `map.yaml`）を先に読んで確かめ、`<saved_maps_dir>/.using-<日時>/` にコピーし、今の active map を `<日時>-replaced/` に rename してから、コピーを active map に rename し、`~/reload_map` と同じく読み直す。位置合わせはやり直しになる（`set_initial_pose` か GNSS。走行中に呼ばない）。保存した地図はそのまま残る。
   - `map_yaml` が `map_file` と別のディレクトリにあるときは拒否する（新しい `map.pcd` と古い `map.yaml` の原点が組になるため）。
   - 読み直しに失敗したときは、ディスクは新しい地図、メモリは古い地図のままで失敗を返す（localization を起動し直す）。

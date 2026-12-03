@@ -1813,7 +1813,8 @@ void LocalizationNode::handle_save_map(
   const MapSaveOutcome outcome = save_map_as_requested("", false, localizer_parameters_.loop_closure.enabled);
   response->success = outcome.success;
   response->message = outcome.message;
-  if (outcome.success && outcome.did_save_now) stop_mapping_recording_after_save_map();
+  // Also after a failed overwrite whose map was written: that map is final and must not be optimised again.
+  if (outcome.did_save_now) stop_mapping_recording_after_save_map();
 }
 
 void LocalizationNode::handle_save_map_with_options(
@@ -1829,7 +1830,8 @@ void LocalizationNode::handle_save_map_with_options(
   response->success = outcome.success;
   response->message = outcome.message;
   response->saved_directory = outcome.saved_directory.string();
-  if (outcome.success && outcome.did_save_now) stop_mapping_recording_after_save_map();
+  // Also after a failed overwrite whose map was written: that map is final and must not be optimised again.
+  if (outcome.did_save_now) stop_mapping_recording_after_save_map();
 }
 
 bool LocalizationNode::is_map_already_saved() const {
@@ -1931,9 +1933,22 @@ LocalizationNode::MapSaveOutcome LocalizationNode::save_map_as_requested(const s
     std::string error;
     if (!install_map_directory(target_directory, active_map_directory(), maps_directory, timestamp_name,
                                replaced_directory, error)) {
+      if (is_already_saved) {
+        // Only a copy of the saved map: the saved map itself stays where last_saved_map_directory_ says.
+        std::error_code ignored;
+        std::filesystem::remove_all(target_directory, ignored);
+        outcome.message = "could not replace the active map with the saved map " +
+                          last_saved_map_directory_.string() + ": " + error;
+        outcome.saved_directory = last_saved_map_directory_;
+        return outcome;
+      }
+      // The map was written (loops closed when asked): record it as saved there, so that a retry or the
+      // stop-time save copies it instead of running Localizer::save_map again on the same keyframes.
+      last_saved_map_directory_ = target_directory;
       outcome.message =
           "the map was saved in " + target_directory.string() + " but could not replace the active map: " + error;
       outcome.saved_directory = target_directory;
+      outcome.did_save_now = true;
       return outcome;
     }
     final_directory = active_map_directory();
