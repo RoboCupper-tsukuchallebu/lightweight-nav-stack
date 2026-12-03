@@ -95,6 +95,8 @@ def build_launch_description(mode):
     command = [
         "ros2", "launch", "lightnav_localization", "localization.launch.py",
         f"mode:={mode}",
+        # A /config/robot.local.yaml on the machine running the test must not change the result: point at a file that is never there.
+        f"local_params_file:={work_directory}/no-robot.local.yaml",
         f"params_file:={params_file}",
         f"sigterm_timeout:={LAUNCH_SIGTERM_TIMEOUT_SECONDS}",
         f"sigkill_timeout:={LAUNCH_SIGKILL_TIMEOUT_SECONDS}",
