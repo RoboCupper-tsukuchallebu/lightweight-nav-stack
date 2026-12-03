@@ -28,8 +28,11 @@ def read_node_parameters(node_name):
 
 
 def is_declared(parameter_name, source_text):
-    """True when the source has declare_parameter("<name>" ..., also declare_parameter<T>( and a line break after the parenthesis."""
-    declaration_pattern = rf'declare_parameter(?:<[^>]*>)?\(\s*"{re.escape(parameter_name)}"'
+    """True when the source calls declare_parameter("<name>", ... or a wrapper of it such as declareNumericParameter("<name>", ...).
+
+    Also accepts declare_parameter<T>( and a line break after the parenthesis.
+    """
+    declaration_pattern = rf'\bdeclare\w*[Pp]arameter(?:<[^>]*>)?\(\s*"{re.escape(parameter_name)}"'
     return re.search(declaration_pattern, source_text) is not None
 
 
@@ -102,6 +105,7 @@ def test_every_key_names_a_parameter_that_exists_in_the_code(node_name):
         ('declare_parameter("v_max", 0.3, readOnly);', True),
         ('declare_parameter<double>("v_max");', True),
         ('declare_parameter(\n    "v_max",\n    0.3);', True),
+        ('declareNumericParameter("v_max", startup_linear);', True),
         ('get_parameter("v_max").as_double();', False),
         ('name == "v_max"', False),
         ('declare_parameter("v_max_ceiling", 0.8);', False),
