@@ -32,7 +32,10 @@
 # A start makes a new ./data/waypoints/gamepad_<UTC date and time>.yaml; a restart makes another file, so to carry on in the previous one
 # put LIGHTNAV_GAMEPAD_RESUME_FILE=/data/waypoints/gamepad_<...>.yaml in .env (docker/README.md).
 # Start: docker compose up -d gamepad-waypoints   Stop: docker compose stop gamepad-waypoints (SIGINT, handed to the node by ros2 launch; a point is saved at each press, nothing is lost).
-# With an override that replaces the DDS profile (e.g. docker/config/field/), give this service the same /fastdds_profiles.xml mount as nav.
+# `gamepad-mission-buttons` (lightnav_mission gamepad_mission_buttons, Issue #108): pad Y (button 3) calls /lightnav/mission/pause and pad X
+# (button 2) calls /lightnav/mission/resume_manual (leave a manual segment: the robot plans to the next waypoint and starts driving by itself).
+# It publishes no /cmd_vel and sends no goal; mission decides whether to accept. Start: docker compose up -d gamepad-mission-buttons
+# With an override that replaces the DDS profile (e.g. docker/config/field/), give gamepad-waypoints and gamepad-mission-buttons the same /fastdds_profiles.xml mount as nav.
 # `gnss_merge` (docker/config/gnss_merge_relay.py) is the same: it needs the DDS profile of nav and localization, or it may not see /fix_all.
 x-ros-common: &ros-common
   image: lightnav:latest
@@ -115,3 +118,13 @@ services:
       - resume_file:=${LIGHTNAV_GAMEPAD_RESUME_FILE:-none}
     volumes:
       - ./data:/data
+
+  gamepad-mission-buttons:
+    <<: *ros-common
+    # Started with `ros2 launch` like the other services (CI checks that every service does): the launch hands SIGINT to the node.
+    stop_signal: SIGINT
+    command:
+      - ros2
+      - launch
+      - lightnav_mission
+      - gamepad_mission_buttons.launch.py

@@ -47,10 +47,9 @@ def test_send_waypoints_rejects_invalid_yaml_with_nonzero_exit(tmp_path):
     assert send_main([str(tmp_path / "missing.yaml")]) != 0
 
 
-def test_send_waypoints_rejects_unsupported_actions_before_connecting(tmp_path, capsys):
-    """MANUAL・profile は PR 1 では未対応。ROS に繋ぐ前に非 0 で終わり、理由を出す。"""
+def test_send_waypoints_rejects_unsupported_profiles_before_connecting(tmp_path, capsys):
+    """profile は PR 2 まで未対応。ROS に繋ぐ前に非 0 で終わり、理由を出す（MANUAL は PR 3 で受け付けるようになった）。"""
     for entry, expected in (
-        ("arrival_action: manual", "MANUAL"),
         ("profile: narrow", "profile"),
     ):
         path = tmp_path / "unsupported.yaml"

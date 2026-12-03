@@ -13,6 +13,9 @@ ARRIVAL_PAUSE = 3
 ARRIVAL_MANUAL = 4
 KNOWN_ARRIVAL_ACTIONS = (ARRIVAL_PASS, ARRIVAL_STOP, ARRIVAL_WAIT, ARRIVAL_PAUSE, ARRIVAL_MANUAL)
 MAX_WAIT_S = 600.0
+# 手動区間から自動に戻るのを拒む自己位置の状態（lightnav_msgs/LocalizationStatus の state と同じ番号。試験で一致を確かめる）
+LOCALIZATION_STATES_REFUSING_MANUAL_RESUME = {0: "INITIALIZING", 4: "LOST", 5: "INPUT_STALE"}
+LOCALIZATION_STATE_UNKNOWN = 255  # 自己位置の状態を未受信（feedback の localization_state と同じ値）
 
 
 class MissionState(str, Enum):
@@ -22,6 +25,7 @@ class MissionState(str, Enum):
     PAUSED = "PAUSED"
     ALIGNING = "ALIGNING"  # 到着した点で向き合わせ中（controller がその場で回る）
     WAITING = "WAITING"  # 到着した点で待機中
+    MANUAL = "MANUAL"  # 手動区間: 止まって経路を出さず、パッドの手動に任せている。resume_manual で次の点へ
 
 
 class MissionEvent(str, Enum):
@@ -36,6 +40,8 @@ class MissionEvent(str, Enum):
     WAIT_STARTED = "WAIT_STARTED"
     WAIT_RESUMED = "WAIT_RESUMED"  # 待機中の pause からの resume: 残りの待機に戻る
     ARRIVAL_COMPLETED = "ARRIVAL_COMPLETED"  # 到着時の行動が済み、次の区間を計画する
+    MANUAL_STARTED = "MANUAL_STARTED"  # MANUAL の点に着いて止まった（向き合わせがあれば回り終えた）
+    MANUAL_RESUMED = "MANUAL_RESUMED"  # 手動区間を抜けて、今の位置から次の点へ計画する
     CANCEL = "CANCEL"
     ABORT = "ABORT"
 
@@ -67,6 +73,14 @@ _TRANSITIONS = {
     (MissionState.PAUSED, MissionEvent.WAIT_RESUMED): MissionState.WAITING,
     (MissionState.ALIGNING, MissionEvent.GOAL_ACCEPTED): MissionState.PLANNING,
     (MissionState.WAITING, MissionEvent.GOAL_ACCEPTED): MissionState.PLANNING,
+    # 手動区間（Issue #108 PR 3）。MANUAL の pause は遷移しない（pause サービスが理由つきで断る）
+    (MissionState.FOLLOWING, MissionEvent.MANUAL_STARTED): MissionState.MANUAL,
+    (MissionState.ALIGNING, MissionEvent.MANUAL_STARTED): MissionState.MANUAL,
+    # 着いた直後（手動区間に入る前の 1 tick）の pause からの resume: 手動区間に入り直す（飛ばさない）
+    (MissionState.PAUSED, MissionEvent.MANUAL_STARTED): MissionState.MANUAL,
+    (MissionState.MANUAL, MissionEvent.MANUAL_RESUMED): MissionState.PLANNING,
+    (MissionState.MANUAL, MissionEvent.FINAL_REACHED): MissionState.IDLE,
+    (MissionState.MANUAL, MissionEvent.GOAL_ACCEPTED): MissionState.PLANNING,
 }
 _TERMINATING_EVENTS = (MissionEvent.CANCEL, MissionEvent.ABORT)
 
@@ -130,7 +144,7 @@ def find_waypoint_problem(waypoint) -> str | None:
     """Waypoint（または同じ欄を持つ WaypointRecord）の契約違反の理由。無ければ None。
 
     PASS と align_heading の組み合わせは、最後の点でも拒否する（最後の PASS は STOP に読み替えるが、
-    書いた人の意図が曖昧なため）。MANUAL と profile は契約として正しいので、ここでは通す。
+    書いた人の意図が曖昧なため）。profile は契約として正しいので、ここでは通す。
     """
     if not (_is_finite_number(waypoint.x) and _is_finite_number(waypoint.y)):
         return "x と y は有限でなければならない"
@@ -151,8 +165,33 @@ def find_unsupported_feature(waypoint) -> str | None:
     """契約としては正しいが、この版の mission がまだ実行できない指定の理由。無ければ None。"""
     if waypoint.profile:
         return f"profile {waypoint.profile!r} は未対応（Issue #108 の PR 2 で対応）"
-    if waypoint.arrival_action == ARRIVAL_MANUAL:
-        return "ARRIVAL_MANUAL は未対応（Issue #108 の PR 3 で対応）"
+    return None
+
+
+def find_manual_resume_refusal(
+    state: MissionState,
+    localization_state: int,
+    is_localization_status_subscribed: bool,
+    is_pose_fresh: bool,
+    has_next_waypoint: bool,
+) -> str | None:
+    """手動区間から自動に戻すのを断る理由。戻してよければ None。
+
+    次の点が無い（最後の点の MANUAL）ときは計画しないので、自己位置は問わない。
+    自己位置の状態を購読していない設定（localization_status_topic が空）では、状態は見ずに姿勢の新しさだけを見る。
+    """
+    if state is not MissionState.MANUAL:
+        return f"手動区間（MANUAL）ではない（今は {state.value}）"
+    if not has_next_waypoint:
+        return None
+    if is_localization_status_subscribed:
+        if localization_state == LOCALIZATION_STATE_UNKNOWN:
+            return "自己位置の状態をまだ受信していない"
+        refusing_name = LOCALIZATION_STATES_REFUSING_MANUAL_RESUME.get(localization_state)
+        if refusing_name is not None:
+            return f"自己位置が {refusing_name}。次の点への経路を作れない"
+    if not is_pose_fresh:
+        return "姿勢（/lightnav/pose）が届いていないか古い。次の点への経路を作れない"
     return None
 
 

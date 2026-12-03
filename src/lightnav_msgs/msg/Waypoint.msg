@@ -9,7 +9,7 @@ uint8 ARRIVAL_PASS=0            # 通過: 止まらず、減速もしないで�
 uint8 ARRIVAL_STOP=1            # 止まる: 速度 0 で到着とし、すぐ次へ
 uint8 ARRIVAL_WAIT=2            # 待機: 止まって wait_s 秒待ってから次へ
 uint8 ARRIVAL_PAUSE=3           # 一時停止: 止まって PAUSED。resume で次へ
-uint8 ARRIVAL_MANUAL=4          # 手動区間: 未対応で、送信時に拒否する（PR 3 で対応）
+uint8 ARRIVAL_MANUAL=4          # 手動区間: 止まって MANUAL（経路を出さず、パッドの手動に任せる）。resume_manual で今の位置から次の点へ。最後の点なら完了
 uint8 arrival_action            # 着いたときの行動。未知の値は送信時に拒否する
 
 float32 wait_s                  # ARRIVAL_WAIT の待ち秒数。0 以上 600 以下
