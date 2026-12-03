@@ -18,12 +18,9 @@ from lightnav_mission.mission_logic import (
     find_unsupported_feature,
     find_waypoint_problem,
     has_elapsed,
-    heading_error_rad,
-    is_heading_aligned,
     is_stopping_arrival,
     next_state,
     segment_end_index,
-    yaw_from_quaternion,
 )
 
 
@@ -84,6 +81,14 @@ def test_unsupported_features_are_manual_and_profile():
     assert find_unsupported_feature(make_waypoint(arrival_action=ARRIVAL_WAIT, wait_s=1.0)) is None
     assert "MANUAL" in find_unsupported_feature(make_waypoint(arrival_action=ARRIVAL_MANUAL))
     assert "profile" in find_unsupported_feature(make_waypoint(profile="narrow"))
+    for action in (ARRIVAL_STOP, ARRIVAL_WAIT, ARRIVAL_PAUSE):
+        aligned = make_waypoint(arrival_action=action, align_heading=True, heading_rad=1.0)
+        assert "align_heading" in find_unsupported_feature(aligned)
+
+
+def test_alignment_is_rejected_for_the_whole_goal():
+    waypoints = [make_waypoint(arrival_action=ARRIVAL_STOP, align_heading=True, heading_rad=1.0), make_waypoint()]
+    assert "waypoints[0]" in find_goal_problem(waypoints, start_index=1)
 
 
 def test_goal_problem_names_the_waypoint_index():
@@ -111,24 +116,6 @@ def test_only_an_intermediate_pass_without_alignment_keeps_driving():
     assert is_stopping_arrival(ARRIVAL_PAUSE, align_heading=False, is_final=False)
 
 
-def test_heading_error_wraps_across_pi():
-    assert heading_error_rad(math.pi - 0.05, -math.pi + 0.05) == pytest.approx(0.1)
-    assert heading_error_rad(0.0, 0.5) == pytest.approx(0.5)
-    assert heading_error_rad(0.5, 0.0) == pytest.approx(-0.5)
-
-
-def test_alignment_is_complete_inside_the_tolerance_only():
-    assert is_heading_aligned(0.0, 0.09, tolerance_rad=0.1)
-    assert is_heading_aligned(math.pi - 0.01, -math.pi + 0.01, tolerance_rad=0.1)
-    assert not is_heading_aligned(0.0, 0.11, tolerance_rad=0.1)
-    assert not is_heading_aligned(0.0, math.pi, tolerance_rad=0.1)
-
-
-def test_yaw_from_quaternion_of_a_rotation_about_z():
-    half_angle = 0.4
-    assert yaw_from_quaternion(0.0, 0.0, math.sin(half_angle), math.cos(half_angle)) == pytest.approx(0.8)
-
-
 def test_has_elapsed_is_inclusive_of_the_duration():
     assert not has_elapsed(10.0, 12.9, 3.0)
     assert has_elapsed(10.0, 13.0, 3.0)
@@ -141,30 +128,31 @@ def test_wait_then_done_returns_to_planning_for_the_next_segment():
     assert next_state(state, MissionEvent.ARRIVAL_COMPLETED) is MissionState.PLANNING
 
 
-def test_alignment_then_wait_then_done():
-    state = next_state(MissionState.FOLLOWING, MissionEvent.ALIGN_STARTED)
-    assert state is MissionState.ALIGNING
-    state = next_state(state, MissionEvent.WAIT_STARTED)
-    assert state is MissionState.WAITING
-    assert next_state(state, MissionEvent.ARRIVAL_COMPLETED) is MissionState.PLANNING
-
-
 def test_stop_arrival_goes_straight_to_replanning():
     assert next_state(MissionState.FOLLOWING, MissionEvent.ARRIVAL_COMPLETED) is MissionState.PLANNING
 
 
-@pytest.mark.parametrize("state", [MissionState.ALIGNING, MissionState.WAITING])
-def test_pause_during_alignment_or_wait_is_paused_and_resume_replans(state):
-    paused = next_state(state, MissionEvent.PAUSE)
+def test_pause_during_a_wait_is_paused_and_resume_returns_to_the_rest_of_the_wait():
+    paused = next_state(MissionState.WAITING, MissionEvent.PAUSE)
     assert paused is MissionState.PAUSED
-    assert next_state(paused, MissionEvent.RESUME) is MissionState.PLANNING
+    assert next_state(paused, MissionEvent.WAIT_RESUMED) is MissionState.WAITING
+    assert next_state(paused, MissionEvent.RESUME) is MissionState.PLANNING  # 待機中でなかった pause
 
 
-@pytest.mark.parametrize("state", [MissionState.ALIGNING, MissionState.WAITING])
-def test_final_reached_from_alignment_or_wait_is_idle(state):
-    assert next_state(state, MissionEvent.FINAL_REACHED) is MissionState.IDLE
-    assert next_state(state, MissionEvent.CANCEL) is MissionState.IDLE
-    assert next_state(state, MissionEvent.GOAL_ACCEPTED) is MissionState.PLANNING
+def test_wait_resumed_is_ignored_outside_paused():
+    for state in (MissionState.IDLE, MissionState.PLANNING, MissionState.FOLLOWING, MissionState.WAITING):
+        assert next_state(state, MissionEvent.WAIT_RESUMED) is state
+
+
+def test_the_alignment_state_is_not_offered():
+    """向き合わせは未対応なので、ALIGNING 状態は持たない（Issue #108 の feedback の追加は WAITING だけ）。"""
+    assert "ALIGNING" not in {state.value for state in MissionState}
+
+
+def test_final_reached_from_a_wait_is_idle():
+    assert next_state(MissionState.WAITING, MissionEvent.FINAL_REACHED) is MissionState.IDLE
+    assert next_state(MissionState.WAITING, MissionEvent.CANCEL) is MissionState.IDLE
+    assert next_state(MissionState.WAITING, MissionEvent.GOAL_ACCEPTED) is MissionState.PLANNING
 
 
 def test_segment_ends_at_the_first_stopping_waypoint_or_the_final_one():

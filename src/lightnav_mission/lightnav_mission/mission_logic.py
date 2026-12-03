@@ -20,7 +20,6 @@ class MissionState(str, Enum):
     PLANNING = "PLANNING"
     FOLLOWING = "FOLLOWING"
     PAUSED = "PAUSED"
-    ALIGNING = "ALIGNING"  # 到着した点で向き合わせ中
     WAITING = "WAITING"  # 到着した点で待機中
 
 
@@ -31,8 +30,8 @@ class MissionEvent(str, Enum):
     PAUSE = "PAUSE"
     RESUME = "RESUME"
     FINAL_REACHED = "FINAL_REACHED"
-    ALIGN_STARTED = "ALIGN_STARTED"
     WAIT_STARTED = "WAIT_STARTED"
+    WAIT_RESUMED = "WAIT_RESUMED"  # 待機中の pause からの resume: 残りの待機に戻る
     ARRIVAL_COMPLETED = "ARRIVAL_COMPLETED"  # 到着時の行動が済み、次の区間を計画する
     CANCEL = "CANCEL"
     ABORT = "ABORT"
@@ -50,18 +49,13 @@ _TRANSITIONS = {
     (MissionState.PLANNING, MissionEvent.PAUSE): MissionState.PAUSED,
     (MissionState.PAUSED, MissionEvent.RESUME): MissionState.PLANNING,
     (MissionState.FOLLOWING, MissionEvent.FINAL_REACHED): MissionState.IDLE,
-    (MissionState.ALIGNING, MissionEvent.FINAL_REACHED): MissionState.IDLE,
     (MissionState.WAITING, MissionEvent.FINAL_REACHED): MissionState.IDLE,
-    # 到着時の行動: 止まる → 向き合わせ → 待機 → 次の区間の計画
-    (MissionState.FOLLOWING, MissionEvent.ALIGN_STARTED): MissionState.ALIGNING,
+    # 到着時の行動: 止まる → 待機 → 次の区間の計画
     (MissionState.FOLLOWING, MissionEvent.WAIT_STARTED): MissionState.WAITING,
-    (MissionState.ALIGNING, MissionEvent.WAIT_STARTED): MissionState.WAITING,
     (MissionState.FOLLOWING, MissionEvent.ARRIVAL_COMPLETED): MissionState.PLANNING,
-    (MissionState.ALIGNING, MissionEvent.ARRIVAL_COMPLETED): MissionState.PLANNING,
     (MissionState.WAITING, MissionEvent.ARRIVAL_COMPLETED): MissionState.PLANNING,
-    (MissionState.ALIGNING, MissionEvent.PAUSE): MissionState.PAUSED,
     (MissionState.WAITING, MissionEvent.PAUSE): MissionState.PAUSED,
-    (MissionState.ALIGNING, MissionEvent.GOAL_ACCEPTED): MissionState.PLANNING,
+    (MissionState.PAUSED, MissionEvent.WAIT_RESUMED): MissionState.WAITING,
     (MissionState.WAITING, MissionEvent.GOAL_ACCEPTED): MissionState.PLANNING,
 }
 _TERMINATING_EVENTS = (MissionEvent.CANCEL, MissionEvent.ABORT)
@@ -144,7 +138,13 @@ def find_waypoint_problem(waypoint) -> str | None:
 
 
 def find_unsupported_feature(waypoint) -> str | None:
-    """契約としては正しいが、この版の mission がまだ実行できない指定の理由。無ければ None。"""
+    """契約としては正しいが、この版の mission がまだ実行できない指定の理由。無ければ None。
+
+    向き合わせは、controller がその場で回るのが向きのずれ 1.2 rad 超のときだけで、それより小さいずれでは
+    前進してしまう（follow_layer）。controller に向き合わせのモードができるまで受け付けない（PR #131 のレビュー）。
+    """
+    if waypoint.align_heading:
+        return "align_heading は未対応（controller にその場で向きを合わせるモードが要る）"
     if waypoint.profile:
         return f"profile {waypoint.profile!r} は未対応（Issue #108 の PR 2 で対応）"
     if waypoint.arrival_action == ARRIVAL_MANUAL:
@@ -163,23 +163,6 @@ def find_goal_problem(waypoints, start_index: int) -> str | None:
         if problem:
             return f"waypoints[{index}]: {problem}"
     return None
-
-
-def wrap_angle_rad(angle_rad: float) -> float:
-    return math.atan2(math.sin(angle_rad), math.cos(angle_rad))
-
-
-def heading_error_rad(current_yaw_rad: float, target_yaw_rad: float) -> float:
-    """current から target へ回る角度（-pi..pi、左回りが正）。"""
-    return wrap_angle_rad(target_yaw_rad - current_yaw_rad)
-
-
-def is_heading_aligned(current_yaw_rad: float, target_yaw_rad: float, tolerance_rad: float) -> bool:
-    return abs(heading_error_rad(current_yaw_rad, target_yaw_rad)) <= tolerance_rad
-
-
-def yaw_from_quaternion(x: float, y: float, z: float, w: float) -> float:
-    return math.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
 
 
 def has_elapsed(start_s: float, now_s: float, duration_s: float) -> bool:
