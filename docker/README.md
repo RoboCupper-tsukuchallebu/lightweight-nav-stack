@@ -107,6 +107,26 @@ when it is missing, in the form and for the nodes above). Before #28 is in, ther
 hand on the robot PC in the form above (only the nodes above, decimals with a decimal point), then restart `nav`. A nav-stack
 without this PR ignores the file, so the viewer's saved values have no effect there.
 
+## Starting `nav`: the lifecycle nodes become active by themselves
+
+`docker compose up -d nav` starts `robot.launch.py`, which starts the lifecycle nodes and `lifecycle_supervisor`. The
+supervisor reads each node's state with `get_state` and sends `configure` and `activate` as needed (the order is the one of
+`NAV_NODES`, `safety_gate_node` last), so a missed `transition_event` can no longer leave a node `inactive` (Issue #82; the
+launch used to wait for that message). Details and parameters: `src/lightnav_bringup/README.md`.
+
+After the start, in `docker compose logs nav`:
+
+- OK: `lightnav_lifecycle_supervisor: all N nodes are active` (N is 6, or 5 with `LIGHTNAV_SAFETY_GATE=false`) and the
+  supervisor process finishes cleanly (exit code 0).
+- Failure: an `ERROR` line `<node>: not active after N attempts, last: <state>` and `nodes not active: ...`, and the
+  supervisor dies with exit code 1. The other nodes keep running, and the launch is not stopped. Check the node with
+  `docker compose exec nav bash -lc 'ros2 lifecycle get /<node>'`; finish it by hand with `ros2 lifecycle set /<node> configure`
+  and `activate`, or restart `nav`.
+- The supervisor runs once and does not watch: a node stopped afterwards (`ros2 lifecycle set /safety_gate_node deactivate`) stays
+  `inactive` until someone activates it or `nav` restarts (the old launch activated it again).
+- `safety_gate_node` is activated even when a node before it failed (it then sends Twist 0 because its inputs are stale), so
+  do not read "the gate is active" as "the stack is up": look for the `all N nodes are active` line.
+
 ## Indoors, without GNSS (Issue #43 section 12)
 
 `config/localization_indoor.yaml` is the params file of `localization_node` for a room: it listens to no GNSS topic, so
