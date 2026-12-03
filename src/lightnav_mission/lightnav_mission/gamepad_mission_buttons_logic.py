@@ -22,7 +22,7 @@ class ButtonCommand(Enum):
     NONE = "none"
     PAUSE = "pause"
     RESUME_MANUAL = "resume_manual"
-    BOTH_PRESSED = "both_pressed"  # 同じ通で両方を押した: どちらも実行しない
+    RESUME_MANUAL_SUPPRESSED = "resume_manual_suppressed"  # Y を押している間に X を押した: X を実行しない
 
 
 def validate_mission_buttons(
@@ -55,16 +55,15 @@ def decide_button_command(
 ) -> ButtonCommand:
     """押した瞬間だけを命令にする。最初の 1 通（previous が None）は基準にするだけで、何もしない。
 
-    片方を押した瞬間にもう片方も押されていれば（同時に押した、または押したまま押した）、どちらも実行しない。
+    Y（pause）は操作者の一時停止なので、X の状態に関係なく実行する（X と同時に押しても、X を押したままでも）。
+    同じ通で X も押した瞬間なら、X は実行しない。走り出す X は、Y が押されている間は実行しない。
     """
     if previous_buttons is None:
         return ButtonCommand.NONE
-    is_pause = detect_press(previous_buttons, current_buttons, pause_button)
-    is_resume_manual = detect_press(previous_buttons, current_buttons, resume_manual_button)
-    if not (is_pause or is_resume_manual):
-        return ButtonCommand.NONE
-    if is_button_pressed(current_buttons, pause_button) and is_button_pressed(current_buttons, resume_manual_button):
-        return ButtonCommand.BOTH_PRESSED
-    if is_pause:
+    if detect_press(previous_buttons, current_buttons, pause_button):
         return ButtonCommand.PAUSE
+    if not detect_press(previous_buttons, current_buttons, resume_manual_button):
+        return ButtonCommand.NONE
+    if is_button_pressed(current_buttons, pause_button):
+        return ButtonCommand.RESUME_MANUAL_SUPPRESSED
     return ButtonCommand.RESUME_MANUAL

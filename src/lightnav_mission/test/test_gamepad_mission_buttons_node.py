@@ -167,12 +167,36 @@ def test_a_second_press_calls_again(buttons_rig):
     assert wait_long(lambda: fake_mission.calls["resume_manual"] == 2)
 
 
-def test_both_pressed_together_calls_nothing(buttons_rig):
+def test_both_pressed_together_calls_only_pause(buttons_rig):
     _buttons_node, fake_mission = buttons_rig
     press(fake_mission, PAUSE_BUTTON, RESUME_MANUAL_BUTTON)
+    assert wait_long(lambda: fake_mission.calls["pause"] == 1)
+    time.sleep(0.3)
+    assert fake_mission.calls == {"pause": 1, "resume_manual": 0}
+
+
+def test_y_pressed_while_x_is_held_calls_pause(buttons_rig):
+    _buttons_node, fake_mission = buttons_rig
+    publish_buttons(fake_mission, {RESUME_MANUAL_BUTTON})  # X で走り出し、握ったまま
+    assert wait_long(lambda: fake_mission.calls["resume_manual"] == 1)
+    publish_buttons(fake_mission, {RESUME_MANUAL_BUTTON})  # autorepeat
+    time.sleep(0.1)
+    publish_buttons(fake_mission, {RESUME_MANUAL_BUTTON, PAUSE_BUTTON})
+    assert wait_long(lambda: fake_mission.calls["pause"] == 1)
+    time.sleep(0.2)
+    assert fake_mission.calls == {"pause": 1, "resume_manual": 1}
+
+
+def test_x_pressed_while_y_is_held_calls_nothing_and_is_reported(buttons_rig):
+    _buttons_node, fake_mission = buttons_rig
+    publish_buttons(fake_mission)
+    time.sleep(0.1)
+    publish_buttons(fake_mission, {PAUSE_BUTTON})
+    assert wait_long(lambda: fake_mission.calls["pause"] == 1)
+    publish_buttons(fake_mission, {PAUSE_BUTTON, RESUME_MANUAL_BUTTON})
     assert wait_long(lambda: fake_mission.has_event("ignored"))
     time.sleep(0.3)
-    assert fake_mission.calls == {"pause": 0, "resume_manual": 0}
+    assert fake_mission.calls == {"pause": 1, "resume_manual": 0}
     assert fake_mission.diagnostics[-1].level == DiagnosticStatus.WARN
 
 
@@ -349,3 +373,20 @@ def test_with_the_real_mission_x_leaves_manual_and_y_pauses(mission_with_buttons
     press(harness, RESUME_MANUAL_BUTTON)  # X は PAUSED からは再開しない（ビューアの resume で再開する）
     time.sleep(0.4)
     assert mission._state.value == "PAUSED"
+
+
+def test_with_the_real_mission_y_pauses_while_x_is_still_held_after_leaving_manual(mission_with_buttons):
+    """MANUAL で X を押して走り出したあと、X を握ったまま Y を押しても止まる（X の直後の Y も捨てない）。"""
+    mission, harness, buttons_node = mission_with_buttons
+    harness.send_waypoint_goal([waypoint(WAYPOINT_X, arrival_action=Waypoint.ARRIVAL_MANUAL), waypoint(20.0)])
+    assert wait_long(lambda: harness.non_empty_paths())
+    arrive_at(harness, WAYPOINT_X)
+    assert wait_long(lambda: mission._state.value == "MANUAL")
+    publish_buttons(harness, {RESUME_MANUAL_BUTTON})
+    time.sleep(JOY_PERIOD_S)
+    publish_buttons(harness, {RESUME_MANUAL_BUTTON, PAUSE_BUTTON})
+    assert wait_long(lambda: "pause" in buttons_node._last_button and not buttons_node._pending_calls)
+    time.sleep(0.5)  # 走り出すなら計画が済んで経路が出ている時間
+    assert mission._state.value in ("PAUSED", "MANUAL")
+    assert harness.received_paths[-1].path.poses == []
+    publish_buttons(harness)

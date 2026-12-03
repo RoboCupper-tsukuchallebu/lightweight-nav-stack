@@ -45,7 +45,7 @@ EVENT_ACCEPTED = "accepted"  # mission が受け付けた
 EVENT_REFUSED = "refused"  # mission が断った（理由は mission の応答）
 EVENT_UNAVAILABLE = "unavailable"  # サービスが見えない（mission が動いていない）
 EVENT_TIMED_OUT = "timed_out"  # 応答が response_timeout_s 以内に来なかった
-EVENT_IGNORED = "ignored"  # 両方押した・前の呼び出しの応答待ち
+EVENT_IGNORED = "ignored"  # Y を押したまま X を押した・前の呼び出しの応答待ち
 WARNING_EVENTS = (EVENT_REFUSED, EVENT_UNAVAILABLE, EVENT_TIMED_OUT, EVENT_IGNORED)
 
 PARAMETER_DEFAULTS = {
@@ -125,8 +125,10 @@ class GamepadMissionButtonsNode(Node):
         self._previous_buttons = buttons
         if command is ButtonCommand.NONE:
             return
-        if command is ButtonCommand.BOTH_PRESSED:
-            self._report(EVENT_IGNORED, "pause と resume_manual", "両方のボタンが押されている。どちらも実行しない")
+        if command is ButtonCommand.RESUME_MANUAL_SUPPRESSED:
+            self._report(
+                EVENT_IGNORED, self._buttons[ButtonCommand.RESUME_MANUAL].label,
+                f"ボタン {self._pause_button}（pause）が押されている。走り出す resume_manual は呼ばない")
             return
         self._call_mission(command)
 

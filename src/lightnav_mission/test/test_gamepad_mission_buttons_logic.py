@@ -50,13 +50,19 @@ def test_releasing_does_nothing():
     assert decide(buttons(PAUSE), buttons()) is ButtonCommand.NONE
 
 
-def test_both_pressed_together_does_nothing():
-    assert decide(buttons(), buttons(PAUSE, RESUME_MANUAL)) is ButtonCommand.BOTH_PRESSED
+def test_pressing_both_together_pauses_and_does_not_resume():
+    """Y は操作者の一時停止なので、X と同時でも捨てない。走り出す X は実行しない。"""
+    assert decide(buttons(), buttons(PAUSE, RESUME_MANUAL)) is ButtonCommand.PAUSE
 
 
-@pytest.mark.parametrize("held, pressed", [(PAUSE, RESUME_MANUAL), (RESUME_MANUAL, PAUSE)])
-def test_pressing_one_while_the_other_is_held_does_nothing(held, pressed):
-    assert decide(buttons(held), buttons(held, pressed)) is ButtonCommand.BOTH_PRESSED
+def test_pressing_y_while_x_is_held_pauses():
+    """X で走り出したあと、X を握ったまま Y を押しても止まる。"""
+    assert decide(buttons(RESUME_MANUAL), buttons(RESUME_MANUAL, PAUSE)) is ButtonCommand.PAUSE
+
+
+def test_pressing_x_while_y_is_held_is_suppressed():
+    """Y を押している間は、走り出す X を実行しない。"""
+    assert decide(buttons(PAUSE), buttons(PAUSE, RESUME_MANUAL)) is ButtonCommand.RESUME_MANUAL_SUPPRESSED
 
 
 def test_other_buttons_including_the_deadman_do_not_matter():
