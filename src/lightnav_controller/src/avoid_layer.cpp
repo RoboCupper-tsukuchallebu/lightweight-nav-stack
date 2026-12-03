@@ -4,6 +4,8 @@
 #include <cmath>
 #include <limits>
 
+#include "lightnav_controller/path_geometry.hpp"
+
 namespace lightnav_controller {
 
 // Position on an arc of the given curvature after travelling arc_length_m.
@@ -17,59 +19,7 @@ Point2D arcPointInBody(double curvature_per_m, double arc_length_m) {
 
 namespace {
 
-double distanceBetween(const Point2D& first, const Point2D& second) {
-  return std::hypot(first.x_m - second.x_m, first.y_m - second.y_m);
-}
-
 double wrapAngle(double angle_rad) { return std::atan2(std::sin(angle_rad), std::cos(angle_rad)); }
-
-Point2D toBody(const Pose2D& pose, const Point2D& world_point) {
-  const double delta_x_m = world_point.x_m - pose.x_m;
-  const double delta_y_m = world_point.y_m - pose.y_m;
-  return Point2D{std::cos(pose.yaw_rad) * delta_x_m + std::sin(pose.yaw_rad) * delta_y_m,
-                 -std::sin(pose.yaw_rad) * delta_x_m + std::cos(pose.yaw_rad) * delta_y_m};
-}
-
-Point2D toWorld(const Pose2D& pose, const Point2D& body_point) {
-  return Point2D{
-      pose.x_m + std::cos(pose.yaw_rad) * body_point.x_m - std::sin(pose.yaw_rad) * body_point.y_m,
-      pose.y_m + std::sin(pose.yaw_rad) * body_point.x_m + std::cos(pose.yaw_rad) * body_point.y_m};
-}
-
-double distanceToSegment(const Point2D& point, const Point2D& start, const Point2D& end) {
-  const double segment_x_m = end.x_m - start.x_m;
-  const double segment_y_m = end.y_m - start.y_m;
-  const double squared_length_m2 = segment_x_m * segment_x_m + segment_y_m * segment_y_m;
-  if (squared_length_m2 <= 0.0) {
-    return distanceBetween(point, start);
-  }
-  const double ratio = std::clamp(((point.x_m - start.x_m) * segment_x_m +
-                                   (point.y_m - start.y_m) * segment_y_m) / squared_length_m2,
-                                  0.0, 1.0);
-  return distanceBetween(point, Point2D{start.x_m + ratio * segment_x_m, start.y_m + ratio * segment_y_m});
-}
-
-// Searches only path_points[first, last]; callers bound the window so a path
-// that doubles back is not matched against a far-away section.
-double distanceToPath(const Point2D& point, const std::vector<Point2D>& path_points,
-                      std::size_t first, std::size_t last) {
-  double nearest_m = distanceBetween(point, path_points[first]);
-  for (std::size_t index = first + 1; index <= last; ++index) {
-    nearest_m = std::min(nearest_m, distanceToSegment(point, path_points[index - 1], path_points[index]));
-  }
-  return nearest_m;
-}
-
-// Last index within distance_m of arc length ahead of first.
-std::size_t windowEnd(const std::vector<Point2D>& path_points, std::size_t first, double distance_m) {
-  std::size_t index = first;
-  double travelled_m = 0.0;
-  while (index + 1 < path_points.size() && travelled_m < distance_m) {
-    travelled_m += distanceBetween(path_points[index], path_points[index + 1]);
-    ++index;
-  }
-  return index;
-}
 
 // First path point at least distance_m of arc length ahead of closest_index
 // (or the last point when the path is shorter).
@@ -252,6 +202,10 @@ LayerOutput ArcAvoidLayer::compute(const AvoidContext& context) {
     release_since_s_.reset();
   }
 
+  if (context.has_primary_command) {
+    waiting_since_s_.reset();
+    return LayerOutput{};
+  }
   const bool is_at_path_end = context.remaining_distance_m < parameters_.goal_tolerance_m;
   if (is_at_path_end && !isPathEndOccupied(grid, context)) {
     reset();  // follow layer reports AT_PATH_END

@@ -18,6 +18,9 @@
 #include "lightnav_controller/follow_layer.hpp"
 #include "lightnav_controller/freshness.hpp"
 #include "lightnav_controller/stuck_memory_clear.hpp"
+#include "lightnav_controller/local_plan_layer.hpp"
+#include "lightnav_controller/local_plan_markers.hpp"
+#include "lightnav_controller/local_plan_wiring.hpp"
 #include "lightnav_msgs/msg/follow_status.hpp"
 #include "lightnav_msgs/msg/obstacle_status.hpp"
 #include "lightnav_msgs/msg/path_with_id.hpp"
@@ -83,6 +86,20 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
     declare_parameter("rejoin_distance_m", 0.5);
     declare_parameter("avoid_release_hold_s", 1.0);
     declare_parameter("stuck_timeout_s", 10.0);
+    // Local plan (issue #113). Disabled by default: the controller then behaves as without it.
+    declare_parameter("local_plan_enabled", false, structural);
+    declare_parameter("local_goal_distance_m", 2.5);
+    declare_parameter("local_goal_search_ahead_m", 1.5);
+    declare_parameter("local_plan_min_clearance_m", 0.25);
+    declare_parameter("local_plan_clearance_m", 0.5);
+    declare_parameter("local_plan_clearance_weight", 5.0);
+    declare_parameter("local_plan_lookahead_m", 0.6);
+    declare_parameter("local_plan_command_check_m", 0.5);
+    declare_parameter("local_plan_replan_period_s", 1.0);
+    declare_parameter("local_plan_max_expanded_cells", 6400, structural);
+    declare_parameter("local_plan_publish_rate_hz", 2.0, structural);
+    declare_parameter("local_plan_full_speed_clearance_m", 0.8);
+    declare_parameter("local_plan_speed_check_m", 1.0);
     for (const auto& name : safety_names_) {
       baseline_[name.first] = get_parameter(name.first).as_double();
     }
@@ -133,12 +150,33 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
         "pose_timeout_s", "obstacle_status_timeout_s", "grid_timeout_s",
         "v_avoid", "arc_length_m", "arc_step_m", "w_path", "w_heading",
         "w_smooth", "avoid_trigger_m", "avoid_release_m", "rejoin_distance_m",
-        "avoid_release_hold_s", "stuck_timeout_s"};
+        "avoid_release_hold_s", "stuck_timeout_s", "local_goal_distance_m",
+        "local_goal_search_ahead_m", "local_plan_clearance_m", "local_plan_lookahead_m",
+        "local_plan_command_check_m", "local_plan_replan_period_s",
+        "local_plan_full_speed_clearance_m", "local_plan_speed_check_m"};
     for (const std::string& name : positive_names) {
       const double value = get_parameter(name).as_double();
       if (!std::isfinite(value) || value <= 0.0) {
         RCLCPP_ERROR(get_logger(), "parameter %s must be finite and positive (got %f)",
                      name.c_str(), value);
+        return CallbackReturn::FAILURE;
+      }
+    }
+    local_plan_publish_rate_hz_ = get_parameter("local_plan_publish_rate_hz").as_double();
+    if (!std::isfinite(local_plan_publish_rate_hz_) || local_plan_publish_rate_hz_ < 0.0) {
+      RCLCPP_ERROR(get_logger(), "local_plan_publish_rate_hz must be finite and nonnegative");
+      return CallbackReturn::FAILURE;
+    }
+    if (get_parameter("local_plan_max_expanded_cells").as_int() < 1 ||
+        get_parameter("local_plan_max_expanded_cells").as_int() > INT_MAX) {
+      RCLCPP_ERROR(get_logger(), "local_plan_max_expanded_cells must be between 1 and INT_MAX");
+      return CallbackReturn::FAILURE;
+    }
+    for (const auto& name : nonnegative_names_) {
+      const double value = get_parameter(name.first).as_double();
+      if (!std::isfinite(value) || value < 0.0) {
+        RCLCPP_ERROR(get_logger(), "parameter %s must be finite and nonnegative (got %f)",
+                     name.first.c_str(), value);
         return CallbackReturn::FAILURE;
       }
     }
@@ -190,6 +228,14 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
     if (get_parameter("clear_memory_on_stuck").as_bool()) {
       clear_memory_policy_.emplace(clear_memory_min_interval_s);
       clear_memory_client_ = create_client<std_srvs::srv::Trigger>(clear_memory_service);
+    }
+    local_plan_layer_.reset();
+    local_plan_publisher_.reset();
+    if (get_parameter("local_plan_enabled").as_bool()) {
+      local_plan_layer_ = std::make_unique<LocalPlanLayer>(makeLocalPlanParameters());
+      local_plan_log_tracker_ = LocalPlanLogTracker{};
+      local_plan_publisher_ = create_publisher<visualization_msgs::msg::MarkerArray>(
+          "/lightnav/controller/local_plan", rclcpp::QoS(1).reliable());
     }
     last_grid_.reset();
     last_pose_.reset();
@@ -270,6 +316,10 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
           changes.count(name) == 0 && !std::isfinite(number)) continue;
       if (!std::isfinite(number) || number <= 0.0) return name + ": must be finite and positive";
     }
+    for (const auto& entry : nonnegative_names_) {
+      const double number = value(entry.first).as_double();
+      if (!std::isfinite(number) || number < 0.0) return entry.first + ": must be finite and nonnegative";
+    }
     const auto count = value("arc_candidate_count").as_int();
     if (count < 1 || count > INT_MAX) return "arc_candidate_count: must be between 1 and INT_MAX";
     if (!(value("v_min").as_double() <= value("v_slow").as_double() &&
@@ -289,7 +339,9 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
       const auto& name = parameter.get_name();
       if (name == "use_sim_time" || name == "grid_frame" || name == "control_hz" || name == "arc_markers_rate_hz" ||
           name == "clear_memory_on_stuck" || name == "clear_memory_min_interval_s" ||
-          name == "clear_memory_service" || name == "clear_memory_hold_s") {
+          name == "clear_memory_service" || name == "clear_memory_hold_s" ||
+          name == "local_plan_enabled" || name == "local_plan_max_expanded_cells" ||
+          name == "local_plan_publish_rate_hz") {
         result.reason = name + ": read-only after construction";
         break;
       }
@@ -297,7 +349,7 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
         if (parameter.get_type() != rclcpp::ParameterType::PARAMETER_INTEGER) {
           result.reason = name + ": expected integer"; break;
         }
-      } else if (positive_names_.count(name)) {
+      } else if (positive_names_.count(name) || nonnegative_names_.count(name)) {
         if (parameter.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE) {
           result.reason = name + ": expected double"; break;
         }
@@ -362,12 +414,46 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
       timeouts.grid_timeout_s = get_parameter("grid_timeout_s").as_double();
       follow_layer_->updateParameters(follow);
       avoid_layer_->updateParameters(avoid);
+      if (local_plan_layer_) {
+        local_plan_layer_->updateParameters(makeLocalPlanParameters());
+      }
       timeouts_ = timeouts;
     }
     for (const auto& parameter : parameters) {
       RCLCPP_INFO(get_logger(), "parameter changed: %s -> %s", parameter.get_name().c_str(),
                   parameter.value_to_string().c_str());
     }
+  }
+
+  LocalPlanParameters makeLocalPlanParameters() const {
+    LocalPlanParameters parameters;
+    parameters.goal.goal_distance_m = get_parameter("local_goal_distance_m").as_double();
+    parameters.goal.search_ahead_m = get_parameter("local_goal_search_ahead_m").as_double();
+    parameters.goal.max_heading_difference_rad =
+        get_parameter("nearest_max_heading_difference_rad").as_double();
+    parameters.goal.reversal_release_m = get_parameter("lookahead_m").as_double();
+    parameters.search.clearance_m = get_parameter("local_plan_clearance_m").as_double();
+    parameters.search.clearance_weight = get_parameter("local_plan_clearance_weight").as_double();
+    parameters.search.min_clearance_m = get_parameter("local_plan_min_clearance_m").as_double();
+    parameters.search.max_expanded_cells =
+        static_cast<int>(get_parameter("local_plan_max_expanded_cells").as_int());
+    parameters.max_path_deviation_m = get_parameter("max_path_deviation_m").as_double();
+    parameters.local_lookahead_m = get_parameter("local_plan_lookahead_m").as_double();
+    parameters.command_check_m = get_parameter("local_plan_command_check_m").as_double();
+    parameters.arc_step_m = get_parameter("arc_step_m").as_double();
+    parameters.replan_period_s = get_parameter("local_plan_replan_period_s").as_double();
+    parameters.v_avoid_mps = get_parameter("v_avoid").as_double();
+    parameters.v_max_mps = get_parameter("v_max").as_double();
+    parameters.full_speed_clearance_m = get_parameter("local_plan_full_speed_clearance_m").as_double();
+    parameters.speed_check_m = get_parameter("local_plan_speed_check_m").as_double();
+    parameters.v_slow_mps = get_parameter("v_slow").as_double();
+    parameters.w_max_rps = get_parameter("w_max").as_double();
+    parameters.w_rotate_rps = get_parameter("w_rotate").as_double();
+    parameters.k_end_per_s = get_parameter("k_end").as_double();
+    parameters.goal_tolerance_m = get_parameter("goal_tolerance_m").as_double();
+    parameters.rotate_in_place_heading_rad =
+        get_parameter("rotate_in_place_heading_threshold_rad").as_double();
+    return parameters;
   }
 
   void releaseOutputs() {
@@ -383,6 +469,8 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
     avoid_layer_.reset();
     clear_memory_client_.reset();
     clear_memory_policy_.reset();
+    local_plan_layer_.reset();
+    local_plan_publisher_.reset();
   }
 
   // Sends ~/clear_memory of obstacle_monitor once per STUCK episode (see StuckMemoryClearPolicy).
@@ -429,7 +517,11 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
   struct ReceivedGrid {
     LocalGrid grid;
     rclcpp::Time received_at;
+    // The newest pose when the grid arrived (issue #113, K19). The grid is taken to be in the body
+    // frame of this pose. Empty when no fresh pose had been received.
+    std::optional<Pose2D> pose_at_grid;
   };
+
   struct ReceivedObstacleStatus {
     lightnav_msgs::msg::ObstacleStatus message;
     rclcpp::Time received_at;
@@ -459,7 +551,15 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
       last_grid_.reset();
       return;
     }
-    last_grid_ = ReceivedGrid{std::move(grid), now()};
+    const rclcpp::Time received_at = now();
+    std::optional<Pose2D> pose_at_grid;
+    if (last_pose_.has_value() &&
+        (received_at - last_pose_->received_at).seconds() <= timeouts_.pose_timeout_s) {
+      const auto& pose_message = last_pose_->message.pose;
+      pose_at_grid = Pose2D{pose_message.position.x, pose_message.position.y,
+                            yawFromQuaternion(pose_message.orientation)};
+    }
+    last_grid_ = ReceivedGrid{std::move(grid), received_at, pose_at_grid};
   }
 
   void onPath(const lightnav_msgs::msg::PathWithId& message) {
@@ -511,15 +611,23 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
       }
       follow_result = follow_layer_->compute(pose, follow_inputs);
       arbitration_input.follow = follow_result.output;
+      const std::optional<Twist2D> local_plan_command = computeLocalPlanCommand(
+          local_plan_layer_.get(), *follow_layer_, follow_result, follow_inputs,
+          pose, is_grid_fresh ? &last_grid_->grid : nullptr,
+          is_grid_fresh ? last_grid_->pose_at_grid : std::nullopt, current_time.seconds());
       arbitration_input.avoid = avoid_layer_->compute(AvoidContext{
           pose, follow_layer_->pathPoints(), follow_result.closest_index,
           arbitration_input.is_grid_fresh, is_grid_fresh ? &last_grid_->grid : nullptr,
           current_time.seconds(),
           follow_result.remaining_distance_m, follow_inputs.is_stop_zone_occupied,
-          follow_inputs.is_obstacle_status_fresh});
+          follow_inputs.is_obstacle_status_fresh, local_plan_command.has_value()});
+      applyLocalPlanCommand(local_plan_command, avoid_layer_->isAvoiding(), arbitration_input);
+      recordLocalPlanCycle(local_plan_command.has_value(), arbitration_input);
+      publishLocalPlanMarkers(pose, current_time);
     }
     if (!is_pose_fresh) {
       avoid_layer_->resetWaiting();
+      resetLocalPlanOnStalePose(local_plan_layer_.get());
     }
     const bool marker_active = arcMarkersActive(is_pose_fresh, arbitration_input.avoid.is_asserted);
     const auto marker_time = std::chrono::steady_clock::now().time_since_epoch();
@@ -533,6 +641,33 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
     }
     const ArbitrationResult result = arbitrate(arbitration_input);
     publish(result, follow_result);
+  }
+
+  void recordLocalPlanCycle(bool did_use_local_plan, const ArbitrationInput& arbitration_input) {
+    if (!local_plan_layer_) {
+      return;
+    }
+    const auto line = local_plan_log_tracker_.update(local_plan_layer_->diagnostics(),
+                                                     did_use_local_plan, arbitration_input);
+    if (line.has_value()) {
+      RCLCPP_INFO(get_logger(), "%s", line->c_str());
+    }
+  }
+
+  void publishLocalPlanMarkers(const Pose2D& pose, const rclcpp::Time& stamp) {
+    if (!local_plan_layer_ || !local_plan_publisher_) {
+      return;
+    }
+    const auto steady_time = std::chrono::steady_clock::now().time_since_epoch();
+    if (!local_plan_marker_rate_.ready(std::chrono::duration<double>(steady_time).count(),
+                                       local_plan_publish_rate_hz_,
+                                       local_plan_publisher_->get_subscription_count() > 0)) {
+      return;
+    }
+    const LocalPlanDiagnostics& diagnostics = local_plan_layer_->diagnostics();
+    local_plan_publisher_->publish(makeLocalPlanMarkers(
+        diagnostics, pose, grid_frame_, stamp, diagnostics.state != LocalPlanState::kIdle,
+        local_plan_publish_rate_hz_));
   }
 
   void publish(const ArbitrationResult& result, const FollowResult& follow_result) {
@@ -566,7 +701,12 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
       {"v_min", false}, {"max_path_deviation_m", false}, {"pose_timeout_s", false},
       {"obstacle_status_timeout_s", false}, {"grid_timeout_s", false},
       {"avoid_trigger_m", true}, {"avoid_release_m", true}, {"arc_step_m", false},
-      {"arc_length_m", true}, {"rejoin_distance_m", false}, {"avoid_release_hold_s", true}};
+      {"arc_length_m", true}, {"rejoin_distance_m", false}, {"avoid_release_hold_s", true},
+      {"local_plan_min_clearance_m", true},
+      {"local_plan_command_check_m", true}, {"local_plan_full_speed_clearance_m", true}};
+  // Parameters that may be 0. The value is unused here (the safety direction is in safety_names_).
+  const std::map<std::string, bool> nonnegative_names_ = {
+      {"local_plan_min_clearance_m", true}, {"local_plan_clearance_weight", true}};
   const std::map<std::string, bool> positive_names_ = {
       {"lookahead_m", true}, {"search_window_m", true},
       {"nearest_max_heading_difference_rad", true}, {"v_max", true}, {"v_min", true},
@@ -576,12 +716,22 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
       {"v_avoid", true}, {"arc_length_m", true}, {"arc_step_m", true},
       {"max_path_deviation_m", true}, {"w_path", true}, {"w_heading", true}, {"w_smooth", true},
       {"avoid_trigger_m", true}, {"avoid_release_m", true}, {"rejoin_distance_m", true},
-      {"avoid_release_hold_s", true}, {"stuck_timeout_s", true}, {"stuck_rotate_after_s", true}};
+      {"avoid_release_hold_s", true}, {"stuck_timeout_s", true}, {"stuck_rotate_after_s", true},
+      {"local_goal_distance_m", true}, {"local_goal_search_ahead_m", true},
+      {"local_plan_clearance_m", true}, {"local_plan_lookahead_m", true},
+      {"local_plan_command_check_m", true}, {"local_plan_replan_period_s", true},
+      {"local_plan_full_speed_clearance_m", true}, {"local_plan_speed_check_m", true}};
   std::map<std::string, double> baseline_;
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr validation_handle_;
   rclcpp::node_interfaces::PostSetParametersCallbackHandle::SharedPtr apply_handle_;
   std::unique_ptr<FollowLayer> follow_layer_;
   std::unique_ptr<ArcAvoidLayer> avoid_layer_;
+  std::unique_ptr<LocalPlanLayer> local_plan_layer_;  // null unless local_plan_enabled
+  LocalPlanLogTracker local_plan_log_tracker_;
+  double local_plan_publish_rate_hz_{0.0};
+  ArcMarkerRate local_plan_marker_rate_;
+  rclcpp_lifecycle::LifecyclePublisher<visualization_msgs::msg::MarkerArray>::SharedPtr
+      local_plan_publisher_;
   FreshnessTimeouts timeouts_;
   std::string grid_frame_;
   std::optional<ReceivedGrid> last_grid_;
