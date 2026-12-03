@@ -56,8 +56,9 @@ controller_node:
     # User decision 2026-12-02 (X13): short avoidance arcs, so that a far obstacle does not reject an arc whose near part is
     # free (code default 2.0 m). v_avoid stays at its default 0.25 (0.15 was too slow for the motors, user 2026-12-02).
     arc_length_m: 0.8
-    # X13 also runs local_plan_enabled: true (user 2026-12-02, #118 LocalPlanLayer). Not here: the parameter is declared only when #118 is in.
-    # Add it in the PR that merges #118 (test_robot_config_defaults.py fails for a key the code does not declare).
+    # User decision 2026-12-02 (X13): the local plan (A*, LocalPlanLayer, #118) is on ("A で有効", "A* はいつも使ってもいい"). The code default
+    # is false. The parameter is structural: it is read at configure, so a change needs the controller to be restarted.
+    local_plan_enabled: true
     # The controller refuses to configure without it (no code default, since it depends on the width of the course).
     # TENTATIVE: 1.5 is the value of the contract table of Issue #1, not a measured one. Decide it from the width of
     # the real course before the first run on a path (before 1c).
