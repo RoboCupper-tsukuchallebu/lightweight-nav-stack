@@ -12,6 +12,7 @@
 
 #include "geometry_msgs/msg/pose_stamped.hpp"
 #include "nav_msgs/msg/occupancy_grid.hpp"
+#include "lightnav_controller/align_layer.hpp"
 #include "lightnav_controller/arbitrate.hpp"
 #include "lightnav_controller/arc_markers.hpp"
 #include "lightnav_controller/avoid_layer.hpp"
@@ -33,6 +34,18 @@ using CallbackReturn = rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface
 double yawFromQuaternion(const geometry_msgs::msg::Quaternion& quaternion) {
   return std::atan2(2.0 * (quaternion.w * quaternion.z + quaternion.x * quaternion.y),
                     1.0 - 2.0 * (quaternion.y * quaternion.y + quaternion.z * quaternion.z));
+}
+
+// The yaw of a quaternion, or nothing when it is not a unit quaternion (an all-zero or
+// non-finite orientation must not be read as "face yaw 0").
+std::optional<double> yawFromUnitQuaternion(const geometry_msgs::msg::Quaternion& quaternion) {
+  constexpr double kUnitNormTolerance = 1e-3;
+  const double norm = std::sqrt(quaternion.x * quaternion.x + quaternion.y * quaternion.y +
+                                quaternion.z * quaternion.z + quaternion.w * quaternion.w);
+  if (!std::isfinite(norm) || std::fabs(norm - 1.0) > kUnitNormTolerance) {
+    return std::nullopt;
+  }
+  return yawFromQuaternion(quaternion);
 }
 
 }  // namespace
@@ -58,6 +71,7 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
     declare_parameter("k_end", 0.5);
     declare_parameter("goal_tolerance_m", 0.3);
     declare_parameter("rotate_in_place_heading_threshold_rad", 1.2);
+    declare_parameter("align_heading_tolerance_rad", 0.1);
     declare_parameter("stuck_rotate_after_s", 2.0);
     declare_parameter("pose_timeout_s", 0.5);
     declare_parameter("obstacle_status_timeout_s", 0.5);
@@ -111,7 +125,7 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
         "control_hz", "lookahead_m", "search_window_m", "nearest_max_heading_difference_rad",
         "v_max", "v_min", "v_slow",
         "w_max", "w_rotate", "k_end", "goal_tolerance_m", "rotate_in_place_heading_threshold_rad",
-        "pose_timeout_s", "obstacle_status_timeout_s", "grid_timeout_s",
+        "align_heading_tolerance_rad", "pose_timeout_s", "obstacle_status_timeout_s", "grid_timeout_s",
         "v_avoid", "arc_length_m", "arc_step_m", "w_path", "w_heading",
         "w_smooth", "avoid_trigger_m", "avoid_release_m", "rejoin_distance_m",
         "avoid_release_hold_s", "stuck_timeout_s"};
@@ -141,6 +155,7 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
     timeouts_.obstacle_status_timeout_s = get_parameter("obstacle_status_timeout_s").as_double();
 
     follow_layer_ = std::make_unique<FollowLayer>(follow_parameters);
+    align_layer_ = std::make_unique<HeadingAlignLayer>(makeAlignParameters());
     AvoidParameters avoid_parameters;
     avoid_parameters.v_avoid_mps = get_parameter("v_avoid").as_double();
     avoid_parameters.w_max_rps = follow_parameters.w_max_rps;
@@ -293,7 +308,7 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
   }
 
   void applyChange(const std::vector<rclcpp::Parameter>& parameters) {
-    if (follow_layer_ && avoid_layer_) {
+    if (follow_layer_ && avoid_layer_ && align_layer_) {
       FollowParameters follow;
       follow.lookahead_m = get_parameter("lookahead_m").as_double();
       follow.search_window_m = get_parameter("search_window_m").as_double();
@@ -331,6 +346,7 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
       timeouts.obstacle_status_timeout_s = get_parameter("obstacle_status_timeout_s").as_double();
       timeouts.grid_timeout_s = get_parameter("grid_timeout_s").as_double();
       follow_layer_->updateParameters(follow);
+      align_layer_->updateParameters(makeAlignParameters());
       avoid_layer_->updateParameters(avoid);
       timeouts_ = timeouts;
     }
@@ -338,6 +354,14 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
       RCLCPP_INFO(get_logger(), "parameter changed: %s -> %s", parameter.get_name().c_str(),
                   parameter.value_to_string().c_str());
     }
+  }
+
+  AlignParameters makeAlignParameters() const {
+    AlignParameters parameters;
+    parameters.w_max_rps = get_parameter("w_max").as_double();
+    parameters.w_rotate_rps = get_parameter("w_rotate").as_double();
+    parameters.heading_tolerance_rad = get_parameter("align_heading_tolerance_rad").as_double();
+    return parameters;
   }
 
   void releaseOutputs() {
@@ -350,6 +374,7 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
     command_publisher_.reset();
     status_publisher_.reset();
     follow_layer_.reset();
+    align_layer_.reset();
     avoid_layer_.reset();
   }
 
@@ -402,6 +427,18 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
     if (!follow_layer_->tryAcceptPath(message.session_id, message.path_id, std::move(points))) {
       RCLCPP_DEBUG(get_logger(), "ignored path session=%u path_id=%u", message.session_id,
                    message.path_id);
+      return;
+    }
+    // An accepted path always replaces the previous mode, so a stop or a new path ends a turn.
+    if (message.is_turn_in_place && !message.path.poses.empty()) {
+      const auto target_yaw_rad = yawFromUnitQuaternion(message.path.poses.back().pose.orientation);
+      if (!target_yaw_rad.has_value()) {
+        RCLCPP_WARN(get_logger(), "turn in place path_id=%u has no valid orientation: holding still",
+                    message.path_id);
+      }
+      align_layer_->start(target_yaw_rad);
+    } else {
+      align_layer_->clear();
     }
   }
 
@@ -440,14 +477,25 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
         follow_inputs.is_stop_zone_occupied = last_obstacle_status_->message.is_stop_zone_occupied;
         follow_inputs.is_slow_zone_occupied = last_obstacle_status_->message.is_slow_zone_occupied;
       }
-      follow_result = follow_layer_->compute(pose, follow_inputs);
-      arbitration_input.follow = follow_result.output;
-      arbitration_input.avoid = avoid_layer_->compute(AvoidContext{
-          pose, follow_layer_->pathPoints(), follow_result.closest_index,
-          arbitration_input.is_grid_fresh, is_grid_fresh ? &last_grid_->grid : nullptr,
-          current_time.seconds(),
-          follow_result.remaining_distance_m, follow_inputs.is_stop_zone_occupied,
-          follow_inputs.is_obstacle_status_fresh});
+      if (align_layer_->isActive()) {
+        // Turn in place: no path to follow and no arc to avoid onto. The stop zone and stale
+        // status are handled by the align layer, and safety_gate stays authoritative.
+        AlignInputs align_inputs;
+        align_inputs.is_obstacle_status_fresh = follow_inputs.is_obstacle_status_fresh;
+        align_inputs.is_stop_zone_occupied = follow_inputs.is_stop_zone_occupied;
+        follow_result.output = align_layer_->compute(pose.yaw_rad, align_inputs);
+        arbitration_input.follow = follow_result.output;
+        avoid_layer_->resetWaiting();
+      } else {
+        follow_result = follow_layer_->compute(pose, follow_inputs);
+        arbitration_input.follow = follow_result.output;
+        arbitration_input.avoid = avoid_layer_->compute(AvoidContext{
+            pose, follow_layer_->pathPoints(), follow_result.closest_index,
+            arbitration_input.is_grid_fresh, is_grid_fresh ? &last_grid_->grid : nullptr,
+            current_time.seconds(),
+            follow_result.remaining_distance_m, follow_inputs.is_stop_zone_occupied,
+            follow_inputs.is_obstacle_status_fresh});
+      }
     }
     if (!is_pose_fresh) {
       avoid_layer_->resetWaiting();
@@ -502,6 +550,7 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
       {"nearest_max_heading_difference_rad", true}, {"v_max", true}, {"v_min", true},
       {"v_slow", true}, {"w_max", true}, {"w_rotate", true}, {"k_end", true},
       {"goal_tolerance_m", true}, {"rotate_in_place_heading_threshold_rad", true},
+      {"align_heading_tolerance_rad", true},
       {"pose_timeout_s", true}, {"obstacle_status_timeout_s", true}, {"grid_timeout_s", true},
       {"v_avoid", true}, {"arc_length_m", true}, {"arc_step_m", true},
       {"max_path_deviation_m", true}, {"w_path", true}, {"w_heading", true}, {"w_smooth", true},
@@ -511,6 +560,7 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr validation_handle_;
   rclcpp::node_interfaces::PostSetParametersCallbackHandle::SharedPtr apply_handle_;
   std::unique_ptr<FollowLayer> follow_layer_;
+  std::unique_ptr<HeadingAlignLayer> align_layer_;
   std::unique_ptr<ArcAvoidLayer> avoid_layer_;
   FreshnessTimeouts timeouts_;
   std::string grid_frame_;

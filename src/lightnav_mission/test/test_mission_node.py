@@ -56,6 +56,7 @@ class Harness(Node):
         self.pose_x = 0.0
         self.pose_yaw_rad = 0.0
         self.is_pose_published = True
+        self.is_turn_status_enabled = True  # false: 向き合わせの経路に controller が何も返さない
         self.create_service(PlanPath, "/lightnav/planner/plan_path", self._plan, callback_group=group)
         self.create_subscription(
             PathWithId, "/lightnav/path", self.received_paths.append,
@@ -67,6 +68,7 @@ class Harness(Node):
         self.localization_publisher = self.create_publisher(
             LocalizationStatus, "/lightnav/localization/status", TRANSIENT_LOCAL_QOS)
         self.create_timer(0.05, self._publish_pose, callback_group=group)
+        self.create_timer(0.05, self._publish_turn_status, callback_group=group)
         self.action_client = ActionClient(
             self, FollowWaypoints, "/lightnav/mission/follow_waypoints", callback_group=group)
         self.pause_client = self.create_client(Trigger, "/lightnav/mission/pause", callback_group=group)
@@ -83,6 +85,23 @@ class Harness(Node):
         message.pose.orientation.z = math.sin(self.pose_yaw_rad / 2.0)
         message.pose.orientation.w = math.cos(self.pose_yaw_rad / 2.0)
         self.pose_publisher.publish(message)
+
+    def _publish_turn_status(self):
+        """fake の controller: 最後の経路が向き合わせなら、姿勢の向きが目標の 0.1 rad 以内で AT_PATH_END を返す。"""
+        paths = list(self.received_paths)
+        if not self.is_turn_status_enabled or not paths:
+            return
+        latest = paths[-1]
+        if not (latest.is_turn_in_place and latest.path.poses):
+            return
+        orientation = latest.path.poses[-1].pose.orientation
+        target_yaw_rad = 2.0 * math.atan2(orientation.z, orientation.w)
+        error_rad = math.atan2(
+            math.sin(target_yaw_rad - self.pose_yaw_rad), math.cos(target_yaw_rad - self.pose_yaw_rad))
+        message = FollowStatus()
+        message.session_id, message.path_id = latest.session_id, latest.path_id
+        message.state = FollowStatus.AT_PATH_END if abs(error_rad) <= 0.1 else FollowStatus.OK
+        self.status_publisher.publish(message)
 
     def _plan(self, request, response):
         call_index = len(self.planner_requests)

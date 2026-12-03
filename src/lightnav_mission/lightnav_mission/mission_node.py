@@ -32,6 +32,7 @@ from lightnav_mission.mission_logic import (
     has_elapsed,
     is_stopping_arrival,
     next_state,
+    quaternion_from_yaw,
     segment_end_index,
     should_replan_on_large_correction,
     update_no_motion,
@@ -68,22 +69,30 @@ POSITIVE_PARAMETERS = (
 
 
 class ArrivalOutcome(Enum):
-    RUNNING = "running"  # まだ待機中
+    RUNNING = "running"  # まだ向き合わせ中、または待機中
     COMPLETED = "completed"  # 到着時の行動が済んだ（次の区間の計画、または最後の点なら完了へ）
     PAUSED = "paused"  # PAUSE の行動で PAUSED に入った
 
 
 @dataclass(frozen=True)
 class ArrivalProgress:
-    """到着した点で止まって、待機・一時停止をしている間の進み具合（不変。tick が新しい値を返す）。"""
+    """到着した点で止まって、向き合わせ → 待機・一時停止をしている間の進み具合（不変。tick が新しい値を返す）。"""
 
     waypoint_index: int  # 着いた点の番号（feedback の current_waypoint_index に出す）
     action: int  # 最後の PASS を STOP に読み替えたあとの arrival_action
     wait_s: float  # 待つ秒数（pause から戻ったときは残りの秒数）
-    phase_started_s: float  # 待機を始めた時刻
+    heading_rad: float | None  # None = 向き合わせなし
+    phase_started_s: float  # 向き合わせ、または待機を始めた時刻
+    is_turning: bool  # 向き合わせが済むまで True
+    reported_follow_state: int | None = None  # 向き合わせ中に最後にログへ出した controller の状態
 
-    def remaining_wait(self, now_s: float) -> "ArrivalProgress | None":
-        """pause で待機を止めるときの、残りの待機。待つものが無ければ None。"""
+    def suspended(self, now_s: float) -> "ArrivalProgress | None":
+        """pause で止めるときの、あとで続ける分。続けるものが無ければ None。
+
+        向き合わせ中ならやり直す（回り終えていないので、飛ばさない）。待機中なら残りの秒数を持つ。
+        """
+        if self.is_turning:
+            return self
         if self.action != ARRIVAL_WAIT or self.wait_s <= 0.0:
             return None
         return replace(self, wait_s=max(0.0, self.wait_s - (now_s - self.phase_started_s)))
@@ -271,7 +280,7 @@ class MissionNode(LifecycleNode):
         # PAUSED 中の再送や resume 直後の pause でも要求を立てる（再開させない）
         response.success = self._state in (
             MissionState.FOLLOWING, MissionState.PLANNING, MissionState.PAUSED,
-            MissionState.WAITING)
+            MissionState.ALIGNING, MissionState.WAITING)
         if response.success:
             self._is_pause_requested = True
         response.message = "" if response.success else "実行中の goal が無い"
@@ -308,7 +317,9 @@ class MissionNode(LifecycleNode):
     def _is_current(self, generation: int) -> bool:
         return generation == self._goal_generation
 
-    def _publish_path_locked(self, path: Path | None = None, indices=()) -> None:
+    def _publish_path_locked(
+        self, path: Path | None = None, indices=(), is_turn_in_place: bool = False
+    ) -> None:
         """_generation_lock を持って呼ぶ。path_id の採番と出版を排他する。"""
         self._path_id += 1
         self._latest_follow_status = None
@@ -320,15 +331,16 @@ class MissionNode(LifecycleNode):
         message.path = path if path is not None else Path()
         message.path.header.frame_id = GLOBAL_FRAME_ID
         message.waypoint_indices = list(indices)
+        message.is_turn_in_place = is_turn_in_place
         if self._path_publisher.is_activated:
             self._path_publisher.publish(message)
         self._last_path_message = message
 
-    def _publish_if_current(self, generation, path=None, indices=()) -> bool:
+    def _publish_if_current(self, generation, path=None, indices=(), is_turn_in_place=False) -> bool:
         with self._generation_lock:
             if not self._is_current(generation):
                 return False
-            self._publish_path_locked(path, indices)
+            self._publish_path_locked(path, indices, is_turn_in_place)
             return True
 
     def _transition_if_current(self, generation: int, event: MissionEvent) -> None:
@@ -415,15 +427,46 @@ class MissionNode(LifecycleNode):
             return "failed", f"PlanPath 応答が不正: {problem}", None, None
         return "done", "", response.path, list(response.waypoint_indices)
 
+    def _build_turn_path(self, heading_rad: float) -> Path:
+        """heading_rad の向きでその場に立つ 1 点の経路。controller は位置を見ず、最後の姿勢の向きへ回る。"""
+        pose = PoseStamped()
+        pose.header.frame_id = GLOBAL_FRAME_ID
+        if self._latest_pose is not None:
+            pose.pose.position.x = self._latest_pose.pose.position.x
+            pose.pose.position.y = self._latest_pose.pose.position.y
+        (pose.pose.orientation.x, pose.pose.orientation.y,
+         pose.pose.orientation.z, pose.pose.orientation.w) = quaternion_from_yaw(heading_rad)
+        path = Path()
+        path.poses.append(pose)
+        return path
+
+    def _publish_turn(self, generation, heading_rad: float) -> bool:
+        """向き合わせの指示を出す。controller が合ったら AT_PATH_END を返す（合否の判定は controller の 1 か所）。"""
+        return self._publish_if_current(
+            generation, self._build_turn_path(heading_rad), is_turn_in_place=True)
+
+    def _is_turn_complete(self) -> bool:
+        """今の向き合わせの経路について、controller が AT_PATH_END を返したか（FollowStatus は path_id で絞ってある）。"""
+        status = self._latest_follow_status
+        return status is not None and status.state == FollowStatus.AT_PATH_END
+
     def _start_arrival(self, generation, target, waypoint_index, is_final) -> ArrivalProgress:
-        """点に着いたので止める。行動（待機・一時停止）は次の tick から _tick_arrival が進める。"""
-        self._publish_if_current(generation)  # 停止
-        return ArrivalProgress(
+        """点に着いたので止める。向き合わせがあれば、その場で回る指示を出して ALIGNING に入る。"""
+        heading_rad = float(target.heading_rad) if target.align_heading else None
+        progress = ArrivalProgress(
             waypoint_index=waypoint_index,
             action=effective_arrival_action(target.arrival_action, is_final),
             wait_s=float(target.wait_s),
+            heading_rad=heading_rad,
             phase_started_s=self._now_s(),
+            is_turning=heading_rad is not None,
         )
+        if heading_rad is None:
+            self._publish_if_current(generation)  # 停止
+            return progress
+        if self._publish_turn(generation, heading_rad):
+            self._transition_if_current(generation, MissionEvent.ALIGN_STARTED)
+        return progress
 
     def _pause_at_arrival(self, generation) -> None:
         """PAUSE の行動。既存の pause と同じ PAUSED に入り、resume で次の点へ進む。"""
@@ -431,9 +474,29 @@ class MissionNode(LifecycleNode):
         if self._publish_if_current(generation):
             self._transition_if_current(generation, MissionEvent.PAUSE)
 
+    def _report_turn_state(self, progress: ArrivalProgress) -> ArrivalProgress:
+        """向き合わせは時間切れにしない（向きが合うまで回り続ける。ユーザー決定）。
+
+        controller の状態が変わったときだけ理由をログに出す（BLOCKED = 障害物で止まっている、など）。
+        状態は feedback の ALIGNING のまま、follow_state にも出る。
+        """
+        status = self._latest_follow_status
+        if status is None or status.state == progress.reported_follow_state:
+            return progress
+        log = self.get_logger().warn if status.state != FollowStatus.OK else self.get_logger().info
+        log(f"点 {progress.waypoint_index} の向き合わせ中、controller の状態が {status.state} になった"
+            "（BLOCKED=4 は障害物で止まっている。向きが合うまで待ち続ける）")
+        return replace(progress, reported_follow_state=status.state)
+
     def _tick_arrival(self, generation, progress: ArrivalProgress):
         """到着した点の行動を 1 tick 進める。戻り値: (新しい進み具合, ArrivalOutcome)。"""
         now_s = self._now_s()
+        if progress.is_turning:
+            if self._is_turn_complete():
+                self._publish_if_current(generation)  # 向き合わせの指示を止める（停止）
+                progress = replace(progress, is_turning=False, phase_started_s=now_s)
+            else:
+                return self._report_turn_state(progress), ArrivalOutcome.RUNNING
         if progress.action == ARRIVAL_PAUSE:
             self._pause_at_arrival(generation)
             return progress, ArrivalOutcome.PAUSED
@@ -477,7 +540,7 @@ class MissionNode(LifecycleNode):
         pending = self._begin_plan(waypoints, index, parameters)
         path_indices, plan_offset, segment_end = None, index, index
         arrival: ArrivalProgress | None = None
-        suspended_wait: ArrivalProgress | None = None  # pause で止めた待機の残り（resume で続ける）
+        suspended_arrival: ArrivalProgress | None = None  # pause で止めた向き合わせ・待機の続き（resume で続ける）
         tracker = NoMotionTracker()
         plan_sent_s, has_resent = self._now_s(), False
         period_s = 1.0 / parameters["tick_hz"]
@@ -493,10 +556,14 @@ class MissionNode(LifecycleNode):
             if self._state is MissionState.PAUSED:
                 if not self._is_pause_requested:
                     self._is_large_correction_pending = False
-                    if suspended_wait is not None:  # 待機中の pause からの resume: 残りを待つ（飛ばさない）
-                        arrival = replace(suspended_wait, phase_started_s=self._now_s())
-                        suspended_wait = None
-                        self._transition_if_current(generation, MissionEvent.WAIT_RESUMED)
+                    if suspended_arrival is not None:  # 向き合わせ・待機中の pause からの resume: 続きをやる（飛ばさない）
+                        arrival = replace(suspended_arrival, phase_started_s=self._now_s())
+                        suspended_arrival = None
+                        if arrival.is_turning:
+                            self._publish_turn(generation, arrival.heading_rad)
+                            self._transition_if_current(generation, MissionEvent.ALIGN_RESUMED)
+                        else:
+                            self._transition_if_current(generation, MissionEvent.WAIT_RESUMED)
                     else:
                         self._transition_if_current(generation, MissionEvent.RESUME)
                         if index >= len(waypoints):  # 最後の点の PAUSE からの resume: 計画し直さず完了
@@ -507,8 +574,8 @@ class MissionNode(LifecycleNode):
                     continue
             elif self._is_pause_requested:
                 pending = None  # 計画待ちも破棄して停止する
-                if arrival is not None:  # 待機は止めて残りを取っておく（resume で続ける）
-                    suspended_wait = arrival.remaining_wait(self._now_s())
+                if arrival is not None:  # 向き合わせ・待機は止めて続きを取っておく（resume で続ける）
+                    suspended_arrival = arrival.suspended(self._now_s())
                     arrival = None
                 if self._publish_if_current(generation):
                     self._transition_if_current(generation, MissionEvent.PAUSE)
@@ -592,7 +659,7 @@ class MissionNode(LifecycleNode):
                 is_final = new_index == len(waypoints)
                 if not is_stopping_arrival(arrived.arrival_action, arrived.align_heading, is_final):
                     index = new_index  # 中間点の PASS: 止まらず、減速もしないで次の区間へ
-                elif is_final and effective_arrival_action(
+                elif is_final and not arrived.align_heading and effective_arrival_action(
                         arrived.arrival_action, is_final) not in (ARRIVAL_WAIT, ARRIVAL_PAUSE):
                     # 最後の点の STOP（PASS の読み替えを含む）: 経路の終わりで止まって完了
                     self._transition_if_current(generation, MissionEvent.FINAL_REACHED)
