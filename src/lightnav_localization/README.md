@@ -5,7 +5,9 @@ LiDAR・車輪オドメトリ・GPSをGTSAMの固定長窓の姿勢グラフで�
 
 - `localization`: 事前地図（`map.pcd`）と照合して、`map` 座標の姿勢を出す。
 - `mapping`: 地図を作る。`~/save_map`（か deactivate / shutdown）で全キーフレームをバッチ再最適化し、
-  `map_output_dir` に `map.pcd` / `map.yaml` / `trajectory.csv` を書く。
+  保存した地図の置き場（`saved_maps_dir`、既定は `map_output_dir` の隣の `maps`）に新しく作るディレクトリ
+  `map-YYYYMMDD-HHMM/` へ `map.pcd` / `map.yaml` / `trajectory.csv` を書く。`map_output_dir`（localization が読む地図）は
+  上書きしない（Issue #134。下の「保存先」）。
   保存は 3 段階で、段階ごとに 3 つのファイルをそろえて置き換える。停止の制限時間で途中で打ち切られても、
   最後に終わった段階の地図が残る（どの段階まで進んだかはログの `map save: ...` と `map.yaml` の `batch_optimized` で分かる）。
   1. 仮の地図: オンライン推定の姿勢のまま書く（最適化を待たない。`batch_optimized: false`、`position_std_m` は `nan`）。
@@ -21,11 +23,30 @@ LiDAR・車輪オドメトリ・GPSをGTSAMの固定長窓の姿勢グラフで�
   - 最適化（段階 2）が失敗したら、保存は失敗を返し、段階 1 の地図が残る。ループ閉じ込みか段階 3 が失敗したら、失敗を返し、段階 2 の地図が残る。
   - ループ閉じ込みか段階 3 が失敗したら、その呼び出しで足したループの拘束をすべて外し、姿勢グラフを段階 2 の状態に戻す。`save_map` の失敗では記録を止めないので、そのあとの停止時の保存は、ループなしで段階 3 まで進める。
   - 前の保存が段階 2 以上まで書いていて、キーフレームが増えていなければ、次の保存は段階 1 を書かずに段階 2 から始める（進んだ地図を仮の地図で上書きしない）。
-  - `save_map` が成功したあと、キーフレームが増えていなければ、もう一度呼んでも保存し直さずに成功を返す（`message` は `map already saved (no keyframe added since)`）。成功の `message` は `saved <キーフレーム数> keyframes, <点の数> map points to <出力先>; loop closures: <本数 または off>; <秒> s`。
+  - `save_map` が成功したあと、キーフレームが増えていなければ、もう一度呼んでも保存し直さずに成功を返す（`message` は `map already saved (no keyframe added since): <保存したディレクトリ>`）。成功の `message` は `saved <キーフレーム数> keyframes, <点の数> map points to <保存したディレクトリ>; loop closures: <本数 または off>; <秒> s`。
   - `~/save_map` が成功したあとは記録を止め、停止時の保存は飛ばす（ループを閉じた地図が上書きされない）。**屋外では「`save_map` を呼んでから止める ＝ ループを閉じた地図」「呼ばずに止める ＝ ループなしの地図」**。
   - ループ閉じ込みの間（Mac で 3 分強）、ノードはほかの処理をしない（位置も状態も出ない）。**機体を止めてから `save_map` を呼ぶ**。応答は終わるまで返らない。
   - **停止時の保存の制限時間は 45 秒**（`docker/compose.yaml` の `sigterm_timeout:=45`、そのあと `sigkill_timeout:=10`、全体は `stop_grace_period: 60s`）。超えるとノードは強制終了され、最後に終わった段階の地図が残る。ループ閉じ込みの途中で止められたときは段階 2 の地図。
   - ビューアのサービス画面から止めると `save_map` は呼ばれない（`docker compose stop` と同じ扱いで、ループなしの地図になる）。ループを閉じた地図が要るときは、止める前に `save_map` を呼ぶ。
+
+### 保存先と「この地図を使う」（Issue #134）
+
+- 今使う地図（active map）は 1 か所: mapping では `map_output_dir`、localization では `map_file` のディレクトリ（docker では両方 `/data/map`）。
+- 保存した地図の置き場は `saved_maps_dir`（既定 `""` = active map のディレクトリの隣の `maps`。`/data/map` なら `/data/maps`。末尾の `/` は無視する）。保存 1 回で 1 ディレクトリ。
+- `~/save_map` と停止時の保存: `<saved_maps_dir>/map-YYYYMMDD-HHMM/`（同じ分に 2 回目なら `-2`、`-3`）。日時はコンテナのローカル時刻（`TZ` が無ければ UTC）。
+- `~/save_map_with_options`（`lightnav_msgs/SaveMap`。mapping だけ）:
+  - `overwrite: false`: `name` が空なら上と同じ。`name` があれば `<saved_maps_dir>/<name>/`。既にある名前は拒否する（上書きしない）。
+  - `overwrite: true`: `name` は空でなければ拒否する。まず `<saved_maps_dir>/.saving-<日時>/` に保存し、成功したら今の active map を `<saved_maps_dir>/<日時>-replaced/` に rename し、保存したものを active map に rename する。保存の途中（ループ閉じ込みで数分）で止められても active map は空にならない。
+  - 名前: 英数字・`-`・`_` だけ、1〜64 文字。
+  - 応答の `saved_directory` が地図の場所。
+- 保存に成功すると記録を止める（今までどおり）。そのあとキーフレームが増えていないとき、`name` も `overwrite` も無い呼び出し（`~/save_map` を含む）は前の保存を報告するだけ。`name` か `overwrite` がある呼び出しは、前に保存したディレクトリをコピーする（もう一度最適化はしない。ループの拘束が二重に入るため）。
+- 保存が途中で失敗したとき、何か書けていればそのディレクトリは残し（`message` に場所が出る）、空なら消す。
+- `~/use_map`（`lightnav_msgs/UseMap`。localization モードで active のときだけ。mapping では拒否）: `<saved_maps_dir>/<name>/` の `map.pcd`（と `map.yaml`）を先に読んで確かめ、`<saved_maps_dir>/.using-<日時>/` にコピーし、今の active map を `<日時>-replaced/` に rename してから、コピーを active map に rename し、`~/reload_map` と同じく読み直す。位置合わせはやり直しになる（`set_initial_pose` か GNSS。走行中に呼ばない）。保存した地図はそのまま残る。
+  - `map_yaml` が `map_file` と別のディレクトリにあるときは拒否する（新しい `map.pcd` と古い `map.yaml` の原点が組になるため）。
+  - 読み直しに失敗したときは、ディスクは新しい地図、メモリは古い地図のままで失敗を返す（localization を起動し直す）。
+  - `/data/map` がまだ無い機体では localization が起動できないので `use_map` も呼べない。最初の地図は `save_map_with_options` の `overwrite: true` で作るか、手でコピーする。
+- 何も消さない。`-replaced` は溜まるので、要らなければ人が消す。
+- `keyframes.bin`・`trajectory.csv`・`map.yaml` は、いつも `map.pcd` と同じディレクトリにそろう（コピーも退避もディレクトリごと）。
 
 ### `keyframes.bin` の書き方と古いファイル（Issue #127）
 
@@ -137,7 +158,9 @@ while reader.has_next():
 | `/tf` `map→odom` | TF | — | `publish_tf: false` で停止 |
 | `~/set_initial_pose` | `lightnav_msgs/SetInitialPose` | 既定 | `frame_id=map`。orientation が単位元かつ `covariance[35] < 0` なら yaw 未指定 |
 | `~/reload_map` | `std_srvs/Trigger` | 既定 | `map_file` / `map_yaml` を読み直して再初期化 |
-| `~/save_map` | `std_srvs/Trigger` | 既定 | mapping モードだけ。3 段階で `map_output_dir` に保存する（`loop_closure_enabled` が真ならループ閉じ込みも行う。詳細は冒頭）。成功するとその後のキーフレームの記録を止める（続きを記録するには mapping を起動し直す）。応答はループ閉じ込みが終わるまで返らない |
+| `~/save_map` | `std_srvs/Trigger` | 既定 | mapping モードだけ。3 段階で `<saved_maps_dir>/map-YYYYMMDD-HHMM/` に保存する（`map_output_dir` は上書きしない。`loop_closure_enabled` が真ならループ閉じ込みも行う。詳細は冒頭）。成功するとその後のキーフレームの記録を止める（続きを記録するには mapping を起動し直す）。応答はループ閉じ込みが終わるまで返らない |
+| `~/save_map_with_options` | `lightnav_msgs/SaveMap` | 既定 | mapping モードだけ。`name` を付けて別に保存するか、`overwrite: true` で今の地図を退避してから `map_output_dir` に保存する（「保存先と『この地図を使う』」） |
+| `~/use_map` | `lightnav_msgs/UseMap` | 既定 | localization モードだけ。保存した地図を `map_file` のディレクトリに入れて読み直す（今の地図は退避する） |
 
 ## 初期位置合わせ（localization モード）
 
@@ -168,7 +191,8 @@ params ファイル `docker/config/localization_indoor.yaml` で切り替える
 1. 床の目印（テープで十字を描き、車体の前方向も印す）に、車体の中心と向きを合わせて置く。
 2. mapping を起動したら、**state が `INITIALIZING` を抜けるまで目印の上で静止する**（activate から `gps_timeout_s`
    3 s の間）。目印の位置が map の原点 (0, 0, 0)、そのときの**車体の前方が +x**、yaw 0 になる。抜けたら**まっすぐ前進して
-   走り始める**。パッドでティーチ走行し、`save_map` を呼ぶ。
+   走り始める**。パッドでティーチ走行し、`save_map` を呼ぶ（`data/maps/map-YYYYMMDD-HHMM/` に保存される）。localization で
+   使うには、`save_map` の代わりに `save_map_with_options` を `overwrite: true` で呼ぶか、localization で `use_map` を呼ぶ。
 3. localization を起動し、目印に同じ向きで置いて、`set_initial_pose` で (0, 0, 0)・yaw 0 を与える。`covariance[35]` は 0 のまま
    にする（yaw を指定したことになる。負にすると yaw 未指定で、静止スキャンの照合で yaw を決める）。`TRACKING` になることを確かめる。
 

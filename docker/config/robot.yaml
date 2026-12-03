@@ -114,7 +114,8 @@ localization_node:
     # the container does not (its 45 s limit is too short): call save_map before stopping to get a map with loops.
     # lidar_odom_gate_yaw_rad stays at the code default 0.1 (0.5 made another scene worse).
     loop_closure_enabled: true
-    # Same directory as the map localization reads: back up /data/map before starting mapping.
+    # The map localization reads. Issue #134: ~/save_map and the stop of mapping save into /data/maps/<map-YYYYMMDD-HHMM>/
+    # instead; only ~/save_map_with_options with overwrite: true writes here (the old map is moved to /data/maps first).
     map_output_dir: /data/map
     base_frame: base_footprint
     gps_frame: gnss

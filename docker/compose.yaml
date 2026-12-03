@@ -9,7 +9,9 @@
 # `stop` alone does not publish zero; the drive stops by its own 0.5 s command timeout.
 #
 # `localization` (lightnav_localization) builds the map and localizes against it. It publishes no /cmd_vel.
-# Map: ./data/map/{map.pcd,trajectory.csv,map.yaml} (mounted as /data/map). Starting mapping overwrites the previous map: move it away first.
+# Map: localization reads ./data/map/{map.pcd,map.yaml} (mounted as /data/map). Mapping saves into a new ./data/maps/<map-YYYYMMDD-HHMM>/
+#       (save_map and the stop) and never overwrites ./data/map; save_map_with_options (a name, or overwrite: true, which moves the
+#       old ./data/map into ./data/maps first) and use_map (localization: copy a saved map into ./data/map) are in docker/README.md.
 # Start (mode: localization, the default; mapping to build a map):
 #       docker compose up -d localization
 #       LIGHTNAV_LOCALIZATION_MODE=mapping docker compose up -d localization

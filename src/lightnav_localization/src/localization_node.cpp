@@ -1879,7 +1879,9 @@ LocalizationNode::MapSaveOutcome LocalizationNode::save_map_as_requested(const s
     if (!outcome.message.empty()) return outcome;
   }
   const bool is_already_saved = is_map_already_saved();
-  if (is_already_saved && name.empty() && !should_overwrite) {
+  const bool is_already_where_asked =
+      name.empty() && (!should_overwrite || last_saved_map_directory_ == active_map_directory());
+  if (is_already_saved && is_already_where_asked) {
     // The previous save_map succeeded and nothing was recorded since: the files are already final.
     outcome.success = true;
     outcome.message = std::string(kMapAlreadySavedMessage) + ": " + last_saved_map_directory_.string();

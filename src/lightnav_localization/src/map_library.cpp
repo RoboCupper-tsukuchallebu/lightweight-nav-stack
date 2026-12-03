@@ -127,7 +127,7 @@ bool install_map_directory(const std::filesystem::path& new_map_directory,
     return false;
   }
   std::error_code filesystem_error;
-  if (std::filesystem::exists(std::filesystem::symlink_status(active_map_directory), filesystem_error)) {
+  if (std::filesystem::exists(std::filesystem::symlink_status(active_map_directory, filesystem_error))) {
     std::filesystem::path aside;
     try {
       aside = create_unique_saved_map_directory(saved_maps_directory, replaced_base_name + "-replaced");
