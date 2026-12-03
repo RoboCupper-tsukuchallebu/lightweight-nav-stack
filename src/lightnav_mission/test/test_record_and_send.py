@@ -2,9 +2,11 @@ import os
 import pathlib
 
 import yaml
+from lightnav_mission.mission_logic import find_goal_problem
 from lightnav_mission.record_waypoints import build_argument_parser, validate_arguments
 from lightnav_mission.send_waypoints import main as send_main
 from lightnav_mission.waypoint_files import (
+    load_waypoints_file,
     write_yaml_atomically,
     write_yaml_with_fallback,
 )
@@ -63,3 +65,12 @@ def test_send_waypoints_rejects_a_pass_with_alignment_with_a_reason(tmp_path, ca
     path.write_text("waypoints:\n- {x: 0.0, y: 0.0, align_heading: true, heading_rad: 1.0}\n")
     assert send_main([str(path)]) != 0
     assert "align_heading" in capsys.readouterr().err
+
+
+def test_a_manual_waypoint_passes_the_check_before_sending(tmp_path):
+    """MANUAL は PR 3 で受け付けるようになった。YAML から読んだ点が、送る前の検査（mission と同じ）を通る。"""
+    path = tmp_path / "manual.yaml"
+    path.write_text("waypoints:\n- {x: 0.0, y: 0.0}\n- {x: 1.0, y: 0.0, arrival_action: manual}\n- {x: 2.0, y: 0.0}\n")
+    records = load_waypoints_file(str(path))
+    assert records[1].arrival_action == 4
+    assert find_goal_problem(records, 0) is None
