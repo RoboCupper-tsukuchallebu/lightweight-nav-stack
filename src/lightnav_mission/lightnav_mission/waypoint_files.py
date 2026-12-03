@@ -2,6 +2,7 @@
 
 import bisect
 import csv
+import errno
 import math
 import os
 import tempfile
@@ -13,6 +14,8 @@ import yaml
 EXPECTED_FRAME_ID = "map"
 FLAG_LARGE_CORRECTION = "large_correction"
 FLAG_NO_TRAJECTORY = "no_trajectory"
+# ディレクトリの fsync を受け付けないファイルシステム（一部のネットワーク・FUSE）の errno。
+_DIRECTORY_FSYNC_UNSUPPORTED = frozenset({errno.EINVAL, errno.ENOTSUP, errno.EBADF})
 TRAJECTORY_COLUMNS = (
     "stamp_sec", "x", "y", "z", "roll", "pitch", "yaw", "position_std_m",
 )
@@ -31,6 +34,7 @@ class WaypointRecord:
     arrival_radius_m: float = 0.0
     correction_m: float | None = None
     flagged: str | None = None
+    position_std_m: float | None = None  # 登録の時点の位置の標準偏差（gamepad_waypoints が残す）
 
 
 @dataclass(frozen=True)
@@ -81,7 +85,7 @@ def parse_waypoints_document(document) -> list[WaypointRecord]:
             raise WaypointFileError(f"{prefix}.arrival_radius_m は 0 以上")
         optional = {
             name: _finite_number(entry[name], f"{prefix}.{name}")
-            for name in ("yaw", "stamp")
+            for name in ("yaw", "stamp", "position_std_m")
             if entry.get(name) is not None
         }
         records.append(WaypointRecord(
@@ -106,7 +110,7 @@ def load_waypoints_file(path: str) -> list[WaypointRecord]:
 
 def waypoint_to_dict(record: WaypointRecord) -> dict:
     entry = {"x": record.x, "y": record.y}
-    for name in ("yaw", "stamp", "correction_m", "flagged"):
+    for name in ("yaw", "stamp", "position_std_m", "correction_m", "flagged"):
         value = getattr(record, name)
         if value is not None:
             entry[name] = value
@@ -237,18 +241,45 @@ def refine_waypoints(
 
 # ---- 書き出し ----
 
-def write_yaml_atomically(path: str, document: dict) -> None:
-    """同一ディレクトリの一時ファイルに書いてから os.replace する（中断しても部分ファイルが残らない）。"""
+def _fsync_directory(directory: str) -> bool:
+    """置き換え（rename）自体をディスクに残す。残せたか、未対応のファイルシステムなら真。"""
+    try:
+        directory_descriptor = os.open(directory, os.O_RDONLY)
+    except OSError as error:
+        return error.errno in _DIRECTORY_FSYNC_UNSUPPORTED
+    try:
+        os.fsync(directory_descriptor)
+    except OSError as error:
+        return error.errno in _DIRECTORY_FSYNC_UNSUPPORTED
+    finally:
+        os.close(directory_descriptor)
+    return True
+
+
+def write_yaml_atomically(path: str, document: dict) -> bool:
+    """同一ディレクトリの一時ファイルに書き、fsync してから os.replace する。
+
+    中断しても半端なファイルは残らない。電源が切れても、置き換えたファイルが空になる
+    ことはなく、置き換え前の内容か新しい内容のどちらかが残る（一時ファイルと
+    ディレクトリを fsync するため。Issue #109 のレビュー M-1）。
+
+    戻り値は、置き換えをディスクに残せたことを確かめられたか。`os.replace` の後でディレクトリの
+    fsync が失敗したときは、ファイルはもう新しい内容なので例外にせず False を返す
+    （「書けたが、電源断で残るかは未確認」。呼び出し側がファイルと状態を食い違わせないため）。
+    """
     directory = os.path.dirname(os.path.abspath(path))
     file_descriptor, temporary_path = tempfile.mkstemp(dir=directory, suffix=".tmp")
     try:
         with os.fdopen(file_descriptor, "w", encoding="utf-8") as file:
             yaml.safe_dump(document, file, sort_keys=False)
+            file.flush()
+            os.fsync(file.fileno())
         os.replace(temporary_path, path)
     except BaseException:
         if os.path.exists(temporary_path):
             os.unlink(temporary_path)
         raise
+    return _fsync_directory(directory)
 
 
 def write_yaml_with_fallback(path: str, document: dict) -> str:
