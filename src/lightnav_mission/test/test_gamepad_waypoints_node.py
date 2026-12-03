@@ -11,7 +11,6 @@ import pytest
 import rclpy
 import yaml
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus
-from lightnav_mission import gamepad_waypoints as gamepad_waypoints_module
 from lightnav_mission.gamepad_waypoints import DIAGNOSTIC_NAME, GamepadWaypointsNode
 from lightnav_mission.gamepad_waypoints_logic import GamepadConfigurationError
 from nav_msgs.msg import Odometry, Path
@@ -21,6 +20,7 @@ from rclpy.parameter import Parameter
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Joy
 
+from lightnav_mission import gamepad_waypoints as gamepad_waypoints_module
 from lightnav_msgs.msg import LocalizationStatus
 
 WAIT_TIMEOUT_S = 5.0
