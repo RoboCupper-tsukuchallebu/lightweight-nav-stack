@@ -59,10 +59,10 @@ ros2 run lightnav_mission trajectory_to_waypoints <trajectory.csv> [--spacing-m 
 
 ```
 ros2 launch lightnav_mission gamepad_waypoints.launch.py output_directory:=/data/waypoints
-# 前のファイルに追記するとき: resume_file:=/data/waypoints/gamepad_<...>.yaml を足す（空 = 新しいファイル）
+# 前のファイルに追記するとき: resume_file:=/data/waypoints/gamepad_<...>.yaml を足す（`none` = 新しいファイル。省略と同じ）
 ```
 
-launch の引数 `output_directory`（既定 `/data/waypoints`）と `resume_file`（既定は空）は、ノードの同名のパラメータに渡ります。
+launch の引数 `output_directory`（既定 `/data/waypoints`）と `resume_file`（既定は `none` = 新しいファイル）は、ノードの同名のパラメータに渡ります（`none` と空文字は渡さず、ノードの既定の空文字になります。`resume_file:=` のように値を空にして書くと、`ros2 launch` 自身が「malformed launch argument」で止まるため、空文字ではなく `none` を使います）。
 ロボットでは compose の別サービス `gamepad-waypoints` で、この launch を起動します（docker/README.md）。compose の全サービスは `ros2 launch` で起動する決まり（CI が検査）なので、`ros2 run` や実行ファイルの直接起動にはしません。
 `ros2 run` は自分のプロセスで SIGINT を無視するため、`docker compose stop`（SIGINT）がノードに届きません。launch は SIGINT をノードに渡すので、ノードは終了コード 0 で止まります。
 

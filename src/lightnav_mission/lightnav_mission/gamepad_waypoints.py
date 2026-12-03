@@ -343,6 +343,11 @@ def main(argv=None) -> int:
     rclpy.init(args=argv)
     try:
         node = GamepadWaypointsNode()
+    except (KeyboardInterrupt, ExternalShutdownException):
+        # SIGINT (docker compose stop) arrived while the node was being built: that is a stop request, not a failure.
+        if rclpy.ok():
+            rclpy.shutdown()
+        return 0
     except (GamepadConfigurationError, WaypointFileError, OSError) as error:
         print(f"{NODE_NAME} を起動できない: {error}", file=sys.stderr)
         rclpy.shutdown()

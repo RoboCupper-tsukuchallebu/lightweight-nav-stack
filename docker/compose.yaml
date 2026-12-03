@@ -88,6 +88,8 @@ services:
       - lightnav_mission
       - gamepad_waypoints.launch.py
       - output_directory:=/data/waypoints
-      - resume_file:=${LIGHTNAV_GAMEPAD_RESUME_FILE:-}  # empty = a new file; the launch file does not pass an empty value on to the node
+      # `none` = a new file (the launch file does not pass it on to the node). It is not an empty string: `resume_file:=` makes `ros2 launch`
+      # stop with "malformed launch argument" before the launch file is read. `:-` also turns an empty variable in .env into `none`.
+      - resume_file:=${LIGHTNAV_GAMEPAD_RESUME_FILE:-none}
     volumes:
       - ./data:/data

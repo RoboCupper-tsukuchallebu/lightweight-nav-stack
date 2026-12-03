@@ -11,10 +11,11 @@ import pytest
 import rclpy
 import yaml
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus
+from lightnav_mission import gamepad_waypoints as gamepad_waypoints_module
 from lightnav_mission.gamepad_waypoints import DIAGNOSTIC_NAME, GamepadWaypointsNode
 from lightnav_mission.gamepad_waypoints_logic import GamepadConfigurationError
 from nav_msgs.msg import Odometry, Path
-from rclpy.executors import SingleThreadedExecutor
+from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
@@ -409,3 +410,17 @@ def test_unsafe_parameters_stop_startup(tmp_path, parameters):
     overrides += [Parameter(name, value=value) for name, value in parameters.items()]
     with pytest.raises(GamepadConfigurationError):
         GamepadWaypointsNode(parameter_overrides=overrides)
+
+
+@pytest.mark.parametrize("interruption", [KeyboardInterrupt, ExternalShutdownException])
+def test_main_exits_with_code_zero_when_interrupted_while_the_node_is_built(monkeypatch, interruption):
+    if rclpy.ok():
+        rclpy.shutdown()
+
+    def interrupted_constructor(**_node_kwargs):
+        raise interruption()
+
+    monkeypatch.setattr(gamepad_waypoints_module, "GamepadWaypointsNode", interrupted_constructor)
+
+    assert gamepad_waypoints_module.main([]) == 0
+    assert not rclpy.ok()
