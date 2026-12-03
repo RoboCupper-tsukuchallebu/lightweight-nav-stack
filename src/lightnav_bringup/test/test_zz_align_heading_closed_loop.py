@@ -37,6 +37,7 @@ from lightnav_msgs.msg import FollowStatus, ObstacleStatus, VelocityCommand, Way
 from lightnav_msgs.srv import PlanPath
 
 MODEL_PERIOD_S = 0.05
+INPUT_TIMEOUT_S = 3.0
 MAX_STEP_S = 0.2  # 実行が遅れても、一度に進める時間はこれまで
 WAIT_TIMEOUT_S = 20.0
 HEADING_RAD = 1.0  # controller の rotate_in_place_heading_threshold_rad（1.2 rad）より小さい向きのずれ（以前は前進してしまった）
@@ -166,7 +167,9 @@ def ros_context():
 def loop():
     controller_path = Path(get_package_prefix("lightnav_controller")) / "lib" / "lightnav_controller" / "controller_node"
     controller = subprocess.Popen(
-        [str(controller_path), "--ros-args", "-p", "max_path_deviation_m:=2.5"],
+        [str(controller_path), "--ros-args", "-p", "max_path_deviation_m:=2.5",
+         # 試験のハーネスは Python で、負荷の高い CI では姿勢・ObstacleStatus の出版が 0.5 s より遅れることがある
+         "-p", f"pose_timeout_s:={INPUT_TIMEOUT_S}", "-p", f"obstacle_status_timeout_s:={INPUT_TIMEOUT_S}"],
         env=os.environ.copy(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     mission = MissionNode(parameter_overrides=[
         rclpy.parameter.Parameter("tick_hz", value=20.0)])
