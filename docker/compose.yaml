@@ -14,6 +14,9 @@
 #       docker compose up -d localization
 #       LIGHTNAV_LOCALIZATION_MODE=mapping docker compose up -d localization
 # Indoors without GNSS: set LIGHTNAV_LOCALIZATION_PARAMS=/config/localization_indoor.yaml in .env (default /config/robot.yaml, see docker/README.md).
+# Outdoors without GNSS (outdoor tuning kept): LIGHTNAV_LOCALIZATION_PARAMS=/config/localization_outdoor_nognss.yaml.
+# `up localization` also starts `gnss_merge` (publishes /gnss/merged, the gps_topic of robot.yaml; no /cmd_vel). Stop it with
+#       `docker compose stop gnss_merge` when it is not needed.
 # Change mode: `docker compose stop localization`, then start it again with the new mode (the mode is read at `up`).
 # Stop: `docker compose stop localization`. `stop_signal: SIGINT` makes `ros2 launch` shut the node down, which saves a map still being
 #       recorded (without SIGINT, SIGTERM kills the node without saving). Do NOT add `tty` or `stdin_open`: launch then sends no SIGINT to the node.
@@ -30,6 +33,7 @@
 # put LIGHTNAV_GAMEPAD_RESUME_FILE=/data/waypoints/gamepad_<...>.yaml in .env (docker/README.md).
 # Start: docker compose up -d gamepad-waypoints   Stop: docker compose stop gamepad-waypoints (SIGINT, handed to the node by ros2 launch; a point is saved at each press, nothing is lost).
 # With an override that replaces the DDS profile (e.g. docker/config/field/), give this service the same /fastdds_profiles.xml mount as nav.
+# `gnss_merge` (docker/config/gnss_merge_relay.py) is the same: it needs the DDS profile of nav and localization, or it may not see /fix_all.
 x-ros-common: &ros-common
   image: lightnav:latest
   network_mode: host
@@ -75,7 +79,25 @@ services:
       - ./config:/config:ro
       - ./config/robot.yaml:/config/robot.yaml:ro
       - ./config/localization_indoor.yaml:/config/localization_indoor.yaml:ro
+      - ./config/localization_outdoor_nognss.yaml:/config/localization_outdoor_nognss.yaml:ro
       - ./data:/data
+    # The default gps_topic of robot.yaml (/gnss/merged) is published only by gnss_merge. `up localization` starts it too;
+    # without it there is no GNSS and mapping cannot decide its origin (it waits). Stopping localization leaves gnss_merge running.
+    depends_on:
+      - gnss_merge
+
+  # /gnss/merged for robot.yaml gps_topic (user decisions 2026-11-30 and 2026-12-03): RTK (/rtk/fix_all, Float/Fix) while it arrives,
+  # the receiver's single point (/fix_all) when no Float/Fix came for 3 s. Publishes no /cmd_vel; it may run always.
+  # Not `ros2 launch`: a plain python3 script (CI checks the launch files of every other service).
+  # Start: docker compose up -d gnss_merge
+  gnss_merge:
+    <<: *ros-common
+    restart: unless-stopped
+    command: [python3, /config/gnss_merge_relay.py, --ros-args, -p, blend_seconds:=0.0]
+    volumes:
+      # The whole directory, like nav and localization: a mount of the single script file would keep the old file when
+      # deploy.sh replaces it (see the note on ./config above). Only gnss_merge_relay.py of it is used here.
+      - ./config:/config:ro
 
   gamepad-waypoints:
     <<: *ros-common

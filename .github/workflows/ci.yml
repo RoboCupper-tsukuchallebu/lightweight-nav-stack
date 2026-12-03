@@ -137,26 +137,38 @@ jobs:
           jq -e '.services.nav.user == "1000:1000" and .services.localization.user == "1000:1000"' "$RUNNER_TEMP/compose-example.json"
           jq -e '.services.localization | .stop_signal == "SIGINT" and .stop_grace_period == "1m0s" and (has("tty") | not) and (has("stdin_open") | not)' "$RUNNER_TEMP/compose-example.json"
           jq -e '.services.localization.command | index("mode:=localization") != null and index("map_file:=/data/map/map.pcd") != null' "$RUNNER_TEMP/compose-example.json"
-          jq -e '.services.localization.volumes | map(.target) | sort == ["/config", "/config/localization_indoor.yaml", "/config/robot.yaml", "/data"]' "$RUNNER_TEMP/compose-example.json"
+          jq -e '.services.localization.volumes | map(.target) | sort == ["/config", "/config/localization_indoor.yaml", "/config/localization_outdoor_nognss.yaml", "/config/robot.yaml", "/data"]' "$RUNNER_TEMP/compose-example.json"
           # The whole config directory is mounted read-only, so the site overlay config/robot.local.yaml (not in the repository, written on the robot PC) is visible at /config/robot.local.yaml when it exists.
           jq -e '[.services.nav, .services.localization] | all(.volumes | map(select(.target == "/config")) | length == 1 and .[0].read_only == true and (.[0].source | endswith("/config")))' "$RUNNER_TEMP/compose-example.json"
+          # localization needs /gnss/merged (robot.yaml gps_topic), which only gnss_merge publishes: compose starts it with localization.
+          jq -e '.services.localization.depends_on | has("gnss_merge")' "$RUNNER_TEMP/compose-example.json"
           # params_file defaults to robot.yaml; LIGHTNAV_LOCALIZATION_PARAMS selects a file that is mounted (indoors: no GNSS, Issue #43 section 12).
           jq -e '.services.localization.command | index("params_file:=/config/robot.yaml") != null' "$RUNNER_TEMP/compose-example.json"
           env -u TSUKUCHALLE_UID -u TSUKUCHALLE_GID LIGHTNAV_LOCALIZATION_PARAMS=/config/localization_indoor.yaml \
             docker compose -f docker/compose.yaml --env-file docker/.env.example config --format json > "$RUNNER_TEMP/compose-indoor.json"
           jq -e '.services.localization as $service | ("params_file:=/config/localization_indoor.yaml" | IN($service.command[])) and ($service.volumes | map(select(.source | endswith("/config/localization_indoor.yaml")) | .target) == ["/config/localization_indoor.yaml"])' "$RUNNER_TEMP/compose-indoor.json"
+          env -u TSUKUCHALLE_UID -u TSUKUCHALLE_GID LIGHTNAV_LOCALIZATION_PARAMS=/config/localization_outdoor_nognss.yaml \
+            docker compose -f docker/compose.yaml --env-file docker/.env.example config --format json > "$RUNNER_TEMP/compose-outdoor-nognss.json"
+          jq -e '.services.localization as $service | ("params_file:=/config/localization_outdoor_nognss.yaml" | IN($service.command[])) and ($service.volumes | map(select(.source | endswith("/config/localization_outdoor_nognss.yaml")) | .target) == ["/config/localization_outdoor_nognss.yaml"])' "$RUNNER_TEMP/compose-outdoor-nognss.json"
           jq -e '.services.localization.command | (map(select(startswith("sigterm_timeout:=")) | ltrimstr("sigterm_timeout:=") | tonumber) | add) + (map(select(startswith("sigkill_timeout:=")) | ltrimstr("sigkill_timeout:=") | tonumber) | add) < 60' "$RUNNER_TEMP/compose-example.json"
           env -u TSUKUCHALLE_UID -u TSUKUCHALLE_GID LIGHTNAV_LOCALIZATION_MODE=mapping \
             docker compose -f docker/compose.yaml --env-file docker/.env.example config --format json | jq -e '.services.localization.command | index("mode:=mapping") != null'
-      - name: Every compose service runs a launch file that exists in the runtime image
+      - name: Every compose service runs a launch file that exists in the runtime image (gnss_merge runs a script)
         run: |
+          # gnss_merge is the only service that is not `ros2 launch`; any other service that is not a launch must fail here.
+          jq -e '[.services | to_entries[] | select(.value.command[0:2] != ["ros2", "launch"]) | .key] == ["gnss_merge"]' "$RUNNER_TEMP/compose.json"
           service_count=$(jq '.services | length' "$RUNNER_TEMP/compose.json")
           launch_services=$(jq -r '.services[] | select(.command[0] == "ros2" and .command[1] == "launch") | "\(.command[2]) \(.command[3])"' "$RUNNER_TEMP/compose.json")
-          test "$(echo "$launch_services" | wc -l)" -eq "$service_count"
+          test "$(echo "$launch_services" | wc -l)" -eq "$((service_count - 1))"
           echo "$launch_services" | while read -r package_name launch_file; do
             docker run --rm --entrypoint bash lightnav:runtime -lc \
               "test -f \"\$(ros2 pkg prefix $package_name)/share/$package_name/launch/$launch_file\""
           done
+          # gnss_merge: the script is in the repository's config/, which is mounted read-only at /config (the path its command runs), and the image has what it imports.
+          jq -e '.services.gnss_merge.command == ["python3", "/config/gnss_merge_relay.py", "--ros-args", "-p", "blend_seconds:=0.0"]' "$RUNNER_TEMP/compose.json"
+          jq -e '.services.gnss_merge.volumes | map(select(.target == "/config")) | length == 1 and .[0].read_only == true and (.[0].source | endswith("/config"))' "$RUNNER_TEMP/compose.json"
+          test -f docker/config/gnss_merge_relay.py
+          docker run --rm --entrypoint bash lightnav:runtime -lc "python3 -c 'import rclpy; from sensor_msgs.msg import NavSatFix'"
       - name: deploy.sh refuses to run without destinations or with a dirty tree, and has valid syntax
         run: |
           bash -n scripts/deploy.sh

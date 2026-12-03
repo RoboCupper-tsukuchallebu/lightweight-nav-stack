@@ -136,6 +136,8 @@ if(BUILD_TESTING)
   find_package(ament_cmake_pytest REQUIRED)
   ament_add_pytest_test(test_pose_adapter_acceptance test/test_pose_adapter_acceptance.py)
   ament_add_pytest_test(test_localization_indoor_params test/test_localization_indoor_params.py)
+  ament_add_pytest_test(test_localization_outdoor_nognss_params test/test_localization_outdoor_nognss_params.py)
+  ament_add_pytest_test(test_gnss_merge_relay test/test_gnss_merge_relay.py)
   ament_add_pytest_test(test_localization_launch_structure test/test_localization_launch_structure.py)
   # The parameter files localization.launch.py passes: params_file, then robot.local.yaml, then the launch arguments.
   ament_add_pytest_test(test_localization_local_overlay_arguments test/test_localization_local_overlay_arguments.py)

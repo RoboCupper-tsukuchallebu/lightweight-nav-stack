@@ -7,6 +7,9 @@
 # To make a site value the new baseline, change it here through a PR and remove it from robot.local.yaml.
 #
 # points_qos_reliability of obstacle_monitor also stays at its default (reliable) until tsukuchalle_drivers #19 is in.
+#
+# The values below are the ones that ran on the X13 robot on 2026-11-30 .. 2026-12-03 (user decision 2026-12-03, PR #107):
+# "User decision <date>" marks where a value came from. docker/README.md ("Outdoors") lists the X13 values and what is not taken.
 
 safety_gate_node:
   ros__parameters:
@@ -17,20 +20,45 @@ obstacle_monitor:
   ros__parameters:
     # TF comes from the description container (base_footprint); the code default is base_link.
     base_frame: base_footprint
-    # Issue #1, user decision 2026-11-09: stop 0.3 m ahead of base_footprint (the body front is about 0.2 m ahead, so
-    # about 0.1 m from the front). The code default is 1.0 m. stop_zone_y_half_m and the slow zone keep their defaults.
-    stop_zone_x_m: 0.3
-    # Issue #1, user decision 2026-11-09: 0.3 m indoors and outdoors (default 0.5 m closed the passage in a room).
-    # The body is about 0.30 m wide, so about 0.15 m stays between an obstacle and the side of the body.
-    inflation_radius_m: 0.3
+    # Issue #1, user decision 2026-11-09: stop 0.3 m ahead of base_footprint. The code default is 1.0 m.
+    # User decision 2026-12-02 (X13): 0.5 m, for 0.6 m/s (the body front is about 0.2 m ahead, so about 0.3 m of margin).
+    stop_zone_x_m: 0.5
+    # User decision 2026-12-02 (X13): narrow the stop zone sideways so that the robot passes narrow gaps (code default 0.4 m).
+    # The body half width is about 0.15 m, so about 0.10 m stays beside the body. The slow zone keeps its defaults.
+    stop_zone_y_half_m: 0.25
+    # Issue #1, user decision 2026-11-09: 0.3 m (default 0.5 m closed the passage in a room).
+    # User decision 2026-12-02 (X13): 0.2 m in a cluttered room (0.3 m left almost no free cells): the body half width 0.15 m + 0.05 m.
+    inflation_radius_m: 0.2
+    # User decision 2026-11-30: the obstacle memory followed the wheel odom, which slips when turning in place, so a
+    # person behind the robot was smeared into a ring around it (BLOCKED, spinning). map uses the LiDAR-corrected yaw.
+    memory_frame: map
+    # User decision 2026-11-30: forget obstacles no longer seen after 5 s (default 30 s).
+    memory_max_age_s: 5.0
+    # User decision 2026-11-30: 0 lets the cells near the body be cleared as free when ground is seen there (default 0.6).
+    blind_radius_m: 0.0
+    # User decision 2026-11-30: memory practically off with 0.1 m (default 10 m), because cells in the blind spot were never
+    # cleared and the robot spun in place (STUCK). User decision 2026-12-02 (X13): 3.0 m, to test #105 (cells of the blind spot
+    # expire) and #110 (the controller clears the memory on STUCK).
+    memory_max_range_m: 3.0
+    # User decision 2026-12-02 (X13): 10.0 s. This is the code default since #105; written out because the X13 file has it.
+    memory_unobserved_max_age_s: 10.0
 
 controller_node:
   ros__parameters:
     # First runs only (Issue #35, tentative decision 6). The code defaults stay as they are.
-    v_max: 0.3
-    w_max: 0.4
+    # User decision 2026-12-02 (X13): top speed about 0.6 m/s (was 0.3; 0.6 is also the code default). safety_gate_node clamps to v_max_ceiling (0.8) anyway.
+    v_max: 0.6
+    # User decision 2026-12-02 (X13): sharper turns, 0.6 rad/s (was 0.4; w_max_ceiling is 0.6).
+    # The avoidance arcs are limited to the curvature w_max / v_avoid = 0.6 / 0.25 = 2.4 1/m.
+    w_max: 0.6
     stuck_rotate_after_s: 2.0
     rotate_in_place_heading_threshold_rad: 1.2
+    # User decision 2026-12-02 (X13): short avoidance arcs, so that a far obstacle does not reject an arc whose near part is
+    # free (code default 2.0 m). v_avoid stays at its default 0.25 (0.15 was too slow for the motors, user 2026-12-02).
+    arc_length_m: 0.8
+    # User decision 2026-12-02 (X13): the local plan (A*, LocalPlanLayer, #118) is on ("A で有効", "A* はいつも使ってもいい"). The code default
+    # is false. The parameter is structural: it is read at configure, so a change needs the controller to be restarted.
+    local_plan_enabled: true
     # The controller refuses to configure without it (no code default, since it depends on the width of the course).
     # TENTATIVE: 1.5 is the value of the contract table of Issue #1, not a measured one. Decide it from the width of
     # the real course before the first run on a path (before 1c).
@@ -45,20 +73,55 @@ localization_node:
     # rejected correct corrections after wheel slip, so the yaw stayed off).
     map_gate_rotation_rad: 2.0
     # GNSS input contract (Issue #43 section 4.3, decisions D8, D10). Mapping and localization use the same topic.
-    # The receiver runs the CLAS firmware again (Issue #88, user decision 2026-11-25): its Float / Fix solution is
-    # on /fix. /rtk/fix_all (RTKLIB with a base station) is not published while the rtk containers are stopped.
-    gps_topic: /fix
-    # 1 = SBAS (Float) or better. The single-point solution (status 0) is no GNSS observation: it does not
-    # initialise, set the mapping origin or enter the graph, and it is not counted as a rejection.
-    gps_min_status: 1
+    # Issue #93, user decision 2026-11-27: the single-point solution (status 0) is used too. The receiver driver publishes it
+    # only on /fix_all (/fix has Float / Fix only: Issue #88, the receiver runs the CLAS firmware). The driver notes that
+    # /fix_all is for display only: this decision changes that for localization.
+    # User decision 2026-11-30: the topic is /gnss/merged, which the gnss_merge service (docker/config/gnss_merge_relay.py)
+    # publishes: /rtk/fix_all (RTKLIB with a base station) while it is Float / Fix, otherwise /fix_all. Without gnss_merge
+    # running there is no GNSS at all (compose.yaml starts it with localization).
+    gps_topic: /gnss/merged  # 2026-11-30: RTK (Float/Fix) or single point, from the gnss_merge service
+    gps_std_m_by_status: [15.0, 1.0, 0.3]  # 2026-11-30: single very weak, RTK strong (best in the 11/29 replay)
+    gps_altitude_sigma_floor_m: 100.0  # 2026-11-30: ignore the GNSS height
+    imu_topic: /imu/data_raw  # Issue #92: the external gyro (Spresense multi-IMU)
+    # Issue #93, user decision 2026-11-27: 0 = the single-point solution is used too, for the mapping origin, the
+    # initial alignment and the graph (it enters the graph with sigma gps_std_m_by_status[0], 15.0 m since 2026-11-30;
+    # decision D8 of Issue #43 is replaced). gps_topic must carry status 0 for this to take effect: /fix never does,
+    # /gnss/merged does (the single point is used while no Float / Fix arrives).
+    gps_min_status: 0
     # The graph takes at most one fix per second (thinned by header.stamp); the CLAS receiver publishes 1 Hz.
     gps_min_interval_s: 1.0
-    # With gps_min_status 1 this is reached by a Float fix (sigma 1.0 m from gps_std_m_by_status).
-    init_gps_max_std_m: 1.5
+    # Issue #93, user decision 2026-11-27: raised from 1.5 to 3.0 m (the code default), because the single-point solution
+    # counted as sigma 2.0 m. User decision 2026-11-30: 20.0 m. The single-point solution now counts as sigma 15.0 m
+    # (gps_std_m_by_status[0]), so a value below 15.0 would use no single fix for the mapping origin or the initial alignment.
+    init_gps_max_std_m: 20.0
+    # Issue #93, user decision 2026-11-27 (value TENTATIVE, K1): the mapping origin and the initial alignment wait
+    # while the std that the receiver reports for a fix is above 10 m (last_error says so). In the recording of
+    # Issue #93 this holds back about the first 3.5 minutes after power-on. 0 = off. The sigma that enters the graph
+    # does not change. A fix without a reported std is not refused by this.
+    init_gps_reported_std_max_m: 10.0
+    # Issue #93, user decision 2026-11-27: weak absolute references on every node. Tilt: "the body is nearly level"
+    # (sigma 0.3 rad), mapping and localization. Height: "the height stays near the first node" (sigma 2.0 m),
+    # mapping only. Without them the height drifted by +-8 m over a 650 m run without GNSS (2026-11-25).
+    absolute_sigma_tilt_rad: 0.3
+    absolute_sigma_z_m: 2.0
+    # Issue #93, user decision 2026-11-27: trust the yaw from the wheels less (sigma grows 0.2 rad per metre; the code
+    # default is 0.01). Outdoors with GNSS only: docker/config/localization_indoor.yaml keeps the default.
+    wheel_sigma_yaw_per_m: 0.2
+    # User decision 2026-11-30: wheel slip detection. When an accepted LiDAR match and the wheels disagree on the
+    # yaw between keyframes by more than this, the wheel yaw sigma is widened to at least the difference (0 = off).
+    wheel_yaw_slip_threshold_rad: 0.05
+    # Issue #93, user decision 2026-11-27: ~/save_map closes loops between stages 2 and 3 of the map save. The stop of
+    # the container does not (its 45 s limit is too short): call save_map before stopping to get a map with loops.
+    # lidar_odom_gate_yaw_rad stays at the code default 0.1 (0.5 made another scene worse).
+    loop_closure_enabled: true
     # Same directory as the map localization reads: back up /data/map before starting mapping.
     map_output_dir: /data/map
     base_frame: base_footprint
-    # Issue #92, user decision 2026-11-27/29: use the external gyro (Spresense multi-IMU, /imu/data_raw about 966 Hz).
-    # Checked on the robot 2026-11-28: gyro z follows the wheel yaw (ratio 1.006). Start on level ground, still for 3 s.
-    imu_topic: /imu/data_raw
     gps_frame: gnss
+
+pose_adapter_node:
+  ros__parameters:
+    # User decision 2026-12-02 (X13): allow driving while mapping / ODOM_ONLY. The code default 4.0 m^2 (std 2 m) dropped every pose
+    # after about 30 m of GNSS-less mapping, so nav stopped (POSE_STALE). 10000 m^2 = std 100 m (100 m^2 was reached after about 93 m).
+    # With this value the variance check of the adapter practically never drops a pose.
+    max_position_variance_m2: 10000.0
