@@ -4,6 +4,9 @@ mission は同じプロセスで動かし、controller_node は別プロセス�
 試験が受け持つのは、PlanPath（直線の経路を返す fake）、/lightnav/cmd_vel_raw を積分して /lightnav/pose を出す一輪車モデル、
 ObstacleStatus（stop zone の占有を試験が切り替える）。safety_gate・pose_adapter・obstacle_monitor・local_grid は輪に入れない
 （safety_gate の rate 制限と上限は効かない。controller の出力をそのまま積分する）。
+
+ファイル名が test_zz_ なのは、pytest が名前順に走らせるので、launch_testing の試験（test_robot_launch_*）の後に回すため。
+同じプロセスで mission_node を動かしたあとだと、あとの launch の試験で lightnav_mission が active にならなかった（原因は未調査）。
 """
 
 import contextlib
@@ -151,10 +154,16 @@ class Plant(Node):
         assert future.result().success
 
 
+@pytest.fixture(scope="module", autouse=True)
+def ros_context():
+    """このファイルの試験だけが rclpy を初期化し、終わったら戻す（同じ pytest の launch_testing の試験は自分で init する）。"""
+    rclpy.init()
+    yield
+    rclpy.shutdown()
+
+
 @pytest.fixture
 def loop():
-    if not rclpy.ok():
-        rclpy.init()
     controller_path = Path(get_package_prefix("lightnav_controller")) / "lib" / "lightnav_controller" / "controller_node"
     controller = subprocess.Popen(
         [str(controller_path), "--ros-args", "-p", "max_path_deviation_m:=2.5"],

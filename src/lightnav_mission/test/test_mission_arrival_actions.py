@@ -388,7 +388,7 @@ def test_alignment_at_the_final_waypoint_finishes_after_it(rig):
     harness.is_turn_status_enabled = True
     result = harness.result_of(goal_handle).result
     assert result.success and result.reached_count == 1
-    assert harness.received_paths[-1].path.poses == []
+    assert wait_until(lambda: harness.received_paths[-1].path.poses == [])
 
 
 def test_pause_during_alignment_stops_and_resume_turns_again_instead_of_skipping(rig):
@@ -398,7 +398,7 @@ def test_pause_during_alignment_stops_and_resume_turns_again_instead_of_skipping
     assert wait_until(lambda: mission._state.value == "ALIGNING")
     assert call_trigger(harness, harness.pause_client).success
     assert wait_until(lambda: mission._state.value == "PAUSED")
-    assert harness.received_paths[-1].path.poses == []  # 回るのを止めた
+    assert wait_until(lambda: harness.received_paths[-1].path.poses == [])  # 回るのを止めた（届くまで待つ）
     turns_before = len(turn_paths(harness))
     assert call_trigger(harness, harness.resume_client).success
     assert wait_until(lambda: mission._state.value == "ALIGNING")
@@ -416,7 +416,7 @@ def test_cancel_during_alignment_stops_and_is_canceled(rig):
     assert wait_until(lambda: mission._state.value == "ALIGNING")
     goal_handle.cancel_goal_async()
     assert harness.result_of(goal_handle).status == GoalStatus.STATUS_CANCELED
-    assert harness.received_paths[-1].path.poses == []
+    assert wait_until(lambda: harness.received_paths[-1].path.poses == [])
     assert not harness.received_paths[-1].is_turn_in_place
 
 
@@ -427,7 +427,7 @@ def test_a_new_goal_preempts_an_alignment(rig):
     assert wait_until(lambda: mission._state.value == "ALIGNING")
     harness.send_waypoint_goal([waypoint(5.0), waypoint(6.0)])
     assert wait_until(lambda: mission._state.value == "FOLLOWING")
-    assert not harness.received_paths[-1].is_turn_in_place
+    assert wait_until(lambda: not harness.received_paths[-1].is_turn_in_place)  # 新しい経路は向き合わせではない
 
 
 @pytest.mark.parametrize("fields", [
