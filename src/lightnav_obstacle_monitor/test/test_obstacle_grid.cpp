@@ -224,17 +224,74 @@ TEST(ObstacleGridTest, NonFinitePointIsIgnored)
 TEST(ObstacleGridTest, ScanHitOccupiesWithoutHeightInformation)
 {
   auto grid = makeGrid({});
-  grid.addScanHit(1.5, -0.5);
+  grid.addScanHit(1.5, -0.5, 0.0);
   EXPECT_EQ(countOccupied(grid.occupiedCells()), 1U);
 }
 
 TEST(ObstacleGridTest, PointsOutsideGridAreIgnored)
 {
   auto grid = makeGrid({});
-  grid.addScanHit(7.0, 0.0);
-  grid.addScanHit(0.0, 4.5);
-  grid.addScanHit(-2.5, 0.0);
+  grid.addScanHit(7.0, 0.0, 0.0);
+  grid.addScanHit(0.0, 4.5, 0.0);
+  grid.addScanHit(-2.5, 0.0, 0.0);
   EXPECT_EQ(countOccupied(grid.occupiedCells()), 0U);
+}
+
+namespace
+{
+// A body 0.6 m long, 0.4 m wide and 0.8 m tall around the base frame origin.
+ObstacleMonitorParameters parametersWithBodyBox()
+{
+  ObstacleMonitorParameters parameters;
+  parameters.bodyBox = BodyBox{-0.3, 0.3, -0.2, 0.2, 0.0, 0.8};
+  return parameters;
+}
+
+// A vertical column of points (0 to 0.5 m) at one place: occupied by the height difference.
+void addColumn(ObstacleGrid & grid, double xMeters, double yMeters)
+{
+  for (double height = 0.0; height <= 0.5; height += 0.1) {
+    grid.addPoint3d(xMeters, yMeters, height);
+  }
+}
+}  // namespace
+
+TEST(BodyBoxTest, PointsAndScanHitsInsideBodyAreDropped)
+{
+  // Arrange
+  auto grid = makeGrid(parametersWithBodyBox());
+  // Act
+  addColumn(grid, 0.25, 0.15);
+  grid.addScanHit(-0.25, -0.15, 0.3);
+  // Assert: neither an obstacle nor ground.
+  EXPECT_EQ(countOccupied(grid.occupiedCells()), 0U);
+  EXPECT_EQ(countOccupied(grid.groundCells()), 0U);
+}
+
+TEST(BodyBoxTest, PointsOutsideBodyAreKept)
+{
+  // Arrange
+  auto grid = makeGrid(parametersWithBodyBox());
+  // Act: just in front of the body, and above it.
+  addColumn(grid, 0.45, 0.0);
+  grid.addScanHit(0.0, 0.35, 0.3);
+  grid.addPoint3d(0.05, 0.05, 0.85);
+  grid.addPoint3d(0.05, 0.05, 1.2);
+  // Assert
+  EXPECT_EQ(countOccupied(grid.occupiedCells()), 3U);
+}
+
+TEST(BodyBoxTest, NoBodyBoxByDefault)
+{
+  // Arrange
+  const ObstacleMonitorParameters parameters;
+  ASSERT_FALSE(parameters.bodyBox.has_value());
+  auto grid = makeGrid(parameters);
+  // Act
+  addColumn(grid, 0.25, 0.15);
+  grid.addScanHit(-0.25, -0.15, 0.3);
+  // Assert
+  EXPECT_EQ(countOccupied(grid.occupiedCells()), 2U);
 }
 
 TEST(InflationTest, SingleCellBecomesDisc)

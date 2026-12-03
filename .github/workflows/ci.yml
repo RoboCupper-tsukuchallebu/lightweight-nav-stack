@@ -164,9 +164,10 @@ jobs:
           test "$status" -eq 2
           # The earlier steps write to RUNNER_TEMP, so the tree is clean here: the same call must get past the dirty check
           # and fail at the first ssh (exit 255; a failed fetch would be 128), and only the untracked file below makes it exit 1.
+          # The two destinations differ: equal ones are refused with 2 before the build machine is tried.
           test -z "$(git status --porcelain)"
-          status=0; LIGHTNAV_BUILD_HOST=unused LIGHTNAV_ROBOT_HOST=unused scripts/deploy.sh > /dev/null 2>&1 || status=$?
+          status=0; LIGHTNAV_BUILD_HOST=unused-build-machine LIGHTNAV_ROBOT_HOST=unused-robot scripts/deploy.sh > /dev/null 2>&1 || status=$?
           test "$status" -eq 255
           touch untracked-file-for-the-dirty-check
-          status=0; LIGHTNAV_BUILD_HOST=unused LIGHTNAV_ROBOT_HOST=unused scripts/deploy.sh > /dev/null 2>&1 || status=$?
+          status=0; LIGHTNAV_BUILD_HOST=unused-build-machine LIGHTNAV_ROBOT_HOST=unused-robot scripts/deploy.sh > /dev/null 2>&1 || status=$?
           test "$status" -eq 1

@@ -564,3 +564,258 @@ TEST_F(ControllerNodeLifecycle, AlignToleranceMustBePositive) {
   EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("align_heading_tolerance_rad", -0.1)).successful);
   EXPECT_TRUE(node_->set_parameter(rclcpp::Parameter("align_heading_tolerance_rad", 0.2)).successful);
 }
+
+// Local plan parameters (issue #113). The layer is off by default.
+TEST_F(ControllerNodeLifecycle, LocalPlanParametersHaveSafeDefaultsAndRuntimeClasses) {
+  EXPECT_FALSE(node_->get_parameter("local_plan_enabled").as_bool());
+  EXPECT_DOUBLE_EQ(node_->get_parameter("local_plan_min_clearance_m").as_double(), 0.25);
+  EXPECT_DOUBLE_EQ(node_->get_parameter("local_goal_distance_m").as_double(), 2.5);
+  EXPECT_EQ(node_->get_parameter("local_plan_max_expanded_cells").as_int(), 6400);
+  EXPECT_DOUBLE_EQ(node_->get_parameter("local_plan_full_speed_clearance_m").as_double(), 0.8);
+  EXPECT_DOUBLE_EQ(node_->get_parameter("local_plan_speed_check_m").as_double(), 1.0);
+  configureAndActivate();
+
+  // Full speed clearance: safety (only larger); speed check distance: tuning.
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("local_plan_full_speed_clearance_m", 0.5)).successful);
+  EXPECT_TRUE(node_->set_parameter(rclcpp::Parameter("local_plan_full_speed_clearance_m", 1.0)).successful);
+  EXPECT_TRUE(node_->set_parameter(rclcpp::Parameter("local_plan_speed_check_m", 0.5)).successful);
+  EXPECT_TRUE(node_->set_parameter(rclcpp::Parameter("local_plan_speed_check_m", 2.0)).successful);
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("local_plan_speed_check_m", 0.0)).successful);
+
+  // Read-only after construction.
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("local_plan_enabled", true)).successful);
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("local_plan_max_expanded_cells", 100)).successful);
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("local_plan_publish_rate_hz", 1.0)).successful);
+
+  // Tuning: both directions. The clearance weight may be 0 (shortest path).
+  EXPECT_TRUE(node_->set_parameter(rclcpp::Parameter("local_goal_distance_m", 2.0)).successful);
+  EXPECT_TRUE(node_->set_parameter(rclcpp::Parameter("local_goal_distance_m", 3.0)).successful);
+  EXPECT_TRUE(node_->set_parameter(rclcpp::Parameter("local_plan_clearance_weight", 0.0)).successful);
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("local_plan_clearance_weight", -1.0)).successful);
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("local_plan_lookahead_m", 0.0)).successful);
+
+  // Safety: only to the conservative side of the startup value (larger).
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("local_plan_min_clearance_m", 0.1)).successful);
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("local_plan_min_clearance_m", 0.0)).successful);
+  EXPECT_TRUE(node_->set_parameter(rclcpp::Parameter("local_plan_min_clearance_m", 0.4)).successful);
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("local_plan_command_check_m", 0.3)).successful);
+  EXPECT_TRUE(node_->set_parameter(rclcpp::Parameter("local_plan_command_check_m", 0.8)).successful);
+}
+
+TEST_F(ControllerNodeLifecycle, ConfigureActivateAndShutdownWorkWithLocalPlanEnabled) {
+  auto enabled_node = std::make_shared<lightnav_controller::ControllerNode>(
+      rclcpp::NodeOptions().parameter_overrides({rclcpp::Parameter("max_path_deviation_m", 2.5),
+                                                 rclcpp::Parameter("local_plan_enabled", true)}));
+  ASSERT_EQ(enabled_node->configure().label(), "inactive");
+  ASSERT_EQ(enabled_node->activate().label(), "active");
+  // A runtime change reaches the live layer without error.
+  EXPECT_TRUE(enabled_node->set_parameter(rclcpp::Parameter("local_goal_distance_m", 2.0)).successful);
+  EXPECT_EQ(enabled_node->shutdown().label(), "finalized");
+  EXPECT_TRUE(enabled_node->isReleased());
+}
+
+TEST_F(ControllerNodeLifecycle, ConfigureFailsOnInvalidLocalPlanParameters) {
+  auto invalid_node = std::make_shared<lightnav_controller::ControllerNode>(
+      rclcpp::NodeOptions().parameter_overrides({rclcpp::Parameter("max_path_deviation_m", 2.5),
+                                                 rclcpp::Parameter("local_plan_min_clearance_m", -0.1)}));
+  EXPECT_EQ(invalid_node->configure().label(), "unconfigured");
+}
+
+TEST_F(ControllerNodeLifecycle, ClearMemoryParametersAreReadOnlyWithDefaults) {
+  EXPECT_TRUE(node_->get_parameter("clear_memory_on_stuck").as_bool());
+  EXPECT_DOUBLE_EQ(node_->get_parameter("clear_memory_min_interval_s").as_double(), 30.0);
+  EXPECT_EQ(node_->get_parameter("clear_memory_service").as_string(), "/obstacle_monitor/clear_memory");
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("clear_memory_on_stuck", false)).successful);
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("clear_memory_min_interval_s", 60.0)).successful);
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("clear_memory_service", "/other")).successful);
+  EXPECT_DOUBLE_EQ(node_->get_parameter("clear_memory_hold_s").as_double(), 3.0);
+  EXPECT_FALSE(node_->set_parameter(rclcpp::Parameter("clear_memory_hold_s", 5.0)).successful);
+}
+
+TEST_F(ControllerNodeLifecycle, ConfigureRejectsInvalidClearMemoryParameters) {
+  for (const auto& invalid : {rclcpp::Parameter("clear_memory_min_interval_s", 0.0),
+                              rclcpp::Parameter("clear_memory_min_interval_s", -1.0),
+                              rclcpp::Parameter("clear_memory_min_interval_s",
+                                                std::numeric_limits<double>::quiet_NaN()),
+                              rclcpp::Parameter("clear_memory_service", ""),
+                              rclcpp::Parameter("clear_memory_hold_s", 0.0),
+                              rclcpp::Parameter("clear_memory_hold_s",
+                                                std::numeric_limits<double>::infinity())}) {
+    SCOPED_TRACE(invalid.get_name() + "=" + invalid.value_to_string());
+    node_ = std::make_shared<lightnav_controller::ControllerNode>(rclcpp::NodeOptions().parameter_overrides(
+        {rclcpp::Parameter("max_path_deviation_m", 2.5), invalid}));
+    EXPECT_EQ(node_->configure().label(), "unconfigured");
+  }
+}
+
+namespace {
+
+// Drives the node into STUCK (blocked path and occupied stop zone) with a fake obstacle_monitor
+// clear_memory service on a helper node.
+class ControllerNodeClearMemoryOnStuck : public ::testing::Test {
+ protected:
+  static void SetUpTestSuite() { rclcpp::init(0, nullptr); }
+  static void TearDownTestSuite() { rclcpp::shutdown(); }
+
+  void startNode(bool is_clear_enabled) {
+    node_ = std::make_shared<lightnav_controller::ControllerNode>(rclcpp::NodeOptions().parameter_overrides(
+        {rclcpp::Parameter("max_path_deviation_m", 2.5), rclcpp::Parameter("stuck_timeout_s", 0.3),
+         rclcpp::Parameter("stuck_rotate_after_s", kRotateAfterSeconds),
+         rclcpp::Parameter("clear_memory_hold_s", 1.0),
+         rclcpp::Parameter("clear_memory_on_stuck", is_clear_enabled)}));
+    ASSERT_EQ(node_->configure().label(), "inactive");
+    ASSERT_EQ(node_->activate().label(), "active");
+    helper_ = std::make_shared<rclcpp::Node>("controller_clear_memory_test_helper");
+    service_ = helper_->create_service<std_srvs::srv::Trigger>(
+        "/obstacle_monitor/clear_memory",
+        [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
+               std::shared_ptr<std_srvs::srv::Trigger::Response> response) {
+          ++service_call_count_;
+          // Like obstacle_monitor: the clear makes ObstacleStatus stale and stops the grid.
+          stale_until_ = std::chrono::steady_clock::now() + kClearStaleDuration;
+          response->success = true;
+          response->message = "cleared 0 remembered cells";
+        });
+    path_publisher_ = helper_->create_publisher<lightnav_msgs::msg::PathWithId>(
+        "/lightnav/path", rclcpp::QoS(1).reliable().transient_local());
+    pose_publisher_ = helper_->create_publisher<geometry_msgs::msg::PoseStamped>(
+        "/lightnav/pose", rclcpp::QoS(10).reliable());
+    status_publisher_ = helper_->create_publisher<lightnav_msgs::msg::ObstacleStatus>(
+        "/lightnav/obstacle_status", rclcpp::QoS(10).reliable());
+    grid_publisher_ = helper_->create_publisher<nav_msgs::msg::OccupancyGrid>(
+        "/lightnav/local_grid", rclcpp::QoS(1).reliable());
+    follow_subscription_ = helper_->create_subscription<lightnav_msgs::msg::FollowStatus>(
+        "/lightnav/follow_status", rclcpp::QoS(10).reliable(),
+        [this](lightnav_msgs::msg::FollowStatus::ConstSharedPtr message) {
+          stuck_status_count_ += message->is_stuck ? 1 : 0;
+          const auto received_at = std::chrono::steady_clock::now();
+          if (message->is_stuck && !first_stuck_at_) { first_stuck_at_ = received_at; }
+          if (message->commanded_angular_rps != 0.0F && !first_rotation_at_) {
+            first_rotation_at_ = received_at;
+          }
+        });
+    executor_.add_node(node_->get_node_base_interface());
+    executor_.add_node(helper_);
+    lightnav_msgs::msg::PathWithId path;
+    path.session_id = 1;
+    path.path_id = 1;
+    for (int index = 0; index <= 100; ++index) {
+      geometry_msgs::msg::PoseStamped pose;
+      pose.pose.position.x = 0.1 * index;
+      pose.pose.orientation.w = 1.0;
+      path.path.poses.push_back(pose);
+    }
+    path_publisher_->publish(path);
+  }
+
+  void TearDown() override {
+    if (helper_) { executor_.remove_node(helper_); }
+    if (node_) { executor_.remove_node(node_->get_node_base_interface()); }
+  }
+
+  // The whole grid is occupied ahead of the robot, and the stop zone is reported occupied.
+  void spinStuckFor(std::chrono::milliseconds duration) {
+    nav_msgs::msg::OccupancyGrid grid;
+    grid.header.frame_id = "base_link";
+    grid.info.origin.orientation.w = 1.0;
+    grid.info.width = 80;
+    grid.info.height = 80;
+    grid.info.resolution = 0.1F;
+    grid.info.origin.position.x = -2.0;
+    grid.info.origin.position.y = -4.0;
+    grid.data.assign(80 * 80, 0);
+    for (int row = 0; row < 80; ++row) {
+      for (int column = 25; column < 80; ++column) {  // x >= 0.5
+        grid.data[row * 80 + column] = 100;
+      }
+    }
+    const auto end = std::chrono::steady_clock::now() + duration;
+    while (std::chrono::steady_clock::now() < end) {
+      geometry_msgs::msg::PoseStamped pose;
+      pose.pose.orientation.w = 1.0;
+      pose_publisher_->publish(pose);
+      const bool is_clear_stale = std::chrono::steady_clock::now() < stale_until_;
+      lightnav_msgs::msg::ObstacleStatus status;
+      status.is_stop_zone_occupied = true;
+      status.is_input_stale = is_clear_stale;
+      status_publisher_->publish(status);
+      if (!is_clear_stale) { grid_publisher_->publish(grid); }
+      executor_.spin_some(std::chrono::milliseconds(20));
+    }
+  }
+
+  std::shared_ptr<lightnav_controller::ControllerNode> node_;
+  std::shared_ptr<rclcpp::Node> helper_;
+  rclcpp::executors::SingleThreadedExecutor executor_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr service_;
+  rclcpp::Publisher<lightnav_msgs::msg::PathWithId>::SharedPtr path_publisher_;
+  rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr pose_publisher_;
+  rclcpp::Publisher<lightnav_msgs::msg::ObstacleStatus>::SharedPtr status_publisher_;
+  rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr grid_publisher_;
+  rclcpp::Subscription<lightnav_msgs::msg::FollowStatus>::SharedPtr follow_subscription_;
+  // Seconds from the first STUCK status to the first rotating command.
+  double stuckToRotationSeconds() const {
+    if (!first_stuck_at_ || !first_rotation_at_) { return std::numeric_limits<double>::infinity(); }
+    return std::chrono::duration<double>(*first_rotation_at_ - *first_stuck_at_).count();
+  }
+
+  static constexpr double kRotateAfterSeconds = 0.8;
+  static constexpr std::chrono::milliseconds kClearStaleDuration{500};
+  int service_call_count_{0};
+  int stuck_status_count_{0};
+  std::chrono::steady_clock::time_point stale_until_{};
+  std::optional<std::chrono::steady_clock::time_point> first_stuck_at_;
+  std::optional<std::chrono::steady_clock::time_point> first_rotation_at_;
+};
+
+}  // namespace
+
+TEST_F(ControllerNodeClearMemoryOnStuck, StuckRequestsClearOnceInOneEpisode) {
+  startNode(true);
+  captured_logs.clear();
+  const auto previous_handler = rcutils_logging_get_output_handler();
+  rcutils_logging_set_output_handler(captureLog);
+  // Stuck after 0.3 s, then stays stuck for well over a second.
+  spinStuckFor(std::chrono::milliseconds(2000));
+  rcutils_logging_set_output_handler(previous_handler);
+  EXPECT_GT(stuck_status_count_, 10);
+  EXPECT_EQ(service_call_count_, 1);
+  EXPECT_EQ(node_->clearMemoryRequestCount(), 1);
+  EXPECT_TRUE(std::any_of(captured_logs.begin(), captured_logs.end(), [](const auto& line) {
+    return line.find("STUCK: requesting obstacle memory clear") != std::string::npos;
+  }));
+  EXPECT_TRUE(std::any_of(captured_logs.begin(), captured_logs.end(), [](const auto& line) {
+    return line.find("obstacle memory clear succeeded") != std::string::npos;
+  }));
+}
+
+TEST_F(ControllerNodeClearMemoryOnStuck, DisabledNeverRequestsClear) {
+  startNode(false);
+  spinStuckFor(std::chrono::milliseconds(1500));
+  EXPECT_GT(stuck_status_count_, 10);
+  EXPECT_EQ(service_call_count_, 0);
+  EXPECT_EQ(node_->clearMemoryRequestCount(), 0);
+}
+
+TEST_F(ControllerNodeClearMemoryOnStuck, ClearDoesNotDelayTheStuckRotation) {
+  // Arrange: the clear stales ObstacleStatus for 0.5 s, shorter than stuck_rotate_after_s
+  // (as on the robot: memory_reset_report_s 2 s, stuck_rotate_after_s 2 s).
+  startNode(true);
+  // Act
+  spinStuckFor(std::chrono::milliseconds(3000));
+  // Assert: one clear, and the rotation starts stuck_rotate_after_s after STUCK as without it.
+  // Without the hold the wait would restart after the stale period: about 0.5 + 0.3 + 0.8 s.
+  EXPECT_EQ(service_call_count_, 1);
+  const double delay_s = stuckToRotationSeconds();
+  EXPECT_GE(delay_s, kRotateAfterSeconds - 0.15);
+  EXPECT_LE(delay_s, kRotateAfterSeconds + 0.3);
+}
+
+TEST_F(ControllerNodeClearMemoryOnStuck, ReferenceRotationDelayWithoutClear) {
+  startNode(false);
+  spinStuckFor(std::chrono::milliseconds(3000));
+  EXPECT_EQ(service_call_count_, 0);
+  const double delay_s = stuckToRotationSeconds();
+  EXPECT_GE(delay_s, kRotateAfterSeconds - 0.15);
+  EXPECT_LE(delay_s, kRotateAfterSeconds + 0.3);
+}

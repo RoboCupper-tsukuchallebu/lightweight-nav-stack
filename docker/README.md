@@ -72,6 +72,26 @@ when it is missing, in the form and for the nodes above). Before #28 is in, ther
 hand on the robot PC in the form above (only the nodes above, decimals with a decimal point), then restart `nav`. A nav-stack
 without this PR ignores the file, so the viewer's saved values have no effect there.
 
+## Starting `nav`: the lifecycle nodes become active by themselves
+
+`docker compose up -d nav` starts `robot.launch.py`, which starts the lifecycle nodes and `lifecycle_supervisor`. The
+supervisor reads each node's state with `get_state` and sends `configure` and `activate` as needed (the order is the one of
+`NAV_NODES`, `safety_gate_node` last), so a missed `transition_event` can no longer leave a node `inactive` (Issue #82; the
+launch used to wait for that message). Details and parameters: `src/lightnav_bringup/README.md`.
+
+After the start, in `docker compose logs nav`:
+
+- OK: `lightnav_lifecycle_supervisor: all N nodes are active` (N is 6, or 5 with `LIGHTNAV_SAFETY_GATE=false`) and the
+  supervisor process finishes cleanly (exit code 0).
+- Failure: an `ERROR` line `<node>: not active after N attempts, last: <state>` and `nodes not active: ...`, and the
+  supervisor dies with exit code 1. The other nodes keep running, and the launch is not stopped. Check the node with
+  `docker compose exec nav bash -lc 'ros2 lifecycle get /<node>'`; finish it by hand with `ros2 lifecycle set /<node> configure`
+  and `activate`, or restart `nav`.
+- The supervisor runs once and does not watch: a node stopped afterwards (`ros2 lifecycle set /safety_gate_node deactivate`) stays
+  `inactive` until someone activates it or `nav` restarts (the old launch activated it again).
+- `safety_gate_node` is activated even when a node before it failed (it then sends Twist 0 because its inputs are stale), so
+  do not read "the gate is active" as "the stack is up": look for the `all N nodes are active` line.
+
 ## Indoors, without GNSS (Issue #43 section 12)
 
 `config/localization_indoor.yaml` is the params file of `localization_node` for a room: it listens to no GNSS topic, so
@@ -90,6 +110,102 @@ is selected with an environment variable of compose.
 
 The details (why `gps_topic` is a topic nobody publishes, the `set_initial_pose` call) are in
 `src/lightnav_localization/README.md`, section "室内（GNSS 無し）".
+
+## Where the image is built (`scripts/deploy.sh`)
+
+`scripts/deploy.sh` builds `lightnav:<sha>` in one of three places, chosen with environment variables (never write a host name
+or address into the repository). `LIGHTNAV_ROBOT_HOST` is always required.
+
+| Place | How | Transfer |
+|---|---|---|
+| Build machine (the normal way) | `LIGHTNAV_BUILD_HOST=<ssh destination>` (`LIGHTNAV_BUILD_ON=host` is the default when it is set) | `docker save \| docker load` through this machine |
+| The robot PC itself | `LIGHTNAV_BUILD_ON=robot` | none: cloned, checked out and built on the robot |
+| This machine (an x86_64 Linux machine, **not a Mac**) | `LIGHTNAV_BUILD_ON=local` | `docker save \| docker load` from this machine |
+
+Preview a choice: `LIGHTNAV_ROBOT_HOST=<ssh destination> LIGHTNAV_BUILD_ON=robot scripts/deploy.sh --dry-run [git-ref]` (or with
+`LIGHTNAV_BUILD_HOST=...` instead of `LIGHTNAV_BUILD_ON`). The same variables as a real run are required. A dry run uses no
+ssh and no docker, but it still runs `git fetch origin` (to show the commit a real run would deploy) and, like a real run,
+stops when the working tree is not clean.
+
+When the build machine does not answer, the script stops within `LIGHTNAV_SSH_CONNECT_TIMEOUT` seconds (default 10) and lists
+the other places. It does **not** switch by itself: building on the robot is heavy, so a person chooses it. For the same
+reason `LIGHTNAV_BUILD_HOST` equal to `LIGHTNAV_ROBOT_HOST` is refused (exit 2); say `LIGHTNAV_BUILD_ON=robot`.
+
+### A build machine behind a jump host
+
+`deploy.sh` has no option for an ssh `ProxyJump` (`-J`): it passes `LIGHTNAV_BUILD_HOST` and `LIGHTNAV_ROBOT_HOST` to `ssh` as
+the destination and nothing else. Every connection it makes is a plain `ssh <destination>`, so `~/.ssh/config` on this machine
+applies. For a build machine reachable only through a jump host (e.g. a VM behind its hypervisor host), define a `Host` alias
+there and pass the alias. The names below are placeholders; keep the real ones in your own `~/.ssh/config`, never in this
+repository.
+
+```
+# ~/.ssh/config on the machine that runs deploy.sh
+Host lightnav-jump
+    HostName <jump host>
+    User <user on the jump host>
+    BatchMode yes
+    ConnectTimeout 10
+Host lightnav-build
+    HostName <address of the build machine, as the jump host sees it>
+    User <user on the build machine>
+    ProxyJump lightnav-jump
+```
+
+```
+LIGHTNAV_BUILD_HOST=lightnav-build LIGHTNAV_ROBOT_HOST=<ssh destination> scripts/deploy.sh [git-ref]
+```
+
+- The `-o` options of the script (`BatchMode=yes`, `ConnectTimeout=${LIGHTNAV_SSH_CONNECT_TIMEOUT}`, `ServerAlive...`) apply to
+  the build machine only, not to the jump host (`man ssh`, `-J`: options on the command line generally apply to the
+  destination, not to the jump hosts). So the jump host has its own `Host` entry with `BatchMode yes` and `ConnectTimeout`:
+  without them a jump host that does not answer is not given up after the script's time-out, and an unknown host key or a
+  password prompt of the jump host waits for input.
+- Both hops need key authentication, and both host keys must already be in `known_hosts` (connect once by hand).
+- Check it first: `ssh -o BatchMode=yes -o ConnectTimeout=10 lightnav-build uname -m` must print `x86_64` without asking
+  anything.
+- The image goes build machine -> this machine -> robot (`docker save | docker load`), so the robot never needs to reach the
+  build machine.
+- The build machine clones the URL of `git remote get-url origin` of this machine. With an `https://` URL it needs no GitHub key;
+  with `git@github.com:...` it needs its own key for GitHub.
+
+### Building on the robot PC
+
+```
+LIGHTNAV_ROBOT_HOST=<ssh destination> LIGHTNAV_BUILD_ON=robot scripts/deploy.sh [git-ref]
+```
+
+- **Do not drive while it builds.** The build uses most of the CPU and memory of the robot PC (about 7 GB of memory).
+  The script refuses to build while a `lightnav` Compose container is running on the robot; stop it first (CLAUDE.md,
+  "Docker"). Other containers (drivers) keep running and compete with the build: the safest time is with the motors off
+  and the vehicle not in use.
+- Parallelism has two limits, and the compile jobs at once are at most their product:
+  - `LIGHTNAV_BUILD_PARALLEL_WORKERS`: how many packages colcon builds at the same time (`--build-arg
+    COLCON_PARALLEL_WORKERS=...`, which becomes `colcon build --parallel-workers`). Default `1` for a build on the robot
+    (provisional, chosen for memory); colcon's own default is the number of CPUs.
+  - `LIGHTNAV_BUILD_MAKEFLAGS`: the make jobs of one package (`--build-arg MAKEFLAGS=...`). Default `-j2` for a build on
+    the robot (`-j2` passed on 2026-12-02).
+  - `MAKEFLAGS` alone does not bound the total: each package colcon builds at the same time runs its own make, so with the
+    colcon default the total is (packages at once) x 2, and there are five ament_cmake packages. If the build is killed for
+    memory, keep `LIGHTNAV_BUILD_PARALLEL_WORKERS=1` and lower `LIGHTNAV_BUILD_MAKEFLAGS` to `-j1`. Set either to an empty
+    string to drop that limit.
+- The robot needs network access to GitHub (the script clones the repository there) and to the Docker Hub (the ROS base
+  image), and at least 10 GiB free in its Docker storage (the check is stricter than the 3 GiB of the other places).
+- Time: not measured on the robot. It is longer than on the build machine; expect to wait. The first build also pulls the
+  base image and installs the apt packages; later builds reuse the cache in the robot's Docker.
+- The clone used is `~/deploy/lightweight-nav-stack` on the robot (only this script uses it).
+
+### Building on this machine
+
+`LIGHTNAV_BUILD_ON=local` builds from the exported commit, not the working tree. It is refused on a Mac (`uname -s` is
+`Darwin`, Intel or Apple silicon): CLAUDE.md says no `docker build` on the Mac. Use it when deploy.sh runs on an x86_64 Linux
+machine. On a Linux machine that is not x86_64 it uses `docker buildx build --platform linux/amd64`, which is emulated and slow;
+the script stops with a reason when `docker buildx inspect` shows no `linux/amd64` platform.
+
+### Test of the script
+
+`scripts/test_deploy.sh` runs `deploy.sh` with fake `ssh`, `docker` and `uname` commands (no machine is contacted, nothing
+is built; `git fetch` goes to a local bare repository). Run `shellcheck scripts/deploy.sh scripts/test_deploy.sh` too.
 
 ## Registering waypoints with the pad (`gamepad-waypoints`, Issue #109)
 

@@ -20,4 +20,9 @@ setup(
     maintainer_email="maintainers@example.com",
     description="Launch file that starts the lightnav nodes on the robot",
     license="Apache-2.0",
+    entry_points={
+        "console_scripts": [
+            "lifecycle_supervisor = lightnav_bringup.lifecycle_supervisor:main",
+        ],
+    },
 )

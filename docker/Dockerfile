@@ -47,12 +47,18 @@ COPY --chmod=0755 docker/dds/dds_check.sh /dds_check.sh
 FROM base AS build
 WORKDIR /ws
 COPY src src
+# Build parallelism for a memory-limited machine (the robot PC has about 7 GB). MAKEFLAGS (e.g. -j2) limits the make jobs of
+# one package (colcon-cmake passes its own -j only when MAKEFLAGS has none); COLCON_PARALLEL_WORKERS (e.g. 1) limits the
+# packages built at the same time (colcon's default is the number of CPUs). The compile jobs at once are at most
+# workers x make jobs. The defaults (empty) keep the usual build, and the layer cache key.
+ARG MAKEFLAGS=""
+ARG COLCON_PARALLEL_WORKERS=""
 # BUILD_TESTING stays ON (default): the gtest executables are small and the `test` stage reuses this build.
 # The Ubuntu libgeographiclib-dev ships only FindGeographicLib.cmake (no GeographicLibConfig.cmake, which conda has),
 # in a directory that is not on CMake's search path. lightnav_localization exports GeographicLib with
 # ament_export_dependencies, so a package that later does find_package(lightnav_localization) needs the same path.
 RUN . /opt/ros/jazzy/setup.sh \
-    && colcon build --merge-install --cmake-args \
+    && colcon build --merge-install ${COLCON_PARALLEL_WORKERS:+--parallel-workers "$COLCON_PARALLEL_WORKERS"} --cmake-args \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_MODULE_PATH=/usr/share/cmake/geographiclib
 
