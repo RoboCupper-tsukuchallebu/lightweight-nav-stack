@@ -58,10 +58,13 @@ ros2 run lightnav_mission trajectory_to_waypoints <trajectory.csv> [--spacing-m 
 （publisher は Path と `/diagnostics` だけ）。自律走行の途中に押しても、走っている mission は変わりません。
 
 ```
-ros2 run lightnav_mission gamepad_waypoints --ros-args -p output_directory:=/data/waypoints
+ros2 launch lightnav_mission gamepad_waypoints.launch.py output_directory:=/data/waypoints
+# 前のファイルに追記するとき: resume_file:=/data/waypoints/gamepad_<...>.yaml を足す（空 = 新しいファイル）
 ```
 
-ロボットでは compose の別サービス `gamepad-waypoints` で起動します（docker/README.md）。
+launch の引数 `output_directory`（既定 `/data/waypoints`）と `resume_file`（既定は空）は、ノードの同名のパラメータに渡ります。
+ロボットでは compose の別サービス `gamepad-waypoints` で、この launch を起動します（docker/README.md）。compose の全サービスは `ros2 launch` で起動する決まり（CI が検査）なので、`ros2 run` や実行ファイルの直接起動にはしません。
+`ros2 run` は自分のプロセスで SIGINT を無視するため、`docker compose stop`（SIGINT）がノードに届きません。launch は SIGINT をノードに渡すので、ノードは終了コード 0 で止まります。
 
 | 入力 | 動き |
 |---|---|

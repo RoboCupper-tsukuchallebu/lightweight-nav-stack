@@ -93,7 +93,7 @@ The details (why `gps_topic` is a topic nobody publishes, the `set_initial_pose`
 
 ## Registering waypoints with the pad (`gamepad-waypoints`, Issue #109)
 
-The `gamepad-waypoints` service of compose runs `lightnav_mission gamepad_waypoints`: **RB (button 5) registers the current pose as a waypoint and LB
+The `gamepad-waypoints` service of compose runs `ros2 launch lightnav_mission gamepad_waypoints.launch.py output_directory:=/data/waypoints resume_file:=...` (the launch arguments become the node's parameters; CI requires every service to use `ros2 launch`, and the launch hands SIGINT of `docker compose stop` to the node): **RB (button 5) registers the current pose as a waypoint and LB
 (button 4) undoes the last one.** It reads `/joy`, `/lightnav/localization/odom` and `/lightnav/localization/status`, publishes only a Path and `/diagnostics`, and
 never touches `/cmd_vel` or a mission goal. It is a separate service so that restarting `nav` does not make a new file. Details of the node: `src/lightnav_mission/README.md`.
 
