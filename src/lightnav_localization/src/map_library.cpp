@@ -1,6 +1,7 @@
 #include "lightnav_localization/map_library.hpp"
 
 #include <cstdio>
+#include <ctime>
 #include <stdexcept>
 #include <system_error>
 
@@ -37,8 +38,7 @@ std::string describe_invalid_saved_map_name(const std::string& name) {
 
 std::string make_timestamp_map_name(const std::tm& local_time) {
   char text[32];
-  std::snprintf(text, sizeof(text), "map-%04d%02d%02d-%02d%02d", local_time.tm_year + 1900, local_time.tm_mon + 1,
-                local_time.tm_mday, local_time.tm_hour, local_time.tm_min);
+  if (std::strftime(text, sizeof(text), "map-%Y%m%d-%H%M", &local_time) == 0) return "map";
   return text;
 }
 

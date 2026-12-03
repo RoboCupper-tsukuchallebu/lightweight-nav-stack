@@ -253,7 +253,7 @@ TEST_F(LocalizationNodeTest, MappingSavesMapOnShutdown) {
   ASSERT_GT(odom_count_, 0) << last_status_.last_error;
   ASSERT_EQ(node_->shutdown().id(),
             lifecycle_msgs::msg::State::PRIMARY_STATE_FINALIZED);
-  EXPECT_FALSE(std::filesystem::exists(saved_directory / "map.yaml"));
+  EXPECT_FALSE(std::filesystem::exists(output_directory / "map.yaml"));
   const std::filesystem::path saved_directory = only_saved_map_directory();
   ASSERT_FALSE(saved_directory.empty());
   ASSERT_TRUE(std::filesystem::exists(saved_directory / "map.pcd"));
