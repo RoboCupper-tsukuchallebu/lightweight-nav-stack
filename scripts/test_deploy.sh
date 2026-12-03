@@ -117,7 +117,7 @@ assert_log_lacks 'MAKEFLAGS=-j'
 
 current_test=unreachable_build_machine_stops_early_and_lists_choices
 run_deploy LIGHTNAV_ROBOT_HOST=robot LIGHTNAV_BUILD_HOST=build-machine FAKE_UNREACHABLE=build-machine LIGHTNAV_SSH_CONNECT_TIMEOUT=3 --
-assert_status 1
+assert_status 255
 assert_output_has 'cannot reach the build machine'
 assert_output_has 'LIGHTNAV_BUILD_ON=robot'
 assert_output_has 'LIGHTNAV_BUILD_ON=local'

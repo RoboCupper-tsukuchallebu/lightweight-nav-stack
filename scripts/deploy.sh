@@ -168,13 +168,19 @@ EOF_UNREACHABLE
 }
 
 # 1. Reachability first (short time-out), then the architectures and the room for the image.
-if [ "$build_on" = host ] && ! ssh_build true; then
-  explain_unreachable_build_machine
-  exit 1
+# An unreachable machine exits with the status of ssh (255), apart from the 1 of the other refusals: CI checks this.
+reachability_status=0
+if [ "$build_on" = host ]; then
+  ssh_build true || reachability_status=$?
+  if [ "$reachability_status" -ne 0 ]; then
+    explain_unreachable_build_machine
+    exit "$reachability_status"
+  fi
 fi
-if ! ssh_robot true; then
+ssh_robot true || reachability_status=$?
+if [ "$reachability_status" -ne 0 ]; then
   echo "deploy: cannot reach the robot PC (ssh failed within ConnectTimeout=${ssh_connect_timeout}s). Nothing was changed." >&2
-  exit 1
+  exit "$reachability_status"
 fi
 robot_architecture=$(ssh_robot uname -m)
 if [ "$robot_architecture" != "$EXPECTED_ARCHITECTURE" ]; then
