@@ -259,4 +259,18 @@ GridPathSearchResult GridPathSearch::search(const LocalGrid& grid, const Point2D
   return result;
 }
 
+bool GridPathSearch::wasPassableInLastSearch(const LocalGrid& grid,
+                                             const Point2D& point_in_body) const {
+  if (grid.resolution_m <= 0.0 || is_blocked_.size() != grid.width_cells * grid.height_cells) {
+    return false;
+  }
+  const double column = std::floor((point_in_body.x_m - grid.origin_x_m) / grid.resolution_m);
+  const double row = std::floor((point_in_body.y_m - grid.origin_y_m) / grid.resolution_m);
+  if (!(column >= 0.0 && row >= 0.0 && column < static_cast<double>(grid.width_cells) &&
+        row < static_cast<double>(grid.height_cells))) {
+    return false;
+  }
+  return is_blocked_[static_cast<std::size_t>(row) * grid.width_cells + static_cast<std::size_t>(column)] == 0;
+}
+
 }  // namespace lightnav_controller
