@@ -73,7 +73,7 @@ _TRANSITIONS = {
     (MissionState.PAUSED, MissionEvent.WAIT_RESUMED): MissionState.WAITING,
     (MissionState.ALIGNING, MissionEvent.GOAL_ACCEPTED): MissionState.PLANNING,
     (MissionState.WAITING, MissionEvent.GOAL_ACCEPTED): MissionState.PLANNING,
-    # 手動区間（Issue #108 PR 3）。MANUAL の pause は遷移しない（pause サービスが理由つきで断る）
+    # 手動区間（Issue #108 PR 3）。MANUAL の pause は遷移しない（pause サービスが理由つきで断るか、受け付けた resume_manual を取り消す）
     (MissionState.FOLLOWING, MissionEvent.MANUAL_STARTED): MissionState.MANUAL,
     (MissionState.ALIGNING, MissionEvent.MANUAL_STARTED): MissionState.MANUAL,
     # 着いた直後（手動区間に入る前の 1 tick）の pause からの resume: 手動区間に入り直す（飛ばさない）

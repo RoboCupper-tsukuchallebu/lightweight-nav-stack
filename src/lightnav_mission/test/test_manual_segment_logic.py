@@ -79,7 +79,7 @@ def test_cancel_and_abort_end_manual(event):
     MissionEvent.PAUSE, MissionEvent.RESUME, MissionEvent.PLAN_SUCCEEDED, MissionEvent.ARRIVAL_COMPLETED,
     MissionEvent.WAIT_STARTED, MissionEvent.ALIGN_STARTED])
 def test_manual_ignores_other_events(event):
-    """MANUAL の pause は遷移しない（サービスが理由つきで断る）。resume は resume_manual と同じ道を通る。"""
+    """MANUAL の pause は遷移しない（サービスが断るか、受け付けた resume_manual を取り消す）。resume は resume_manual と同じ道を通る。"""
     assert next_state(MissionState.MANUAL, event) is MissionState.MANUAL
 
 

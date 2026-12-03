@@ -13,6 +13,7 @@ from lightnav_mission.gamepad_mission_buttons import (
     DIAGNOSTIC_NAME,
     GamepadMissionButtonsNode,
 )
+from lightnav_mission.gamepad_mission_buttons_logic import ButtonCommand
 from lightnav_mission.gamepad_waypoints_logic import GamepadConfigurationError
 from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
 from rclpy.node import Node
@@ -375,9 +376,18 @@ def test_with_the_real_mission_x_leaves_manual_and_y_pauses(mission_with_buttons
     assert mission._state.value == "PAUSED"
 
 
-def test_with_the_real_mission_y_pauses_while_x_is_still_held_after_leaving_manual(mission_with_buttons):
+def test_with_the_real_mission_y_pauses_while_x_is_still_held_after_leaving_manual(mission_with_buttons, monkeypatch):
     """MANUAL で X を押して走り出したあと、X を握ったまま Y を押しても止まる（X の直後の Y も捨てない）。"""
     mission, harness, buttons_node = mission_with_buttons
+    reported = []  # (event, label)。2 つの応答は、どちらが先に届くか決まっていない
+    original_report = buttons_node._report
+
+    def recording_report(event, button_label, detail):
+        reported.append((event, button_label))
+        original_report(event, button_label, detail)
+
+    monkeypatch.setattr(buttons_node, "_report", recording_report)
+    pause_label = buttons_node._buttons[ButtonCommand.PAUSE].label
     harness.send_waypoint_goal([waypoint(WAYPOINT_X, arrival_action=Waypoint.ARRIVAL_MANUAL), waypoint(20.0)])
     assert wait_long(lambda: harness.non_empty_paths())
     arrive_at(harness, WAYPOINT_X)
@@ -385,7 +395,9 @@ def test_with_the_real_mission_y_pauses_while_x_is_still_held_after_leaving_manu
     publish_buttons(harness, {RESUME_MANUAL_BUTTON})
     time.sleep(JOY_PERIOD_S)
     publish_buttons(harness, {RESUME_MANUAL_BUTTON, PAUSE_BUTTON})
-    assert wait_long(lambda: "pause" in buttons_node._last_button and not buttons_node._pending_calls)
+    assert wait_long(lambda: any(
+        label == pause_label and event in ("accepted", "refused", "timed_out") for event, label in reported))
+    assert ("accepted", pause_label) in reported  # X の直後の Y も断られない
     time.sleep(0.5)  # 走り出すなら計画が済んで経路が出ている時間
     assert mission._state.value in ("PAUSED", "MANUAL")
     assert harness.received_paths[-1].path.poses == []
