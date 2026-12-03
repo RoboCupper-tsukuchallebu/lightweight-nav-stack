@@ -5,7 +5,7 @@ bool success
 string message
 uint32 reached_count
 ---
-string state                     # IDLE / PLANNING / FOLLOWING / PAUSED
+string state                     # IDLE / PLANNING / FOLLOWING / PAUSED / ALIGNING（向き合わせ中）/ WAITING（待機中）
 uint32 current_waypoint_index
 float32 distance_to_waypoint_m
 uint32 path_id

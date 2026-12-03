@@ -45,3 +45,22 @@ def test_send_waypoints_rejects_invalid_yaml_with_nonzero_exit(tmp_path):
     bad.write_text("waypoints: []\n")
     assert send_main([str(bad)]) != 0
     assert send_main([str(tmp_path / "missing.yaml")]) != 0
+
+
+def test_send_waypoints_rejects_unsupported_actions_before_connecting(tmp_path, capsys):
+    """MANUAL と profile は PR 1 では未対応。ROS に繋ぐ前に非 0 で終わり、理由を出す。"""
+    for entry, expected in (
+        ("arrival_action: manual", "MANUAL"),
+        ("profile: narrow", "profile"),
+    ):
+        path = tmp_path / "unsupported.yaml"
+        path.write_text(f"waypoints:\n- {{x: 0.0, y: 0.0}}\n- {{x: 1.0, y: 0.0, {entry}}}\n")
+        assert send_main([str(path)]) != 0
+        assert expected in capsys.readouterr().err
+
+
+def test_send_waypoints_rejects_a_pass_with_alignment_with_a_reason(tmp_path, capsys):
+    path = tmp_path / "pass_align.yaml"
+    path.write_text("waypoints:\n- {x: 0.0, y: 0.0, align_heading: true, heading_rad: 1.0}\n")
+    assert send_main([str(path)]) != 0
+    assert "align_heading" in capsys.readouterr().err

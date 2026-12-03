@@ -241,3 +241,22 @@ def test_position_std_survives_save_and_load(tmp_path):
     save_records(path, records)
     assert load_existing_records(path) == records
     assert yaml.safe_load((tmp_path / "out.yaml").read_text())["waypoints"][0]["position_std_m"] == 0.7
+
+
+def test_saved_points_keep_the_arrival_action_fields_across_a_reload(tmp_path):
+    """gamepad_waypoints が resume_file を読み直して書き直しても、後から足した行動の欄を落とさない（Issue #108）。"""
+    path = str(tmp_path / "gamepad_actions.yaml")
+    records = (
+        WaypointRecord(x=1.0, y=2.0, yaw=0.0, stamp=1.0),
+        WaypointRecord(x=3.0, y=4.0, yaw=0.5, stamp=2.0, arrival_action=2, wait_s=5.0),
+        WaypointRecord(x=5.0, y=6.0, yaw=1.0, stamp=3.0, arrival_action=1, align_heading=True, heading_rad=1.2),
+    )
+    save_records(path, records)
+    assert load_existing_records(path) == records
+
+
+def test_a_default_registered_point_writes_none_of_the_new_fields(tmp_path):
+    path = tmp_path / "gamepad_default.yaml"
+    save_records(str(path), (WaypointRecord(x=1.0, y=2.0, yaw=0.0, stamp=1.0),))
+    entry = yaml.safe_load(path.read_text())["waypoints"][0]
+    assert set(entry) == {"x", "y", "yaw", "stamp"}

@@ -27,6 +27,9 @@ ROS_DOMAIN_ID=48 を使用し、実機用の domain 42 は使用しません。
 | tuning | `no_motion_timeout_s` | 5.0 | 正の有限値 |
 | tuning | `no_motion_distance_m` | 0.1 | 正の有限値 |
 | tuning | `replan_on_large_correction` | `true` | 真偽値 |
+| tuning | `align_heading_tolerance_rad` | 0.1 | 正の有限値 |
+| tuning | `align_timeout_s` | 15.0 | 正の有限値 |
+| tuning | `align_path_length_m` | 0.5 | 正の有限値 |
 | safety | `pose_timeout_s` | 0.5 | 正の有限値で、起動時の値以下（↓） |
 | structural (read_only) | `pose_topic` | `/lightnav/pose` | 不可 |
 | structural (read_only) | `localization_status_topic` | `/lightnav/localization/status` | 不可 |
@@ -34,6 +37,37 @@ ROS_DOMAIN_ID=48 を使用し、実機用の domain 42 は使用しません。
 | structural | `use_sim_time` | `false` | コンストラクタ後は不可 |
 
 安全パラメータは起動時の値が有限でなければ変更をすべて拒否します。
+
+## 点ごとの到着時の行動（`Waypoint.arrival_action`、Issue #108 PR 1）
+
+`Waypoint` の欄で、点に着いたときの行動を決めます。**新しい欄を書かなければ従来どおり**（中間点は PASS、最後の点は STOP）です。
+
+| 欄 | 意味 |
+|---|---|
+| `arrival_action` | `PASS`(0) 止まらず、減速もしないで次の区間へ。`STOP`(1) 止まり、すぐ次の区間を計画する。`WAIT`(2) 止まって `wait_s` 秒待ってから次へ。`PAUSE`(3) 止まって PAUSED（resume で次へ）。`MANUAL`(4) は未対応（PR 3） |
+| `wait_s` | `WAIT` の秒数。0 以上 600 以下（0 は STOP と同じ） |
+| `align_heading` / `heading_rad` | 着いたあと、map 座標の `heading_rad` に向き合ってから行動する（向き合わせ → 待機の順）。`PASS` とは両立しない |
+| `profile` | 区間の設定名。空でない値は未対応で、送信時に拒否する（PR 2） |
+
+- **最後の点の PASS は STOP に読み替える**（ユーザー決定）。最後の点の WAIT・PAUSE は、待機・resume のあとで完了する。
+- **送信時に拒否**（goal を reject。理由は mission のログ、`send_waypoints` は繋ぐ前に stderr）: 未知の `arrival_action`、PASS と `align_heading` の組み合わせ（最後の点でも）、`wait_s` が負・非有限・600 s 超、`heading_rad` が非有限（`align_heading` のとき）、MANUAL、空でない `profile`。
+- feedback の `state` に `ALIGNING`（向き合わせ中）と `WAITING`（待機中）を足した。どちらの間も `current_waypoint_index` は着いた点の番号。`PAUSE` の行動で入った PAUSED は、次の目標の点の番号を出す（既存の pause と同じ）。`FollowStatus` が来ない停止中でも、途絶として abort しない。
+- **PAUSE と resume**: 行動の PAUSE は既存の pause と同じ PAUSED で、既存の `/lightnav/mission/resume` で次の点へ進む（着いた点は到達済みで、今の位置から残りを計画し直す）。待機中・向き合わせ中にも pause サービスを受け付け、resume は残りの待機・向き合わせを飛ばして次の点へ進む。最後の点の PAUSE は resume で完了する。
+- **止まる条件**: 通過と同じ到達判定（距離が到達半径の内、または経路インデックスの通過）で着いたとみなし、その場で停止経路を出す。停止してから残りの点を今の位置から計画し直す。到達半径の既定は 1.0 m（最後は 0.5 m）なので、止まる点には `arrival_radius_m` を小さく書くとよい。
+- **向き合わせ**: 着いた点で、今の位置から `heading_rad` の向きへ伸びる 2 点の短い経路（長さ `align_path_length_m`、`waypoint_indices` なし）を出し、controller に向きを変えさせる。姿勢の向きと `heading_rad` の差が `align_heading_tolerance_rad` 以内になったら完了で、停止経路を出して次へ進む。`align_timeout_s` を超えたら goal を abort する（理由 = 向き合わせの時間切れ、停止経路を出す）。着いたときにすでに許容の内なら経路は出さない。**controller は経路の向きがずれているときにしか、その場で回らない**（`rotate_in_place_heading_threshold_rad`）ので、小さなずれの向き合わせは実機ではこの経路だけでは完了しないことがある（Issue #108 の確認事項）。
+
+waypoint の YAML（`send_waypoints` が読み、`record_waypoints`・`gamepad_waypoints`・`refine_waypoints` が書き直しても残す）の各点に、省略可の欄を書ける。
+
+```yaml
+waypoints:
+- {x: 0.0, y: 0.0}                                   # 既定: 中間点は PASS
+- {x: 10.0, y: 0.0, arrival_radius_m: 0.3, arrival_action: wait, wait_s: 5.0}
+- {x: 10.0, y: 5.0, arrival_action: stop, align_heading: true, heading_rad: 1.57}
+- {x: 20.0, y: 5.0, arrival_action: pause}
+- {x: 30.0, y: 5.0}                                  # 最後の PASS は STOP
+```
+
+`arrival_action` は `pass` / `stop` / `wait` / `pause` / `manual`（大文字小文字は問わない）か 0..4。`align_heading: true` のときは `heading_rad` が必要。契約に合わない値は読み込み時に `YAML 不正` で止まる。MANUAL と `profile` は読めるが、`send_waypoints` は送る前に止める。`record_waypoints`・`gamepad_waypoints` は新しい欄を書かない（既定 = 従来の動き）。
 
 ## mapping の走行から waypoint を作る（`trajectory_to_waypoints`）
 

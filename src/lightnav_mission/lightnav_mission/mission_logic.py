@@ -5,12 +5,23 @@ from dataclasses import dataclass
 from enum import Enum
 from itertools import pairwise
 
+# lightnav_msgs/Waypoint の ARRIVAL_* と同じ値（ROS 非依存に保つため写しを持ち、試験で一致を確かめる）
+ARRIVAL_PASS = 0
+ARRIVAL_STOP = 1
+ARRIVAL_WAIT = 2
+ARRIVAL_PAUSE = 3
+ARRIVAL_MANUAL = 4
+KNOWN_ARRIVAL_ACTIONS = (ARRIVAL_PASS, ARRIVAL_STOP, ARRIVAL_WAIT, ARRIVAL_PAUSE, ARRIVAL_MANUAL)
+MAX_WAIT_S = 600.0
+
 
 class MissionState(str, Enum):
     IDLE = "IDLE"
     PLANNING = "PLANNING"
     FOLLOWING = "FOLLOWING"
     PAUSED = "PAUSED"
+    ALIGNING = "ALIGNING"  # 到着した点で向き合わせ中
+    WAITING = "WAITING"  # 到着した点で待機中
 
 
 class MissionEvent(str, Enum):
@@ -20,6 +31,9 @@ class MissionEvent(str, Enum):
     PAUSE = "PAUSE"
     RESUME = "RESUME"
     FINAL_REACHED = "FINAL_REACHED"
+    ALIGN_STARTED = "ALIGN_STARTED"
+    WAIT_STARTED = "WAIT_STARTED"
+    ARRIVAL_COMPLETED = "ARRIVAL_COMPLETED"  # 到着時の行動が済み、次の区間を計画する
     CANCEL = "CANCEL"
     ABORT = "ABORT"
 
@@ -36,6 +50,19 @@ _TRANSITIONS = {
     (MissionState.PLANNING, MissionEvent.PAUSE): MissionState.PAUSED,
     (MissionState.PAUSED, MissionEvent.RESUME): MissionState.PLANNING,
     (MissionState.FOLLOWING, MissionEvent.FINAL_REACHED): MissionState.IDLE,
+    (MissionState.ALIGNING, MissionEvent.FINAL_REACHED): MissionState.IDLE,
+    (MissionState.WAITING, MissionEvent.FINAL_REACHED): MissionState.IDLE,
+    # 到着時の行動: 止まる → 向き合わせ → 待機 → 次の区間の計画
+    (MissionState.FOLLOWING, MissionEvent.ALIGN_STARTED): MissionState.ALIGNING,
+    (MissionState.FOLLOWING, MissionEvent.WAIT_STARTED): MissionState.WAITING,
+    (MissionState.ALIGNING, MissionEvent.WAIT_STARTED): MissionState.WAITING,
+    (MissionState.FOLLOWING, MissionEvent.ARRIVAL_COMPLETED): MissionState.PLANNING,
+    (MissionState.ALIGNING, MissionEvent.ARRIVAL_COMPLETED): MissionState.PLANNING,
+    (MissionState.WAITING, MissionEvent.ARRIVAL_COMPLETED): MissionState.PLANNING,
+    (MissionState.ALIGNING, MissionEvent.PAUSE): MissionState.PAUSED,
+    (MissionState.WAITING, MissionEvent.PAUSE): MissionState.PAUSED,
+    (MissionState.ALIGNING, MissionEvent.GOAL_ACCEPTED): MissionState.PLANNING,
+    (MissionState.WAITING, MissionEvent.GOAL_ACCEPTED): MissionState.PLANNING,
 }
 _TERMINATING_EVENTS = (MissionEvent.CANCEL, MissionEvent.ABORT)
 
@@ -62,6 +89,86 @@ def effective_arrival_radius_m(
     if waypoint_radius_m > 0.0:
         return waypoint_radius_m
     return final_arrival_radius_m if is_final else default_arrival_radius_m
+
+
+def effective_arrival_action(arrival_action: int, is_final: bool) -> int:
+    """最後の点の PASS は STOP に読み替える（Issue #108、ユーザー決定）。"""
+    if is_final and arrival_action == ARRIVAL_PASS:
+        return ARRIVAL_STOP
+    return arrival_action
+
+
+def is_stopping_arrival(arrival_action: int, align_heading: bool, is_final: bool) -> bool:
+    """止まらずに次の区間へ抜けるのは、向き合わせの無い中間点の PASS だけ。"""
+    return align_heading or effective_arrival_action(arrival_action, is_final) != ARRIVAL_PASS
+
+
+def _is_finite_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def find_waypoint_problem(waypoint) -> str | None:
+    """Waypoint（または同じ欄を持つ WaypointRecord）の契約違反の理由。無ければ None。
+
+    PASS と align_heading の組み合わせは、最後の点でも拒否する（最後の PASS は STOP に読み替えるが、
+    書いた人の意図が曖昧なため）。MANUAL と profile は契約として正しいので、ここでは通す。
+    """
+    if not (_is_finite_number(waypoint.x) and _is_finite_number(waypoint.y)):
+        return "x と y は有限でなければならない"
+    if not _is_finite_number(waypoint.arrival_radius_m) or waypoint.arrival_radius_m < 0.0:
+        return "arrival_radius_m は 0 以上の有限値でなければならない"
+    if waypoint.arrival_action not in KNOWN_ARRIVAL_ACTIONS:
+        return f"arrival_action {waypoint.arrival_action} は未知"
+    if not _is_finite_number(waypoint.wait_s) or not 0.0 <= waypoint.wait_s <= MAX_WAIT_S:
+        return f"wait_s は 0 以上 {MAX_WAIT_S:g} 以下の有限値でなければならない（{waypoint.wait_s}）"
+    if waypoint.align_heading and waypoint.arrival_action == ARRIVAL_PASS:
+        return "align_heading は ARRIVAL_PASS と両立しない（止まらずに向きは合わせられない）"
+    if waypoint.align_heading and not _is_finite_number(waypoint.heading_rad):
+        return "align_heading のとき heading_rad は有限でなければならない"
+    return None
+
+
+def find_unsupported_feature(waypoint) -> str | None:
+    """契約としては正しいが、この版の mission がまだ実行できない指定の理由。無ければ None。"""
+    if waypoint.profile:
+        return f"profile {waypoint.profile!r} は未対応（Issue #108 の PR 2 で対応）"
+    if waypoint.arrival_action == ARRIVAL_MANUAL:
+        return "ARRIVAL_MANUAL は未対応（Issue #108 の PR 3 で対応）"
+    return None
+
+
+def find_goal_problem(waypoints, start_index: int) -> str | None:
+    """goal を受け付けない理由（どの点かを含む）。受け付けるなら None。"""
+    if len(waypoints) == 0:
+        return "waypoints が空"
+    if start_index >= len(waypoints):
+        return f"start_index {start_index} が waypoint 数 {len(waypoints)} 以上"
+    for index, waypoint in enumerate(waypoints):
+        problem = find_waypoint_problem(waypoint) or find_unsupported_feature(waypoint)
+        if problem:
+            return f"waypoints[{index}]: {problem}"
+    return None
+
+
+def wrap_angle_rad(angle_rad: float) -> float:
+    return math.atan2(math.sin(angle_rad), math.cos(angle_rad))
+
+
+def heading_error_rad(current_yaw_rad: float, target_yaw_rad: float) -> float:
+    """current から target へ回る角度（-pi..pi、左回りが正）。"""
+    return wrap_angle_rad(target_yaw_rad - current_yaw_rad)
+
+
+def is_heading_aligned(current_yaw_rad: float, target_yaw_rad: float, tolerance_rad: float) -> bool:
+    return abs(heading_error_rad(current_yaw_rad, target_yaw_rad)) <= tolerance_rad
+
+
+def yaw_from_quaternion(x: float, y: float, z: float, w: float) -> float:
+    return math.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
+
+
+def has_elapsed(start_s: float, now_s: float, duration_s: float) -> bool:
+    return now_s - start_s >= duration_s
 
 
 def advance_waypoint_index(

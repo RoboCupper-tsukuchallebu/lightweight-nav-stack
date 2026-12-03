@@ -1,0 +1,166 @@
+"""到着時の行動（Issue #108 PR 1）の純関数と状態遷移の試験。ROS には依存しない。"""
+
+import math
+from types import SimpleNamespace
+
+import pytest
+from lightnav_mission.mission_logic import (
+    ARRIVAL_MANUAL,
+    ARRIVAL_PASS,
+    ARRIVAL_PAUSE,
+    ARRIVAL_STOP,
+    ARRIVAL_WAIT,
+    MAX_WAIT_S,
+    MissionEvent,
+    MissionState,
+    effective_arrival_action,
+    find_goal_problem,
+    find_unsupported_feature,
+    find_waypoint_problem,
+    has_elapsed,
+    heading_error_rad,
+    is_heading_aligned,
+    is_stopping_arrival,
+    next_state,
+    yaw_from_quaternion,
+)
+
+
+def make_waypoint(**overrides):
+    fields = {
+        "x": 1.0, "y": 2.0, "arrival_radius_m": 0.0, "profile": "", "arrival_action": ARRIVAL_PASS,
+        "wait_s": 0.0, "align_heading": False, "heading_rad": 0.0}
+    return SimpleNamespace(**{**fields, **overrides})
+
+
+def test_action_constants_match_the_message():
+    from lightnav_msgs.msg import Waypoint
+    assert (ARRIVAL_PASS, ARRIVAL_STOP, ARRIVAL_WAIT, ARRIVAL_PAUSE, ARRIVAL_MANUAL) == (
+        Waypoint.ARRIVAL_PASS, Waypoint.ARRIVAL_STOP, Waypoint.ARRIVAL_WAIT,
+        Waypoint.ARRIVAL_PAUSE, Waypoint.ARRIVAL_MANUAL)
+
+
+def test_default_waypoint_is_valid():
+    assert find_waypoint_problem(make_waypoint()) is None
+
+
+@pytest.mark.parametrize("overrides", [
+    {"arrival_action": 5},
+    {"arrival_action": 255},
+    {"arrival_action": ARRIVAL_PASS, "align_heading": True},
+    {"arrival_action": ARRIVAL_WAIT, "wait_s": -0.1},
+    {"arrival_action": ARRIVAL_WAIT, "wait_s": MAX_WAIT_S + 0.1},
+    {"arrival_action": ARRIVAL_WAIT, "wait_s": math.nan},
+    {"arrival_action": ARRIVAL_WAIT, "wait_s": math.inf},
+    {"wait_s": -1.0},
+    {"arrival_action": ARRIVAL_STOP, "align_heading": True, "heading_rad": math.nan},
+    {"x": math.nan},
+    {"y": math.inf},
+    {"arrival_radius_m": -0.1},
+    {"arrival_radius_m": math.nan},
+])
+def test_waypoint_contract_violations_are_reported(overrides):
+    assert find_waypoint_problem(make_waypoint(**overrides))
+
+
+@pytest.mark.parametrize("overrides", [
+    {"arrival_action": ARRIVAL_STOP},
+    {"arrival_action": ARRIVAL_WAIT, "wait_s": 0.0},
+    {"arrival_action": ARRIVAL_WAIT, "wait_s": MAX_WAIT_S},
+    {"arrival_action": ARRIVAL_PAUSE},
+    {"arrival_action": ARRIVAL_MANUAL},
+    {"arrival_action": ARRIVAL_STOP, "align_heading": True, "heading_rad": -3.0},
+    {"arrival_action": ARRIVAL_WAIT, "wait_s": 3.0, "align_heading": True, "heading_rad": 1.0},
+    {"arrival_action": ARRIVAL_PAUSE, "align_heading": True, "heading_rad": 1.0},
+    {"profile": "narrow"},
+])
+def test_valid_contract_combinations_are_accepted(overrides):
+    assert find_waypoint_problem(make_waypoint(**overrides)) is None
+
+
+def test_unsupported_features_are_manual_and_profile():
+    assert find_unsupported_feature(make_waypoint()) is None
+    assert find_unsupported_feature(make_waypoint(arrival_action=ARRIVAL_WAIT, wait_s=1.0)) is None
+    assert "MANUAL" in find_unsupported_feature(make_waypoint(arrival_action=ARRIVAL_MANUAL))
+    assert "profile" in find_unsupported_feature(make_waypoint(profile="narrow"))
+
+
+def test_goal_problem_names_the_waypoint_index():
+    waypoints = [make_waypoint(), make_waypoint(arrival_action=ARRIVAL_PASS, align_heading=True)]
+    assert "waypoints[1]" in find_goal_problem(waypoints, start_index=0)
+    assert "waypoints[0]" in find_goal_problem([make_waypoint(profile="x")], start_index=0)
+    assert find_goal_problem([], start_index=0)
+    assert find_goal_problem([make_waypoint()], start_index=1)
+    assert find_goal_problem([make_waypoint(), make_waypoint()], start_index=1) is None
+
+
+def test_pass_at_the_final_waypoint_is_read_as_stop():
+    assert effective_arrival_action(ARRIVAL_PASS, is_final=True) == ARRIVAL_STOP
+    assert effective_arrival_action(ARRIVAL_PASS, is_final=False) == ARRIVAL_PASS
+    for action in (ARRIVAL_STOP, ARRIVAL_WAIT, ARRIVAL_PAUSE):
+        assert effective_arrival_action(action, is_final=True) == action
+        assert effective_arrival_action(action, is_final=False) == action
+
+
+def test_only_an_intermediate_pass_without_alignment_keeps_driving():
+    assert not is_stopping_arrival(ARRIVAL_PASS, align_heading=False, is_final=False)
+    assert is_stopping_arrival(ARRIVAL_PASS, align_heading=False, is_final=True)
+    assert is_stopping_arrival(ARRIVAL_STOP, align_heading=False, is_final=False)
+    assert is_stopping_arrival(ARRIVAL_WAIT, align_heading=False, is_final=False)
+    assert is_stopping_arrival(ARRIVAL_PAUSE, align_heading=False, is_final=False)
+
+
+def test_heading_error_wraps_across_pi():
+    assert heading_error_rad(math.pi - 0.05, -math.pi + 0.05) == pytest.approx(0.1)
+    assert heading_error_rad(0.0, 0.5) == pytest.approx(0.5)
+    assert heading_error_rad(0.5, 0.0) == pytest.approx(-0.5)
+
+
+def test_alignment_is_complete_inside_the_tolerance_only():
+    assert is_heading_aligned(0.0, 0.09, tolerance_rad=0.1)
+    assert is_heading_aligned(math.pi - 0.01, -math.pi + 0.01, tolerance_rad=0.1)
+    assert not is_heading_aligned(0.0, 0.11, tolerance_rad=0.1)
+    assert not is_heading_aligned(0.0, math.pi, tolerance_rad=0.1)
+
+
+def test_yaw_from_quaternion_of_a_rotation_about_z():
+    half_angle = 0.4
+    assert yaw_from_quaternion(0.0, 0.0, math.sin(half_angle), math.cos(half_angle)) == pytest.approx(0.8)
+
+
+def test_has_elapsed_is_inclusive_of_the_duration():
+    assert not has_elapsed(10.0, 12.9, 3.0)
+    assert has_elapsed(10.0, 13.0, 3.0)
+    assert has_elapsed(10.0, 10.0, 0.0)
+
+
+def test_wait_then_done_returns_to_planning_for_the_next_segment():
+    state = next_state(MissionState.FOLLOWING, MissionEvent.WAIT_STARTED)
+    assert state is MissionState.WAITING
+    assert next_state(state, MissionEvent.ARRIVAL_COMPLETED) is MissionState.PLANNING
+
+
+def test_alignment_then_wait_then_done():
+    state = next_state(MissionState.FOLLOWING, MissionEvent.ALIGN_STARTED)
+    assert state is MissionState.ALIGNING
+    state = next_state(state, MissionEvent.WAIT_STARTED)
+    assert state is MissionState.WAITING
+    assert next_state(state, MissionEvent.ARRIVAL_COMPLETED) is MissionState.PLANNING
+
+
+def test_stop_arrival_goes_straight_to_replanning():
+    assert next_state(MissionState.FOLLOWING, MissionEvent.ARRIVAL_COMPLETED) is MissionState.PLANNING
+
+
+@pytest.mark.parametrize("state", [MissionState.ALIGNING, MissionState.WAITING])
+def test_pause_during_alignment_or_wait_is_paused_and_resume_replans(state):
+    paused = next_state(state, MissionEvent.PAUSE)
+    assert paused is MissionState.PAUSED
+    assert next_state(paused, MissionEvent.RESUME) is MissionState.PLANNING
+
+
+@pytest.mark.parametrize("state", [MissionState.ALIGNING, MissionState.WAITING])
+def test_final_reached_from_alignment_or_wait_is_idle(state):
+    assert next_state(state, MissionEvent.FINAL_REACHED) is MissionState.IDLE
+    assert next_state(state, MissionEvent.CANCEL) is MissionState.IDLE
+    assert next_state(state, MissionEvent.GOAL_ACCEPTED) is MissionState.PLANNING
