@@ -27,7 +27,9 @@ from lightnav_mission.mission_logic import (
     MissionEvent,
     MissionState,
     NoMotionTracker,
+    PauseDecision,
     advance_waypoint_index,
+    decide_pause,
     effective_arrival_action,
     effective_arrival_radius_m,
     find_goal_problem,
@@ -286,14 +288,22 @@ class MissionNode(LifecycleNode):
         self._was_large_correction = message.is_large_correction
 
     def _on_pause(self, request, response):
-        # PAUSED 中の再送や resume 直後の pause でも要求を立てる（再開させない）
-        response.success = self._state in (
-            MissionState.FOLLOWING, MissionState.PLANNING, MissionState.PAUSED,
-            MissionState.ALIGNING, MissionState.WAITING)
-        if response.success:
-            self._is_pause_requested = True
+        # 状態と抜ける要求は、ループが手動区間を抜けるとき（_leave_manual_if_requested）と同じ lock の中で読む。
+        # こうすると pause が見るのは「MANUAL で要求あり」（取り消す）か、抜けたあとの PLANNING（一時停止）のどちらかになる。
+        with self._generation_lock:
+            state = self._state
+            decision = decide_pause(state, self._is_manual_resume_requested)
+            if decision is PauseDecision.PAUSE:
+                self._is_pause_requested = True  # PAUSED 中の再送や resume 直後の pause でも立てる（再開させない）
+            elif decision is PauseDecision.CANCEL_MANUAL_RESUME:
+                self._is_manual_resume_requested = False
+        response.success = decision is not PauseDecision.REFUSE
+        if decision is PauseDecision.PAUSE:
             response.message = ""
-        elif self._state is MissionState.MANUAL:
+        elif decision is PauseDecision.CANCEL_MANUAL_RESUME:
+            response.message = "手動区間から自動に戻す要求を取り消した（手動区間のまま止まっている）"
+            self.get_logger().info(response.message)
+        elif state is MissionState.MANUAL:
             response.message = (
                 "手動区間（MANUAL）では pause しない（止まっていて経路を出していない）。"
                 "自動に戻すのは resume_manual、やめるのは cancel")
@@ -523,6 +533,20 @@ class MissionNode(LifecycleNode):
             "手動区間に入った。パッドで動かし、X（resume_manual）で次の点から自動に戻る"
             if not is_final else "最後の点の手動区間に入った。X（resume_manual）で完了する")
 
+    def _leave_manual_if_requested(self, generation, is_final: bool) -> bool:
+        """抜ける要求があれば、要求を下ろして MANUAL から遷移する（最後の点なら完了、それ以外は次の点の計画へ）。
+
+        要求の確認・下ろす・遷移を 1 回の lock の中で行う。分けると、要求を読んだあとに届いた pause が
+        要求を取り消して success を返したのに、ループは抜けて走り出す。
+        """
+        with self._generation_lock:
+            if not (self._is_current(generation) and self._is_manual_resume_requested):
+                return False
+            self._is_manual_resume_requested = False
+            self._state = next_state(
+                self._state, MissionEvent.FINAL_REACHED if is_final else MissionEvent.MANUAL_RESUMED)
+            return True
+
     def _pause_at_arrival(self, generation) -> None:
         """PAUSE の行動。既存の pause と同じ PAUSED に入り、resume で次の点へ進む。"""
         self._is_pause_requested = True
@@ -624,16 +648,14 @@ class MissionNode(LifecycleNode):
             if self._state is MissionState.MANUAL:
                 # 経路を出さず、FollowStatus の監視も到達判定もしない（手で次の点の近くを通っても進めない）
                 self._is_pause_requested = False  # 行き違いで立った pause は捨てる（止まっていて、自動では動かない）
-                if not self._is_manual_resume_requested:
+                is_final = index >= len(waypoints)
+                if not self._leave_manual_if_requested(generation, is_final):
                     goal_handle.publish_feedback(self._build_feedback(
                         index, self._distance_to_next_waypoint_m(waypoints, index, parameters), False))
                     continue
-                self._is_manual_resume_requested = False
                 self._is_large_correction_pending = False
-                if index >= len(waypoints):  # 最後の点の手動区間: 計画し直さず完了
-                    self._transition_if_current(generation, MissionEvent.FINAL_REACHED)
+                if is_final:  # 最後の点の手動区間: 計画し直さず完了
                     return self._finish(goal_handle, generation, True, "全点到達", index)
-                self._transition_if_current(generation, MissionEvent.MANUAL_RESUMED)
                 self.get_logger().info(f"手動区間を抜けた。今の位置から点 {index} へ計画する")
                 pending = self._begin_plan(waypoints, index, parameters)
             elif self._state is MissionState.PAUSED:

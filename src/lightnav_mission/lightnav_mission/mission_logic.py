@@ -168,6 +168,30 @@ def find_unsupported_feature(waypoint) -> str | None:
     return None
 
 
+# pause サービスを受け付ける状態（PAUSED は念押しの再送。resume 直後の pause でも再開させない）
+PAUSABLE_STATES = frozenset({
+    MissionState.FOLLOWING, MissionState.PLANNING, MissionState.PAUSED, MissionState.ALIGNING, MissionState.WAITING})
+
+
+class PauseDecision(Enum):
+    PAUSE = "pause"  # 一時停止の要求を立てる
+    CANCEL_MANUAL_RESUME = "cancel_manual_resume"  # MANUAL で、まだ抜けていない resume_manual の要求を取り消す
+    REFUSE = "refuse"
+
+
+def decide_pause(state: MissionState, is_manual_resume_requested: bool) -> PauseDecision:
+    """pause サービスへの答え。
+
+    MANUAL では止まっていて経路も出していないので断る。ただし resume_manual を受け付けてまだ抜けていない
+    （次の tick を待っている）ときは、その要求を取り消す。断ると、そのあと抜けて走り出してしまう（Y が効かない）。
+    """
+    if state in PAUSABLE_STATES:
+        return PauseDecision.PAUSE
+    if state is MissionState.MANUAL and is_manual_resume_requested:
+        return PauseDecision.CANCEL_MANUAL_RESUME
+    return PauseDecision.REFUSE
+
+
 def find_manual_resume_refusal(
     state: MissionState,
     localization_state: int,

@@ -199,6 +199,28 @@ def test_pause_is_refused_in_manual_with_a_reason(manual_rig):
     assert wait_long(lambda: mission._state.value == "FOLLOWING")
 
 
+def test_pause_right_after_an_accepted_resume_manual_cancels_it_and_keeps_the_robot_stopped(manual_rig):
+    """X を受け付けてから次の tick までに届いた Y（pause）を断らない。抜ける要求を取り消して、手動区間のまま止まる。
+
+    handler を直接続けて呼ぶ（サービスの往復は tick より遅いことがある）。tick が間に入ったときは、
+    抜けた直後の pause として PAUSED になる。どちらでも経路を出さずに止まっている。
+    """
+    mission, harness = manual_rig
+    start_and_enter_manual(mission, harness, manual_goal())
+    resume_response = mission._on_resume_manual(Trigger.Request(), Trigger.Response())
+    pause_response = mission._on_pause(Trigger.Request(), Trigger.Response())
+    assert resume_response.success
+    assert pause_response.success
+    time.sleep(0.5)  # 走り出すなら計画が済んで経路が出ている時間
+    assert mission._state.value in ("MANUAL", "PAUSED")
+    assert harness.received_paths[-1].path.poses == []
+    if mission._state.value == "MANUAL":
+        assert "取り消" in pause_response.message
+        assert len(harness.planner_requests) == 1
+        assert resume_manual(harness).success  # 取り消したあとも、もう一度 X で抜けられる
+        assert wait_long(lambda: mission._state.value == "FOLLOWING")
+
+
 def test_cancel_in_manual_stops_and_is_canceled(manual_rig):
     mission, harness = manual_rig
     goal_handle = start_and_enter_manual(mission, harness, manual_goal())

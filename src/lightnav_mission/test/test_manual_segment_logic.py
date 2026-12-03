@@ -11,6 +11,8 @@ from lightnav_mission.mission_logic import (
     LOCALIZATION_STATES_REFUSING_MANUAL_RESUME,
     MissionEvent,
     MissionState,
+    PauseDecision,
+    decide_pause,
     find_goal_problem,
     find_manual_resume_refusal,
     is_stopping_arrival,
@@ -79,6 +81,32 @@ def test_cancel_and_abort_end_manual(event):
 def test_manual_ignores_other_events(event):
     """MANUAL の pause は遷移しない（サービスが理由つきで断る）。resume は resume_manual と同じ道を通る。"""
     assert next_state(MissionState.MANUAL, event) is MissionState.MANUAL
+
+
+@pytest.mark.parametrize("state", [
+    MissionState.FOLLOWING, MissionState.PLANNING, MissionState.PAUSED, MissionState.ALIGNING, MissionState.WAITING])
+@pytest.mark.parametrize("is_manual_resume_requested", [False, True])
+def test_pause_is_accepted_while_a_goal_drives_or_waits(state, is_manual_resume_requested):
+    assert decide_pause(state, is_manual_resume_requested) is PauseDecision.PAUSE
+
+
+def test_pause_in_manual_cancels_an_accepted_resume_manual_that_is_not_yet_done():
+    """X を受け付けてから次の tick までの Y: 抜ける要求を取り消す（断ると、そのあと走り出す）。"""
+    assert decide_pause(MissionState.MANUAL, True) is PauseDecision.CANCEL_MANUAL_RESUME
+
+
+def test_pause_in_manual_without_a_request_is_refused():
+    assert decide_pause(MissionState.MANUAL, False) is PauseDecision.REFUSE
+
+
+@pytest.mark.parametrize("is_manual_resume_requested", [False, True])
+def test_pause_without_a_goal_is_refused(is_manual_resume_requested):
+    assert decide_pause(MissionState.IDLE, is_manual_resume_requested) is PauseDecision.REFUSE
+
+
+def test_every_state_has_a_pause_decision():
+    for state in MissionState:
+        assert isinstance(decide_pause(state, False), PauseDecision)
 
 
 def test_manual_resumed_does_nothing_outside_manual():
