@@ -31,6 +31,13 @@ DEADMAN_BUTTON = 0
 BUTTON_COUNT = 11
 JOY_PERIOD_S = 0.05  # joy_node の autorepeat 20 Hz
 
+# CI と共有のビルド機は executor が遅れることがある（既存の試験の 5 s で間欠的に落ちるのを確かめた）。この試験の待ちは長めにする。
+SLOW_EXECUTOR_TIMEOUT_S = 10.0
+
+
+def wait_long(predicate):
+    return wait_until(predicate, SLOW_EXECUTOR_TIMEOUT_S)
+
 
 class FakeMission(Node):
     """/joy を出し、mission の pause・resume_manual の代わりに応答して、呼ばれた回数を数える。"""
@@ -121,7 +128,7 @@ def buttons_rig(ros_context):
     fake_mission = FakeMission()
     buttons_node = make_buttons_node(response_timeout_s=0.5)
     with spinning(buttons_node, fake_mission):
-        assert wait_until(lambda: all(
+        assert wait_long(lambda: all(
             mission_button.client.service_is_ready() for mission_button in buttons_node._buttons.values()))
         publish_buttons(fake_mission)  # 最初の 1 通（基準）
         time.sleep(0.2)
@@ -131,7 +138,7 @@ def buttons_rig(ros_context):
 def test_y_calls_pause_once_and_reports_that_mission_accepted(buttons_rig):
     _buttons_node, fake_mission = buttons_rig
     press(fake_mission, PAUSE_BUTTON)
-    assert wait_until(lambda: fake_mission.has_event("accepted"))
+    assert wait_long(lambda: fake_mission.has_event("accepted"))
     assert fake_mission.calls == {"pause": 1, "resume_manual": 0}
     assert "pause" in fake_mission.last_value("last_button")
     assert fake_mission.diagnostics[-1].level == DiagnosticStatus.OK
@@ -140,7 +147,7 @@ def test_y_calls_pause_once_and_reports_that_mission_accepted(buttons_rig):
 def test_x_calls_resume_manual_once(buttons_rig):
     _buttons_node, fake_mission = buttons_rig
     press(fake_mission, RESUME_MANUAL_BUTTON)
-    assert wait_until(lambda: fake_mission.has_event("accepted"))
+    assert wait_long(lambda: fake_mission.has_event("accepted"))
     assert fake_mission.calls == {"pause": 0, "resume_manual": 1}
 
 
@@ -154,16 +161,16 @@ def test_a_held_button_with_autorepeat_calls_only_once(buttons_rig):
 def test_a_second_press_calls_again(buttons_rig):
     _buttons_node, fake_mission = buttons_rig
     press(fake_mission, RESUME_MANUAL_BUTTON)
-    assert wait_until(lambda: fake_mission.calls["resume_manual"] == 1)
+    assert wait_long(lambda: fake_mission.calls["resume_manual"] == 1)
     time.sleep(0.2)
     press(fake_mission, RESUME_MANUAL_BUTTON)
-    assert wait_until(lambda: fake_mission.calls["resume_manual"] == 2)
+    assert wait_long(lambda: fake_mission.calls["resume_manual"] == 2)
 
 
 def test_both_pressed_together_calls_nothing(buttons_rig):
     _buttons_node, fake_mission = buttons_rig
     press(fake_mission, PAUSE_BUTTON, RESUME_MANUAL_BUTTON)
-    assert wait_until(lambda: fake_mission.has_event("ignored"))
+    assert wait_long(lambda: fake_mission.has_event("ignored"))
     time.sleep(0.3)
     assert fake_mission.calls == {"pause": 0, "resume_manual": 0}
     assert fake_mission.diagnostics[-1].level == DiagnosticStatus.WARN
@@ -174,7 +181,7 @@ def test_y_works_while_the_deadman_is_held(buttons_rig):
     publish_buttons(fake_mission, {DEADMAN_BUTTON})
     time.sleep(0.1)
     publish_buttons(fake_mission, {DEADMAN_BUTTON, PAUSE_BUTTON})
-    assert wait_until(lambda: fake_mission.calls["pause"] == 1)
+    assert wait_long(lambda: fake_mission.calls["pause"] == 1)
 
 
 def test_other_buttons_call_nothing(buttons_rig):
@@ -189,7 +196,7 @@ def test_a_refusal_is_reported_with_the_reason_of_mission(buttons_rig):
     _buttons_node, fake_mission = buttons_rig
     fake_mission.responses["resume_manual"] = (False, "手動区間（MANUAL）ではない（今は FOLLOWING）")
     press(fake_mission, RESUME_MANUAL_BUTTON)
-    assert wait_until(lambda: fake_mission.has_event("refused"))
+    assert wait_long(lambda: fake_mission.has_event("refused"))
     assert "今は FOLLOWING" in fake_mission.last_value("last_event_detail")
     assert fake_mission.diagnostics[-1].level == DiagnosticStatus.WARN
     assert "今は FOLLOWING" in fake_mission.diagnostics[-1].message
@@ -199,7 +206,7 @@ def test_no_response_within_the_timeout_is_reported_and_a_late_reply_is_ignored(
     _buttons_node, fake_mission = buttons_rig
     fake_mission.response_delay_s = 1.5  # response_timeout_s（0.5 s）より長い
     press(fake_mission, PAUSE_BUTTON)
-    assert wait_until(lambda: fake_mission.has_event("timed_out"))
+    assert wait_long(lambda: fake_mission.has_event("timed_out"))
     time.sleep(1.5)  # 遅れて来た応答で accepted に戻さない
     assert fake_mission.has_event("timed_out")
 
@@ -209,7 +216,7 @@ def test_a_press_while_the_previous_call_is_pending_does_not_call_again(buttons_
     fake_mission.response_delay_s = 0.4
     press(fake_mission, PAUSE_BUTTON)
     press(fake_mission, PAUSE_BUTTON)
-    assert wait_until(lambda: fake_mission.has_event("accepted"))
+    assert wait_long(lambda: fake_mission.has_event("accepted"))
     time.sleep(0.3)
     assert fake_mission.calls["pause"] == 1
 
@@ -218,7 +225,7 @@ def test_the_first_message_is_only_a_baseline(ros_context):
     fake_mission = FakeMission()
     buttons_node = make_buttons_node()
     with spinning(buttons_node, fake_mission):
-        assert wait_until(lambda: all(
+        assert wait_long(lambda: all(
             mission_button.client.service_is_ready() for mission_button in buttons_node._buttons.values()))
         publish_buttons(fake_mission, {PAUSE_BUTTON})  # 押したまま起動した
         time.sleep(0.3)
@@ -228,7 +235,7 @@ def test_the_first_message_is_only_a_baseline(ros_context):
         publish_buttons(fake_mission)
         time.sleep(0.1)
         publish_buttons(fake_mission, {PAUSE_BUTTON})  # 離して押し直せば効く
-        assert wait_until(lambda: fake_mission.calls["pause"] == 1)
+        assert wait_long(lambda: fake_mission.calls["pause"] == 1)
 
 
 def test_an_unavailable_service_is_reported_and_not_called(ros_context):
@@ -238,7 +245,7 @@ def test_an_unavailable_service_is_reported_and_not_called(ros_context):
         publish_buttons(fake_mission)
         time.sleep(0.2)
         press(fake_mission, RESUME_MANUAL_BUTTON)
-        assert wait_until(lambda: fake_mission.has_event("unavailable"))
+        assert wait_long(lambda: fake_mission.has_event("unavailable"))
         assert "/lightnav/mission/resume_manual" in fake_mission.last_value("last_event_detail")
         assert fake_mission.diagnostics[-1].level == DiagnosticStatus.WARN
 
@@ -306,10 +313,10 @@ def mission_with_buttons(rig):
     mission, harness = rig
     harness.joy_publisher = harness.create_publisher(Joy, "/joy", 10)
     harness.localization_publisher.publish(LocalizationStatus(state=LocalizationStatus.TRACKING))
-    assert wait_until(lambda: mission._localization_state == LocalizationStatus.TRACKING)
+    assert wait_long(lambda: mission._localization_state == LocalizationStatus.TRACKING)
     buttons_node = make_buttons_node()
     with spinning(buttons_node):
-        assert wait_until(lambda: all(
+        assert wait_long(lambda: all(
             mission_button.client.service_is_ready() for mission_button in buttons_node._buttons.values()))
         publish_buttons(harness)
         time.sleep(0.2)
@@ -319,10 +326,10 @@ def mission_with_buttons(rig):
 def test_with_the_real_mission_y_and_x_are_refused_with_reasons_when_idle(mission_with_buttons):
     mission, harness, buttons_node = mission_with_buttons
     press(harness, PAUSE_BUTTON)
-    assert wait_until(lambda: buttons_node._last_event == "refused")
+    assert wait_long(lambda: buttons_node._last_event == "refused")
     assert "実行中の goal が無い" in buttons_node._last_event_detail
     press(harness, RESUME_MANUAL_BUTTON)
-    assert wait_until(lambda: "MANUAL" in buttons_node._last_event_detail)
+    assert wait_long(lambda: "MANUAL" in buttons_node._last_event_detail)
     assert buttons_node._last_event == "refused"
     assert mission._state.value == "IDLE"
 
@@ -330,15 +337,15 @@ def test_with_the_real_mission_y_and_x_are_refused_with_reasons_when_idle(missio
 def test_with_the_real_mission_x_leaves_manual_and_y_pauses(mission_with_buttons):
     mission, harness, _buttons_node = mission_with_buttons
     harness.send_waypoint_goal([waypoint(WAYPOINT_X, arrival_action=Waypoint.ARRIVAL_MANUAL), waypoint(20.0)])
-    assert wait_until(lambda: harness.non_empty_paths())
+    assert wait_long(lambda: harness.non_empty_paths())
     arrive_at(harness, WAYPOINT_X)
-    assert wait_until(lambda: mission._state.value == "MANUAL")
+    assert wait_long(lambda: mission._state.value == "MANUAL")
     press(harness, RESUME_MANUAL_BUTTON)
-    assert wait_until(lambda: mission._state.value == "FOLLOWING")
+    assert wait_long(lambda: mission._state.value == "FOLLOWING")
     assert len(harness.planner_requests) == 2
     press(harness, PAUSE_BUTTON)
-    assert wait_until(lambda: mission._state.value == "PAUSED")
-    assert wait_until(lambda: harness.received_paths[-1].path.poses == [])
+    assert wait_long(lambda: mission._state.value == "PAUSED")
+    assert wait_long(lambda: harness.received_paths[-1].path.poses == [])
     press(harness, RESUME_MANUAL_BUTTON)  # X は PAUSED からは再開しない（ビューアの resume で再開する）
     time.sleep(0.4)
     assert mission._state.value == "PAUSED"
