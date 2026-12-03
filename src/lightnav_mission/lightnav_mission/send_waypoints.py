@@ -11,6 +11,7 @@ from rclpy.action import ActionClient
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.signals import SignalHandlerOptions
 
+from lightnav_mission.mission_logic import find_goal_problem
 from lightnav_mission.waypoint_files import WaypointFileError, load_waypoints_file
 from lightnav_msgs.action import FollowWaypoints
 from lightnav_msgs.msg import Waypoint
@@ -99,6 +100,11 @@ def _run(argv, interrupted) -> int:
     if not 0 <= arguments.start_index < len(records):
         print("start-index が範囲外", file=sys.stderr)
         return EXIT_FAILED
+    # mission が送信時に拒否するのと同じ検査を、繋ぐ前に行って理由を出す（mission の reject は理由を返せない）
+    problem = find_goal_problem(records, arguments.start_index)
+    if problem:
+        print(f"goal を送らない: {problem}", file=sys.stderr)
+        return EXIT_FAILED
 
     # 既定のシグナルハンドラは SIGINT で context を shutdown し、cancel が送れなくなる
     context = rclpy.Context()
@@ -119,7 +125,11 @@ def _run(argv, interrupted) -> int:
             executor.spin_once(timeout_sec=min(SPIN_SLICE_S, remaining_s))
         goal = FollowWaypoints.Goal()
         goal.waypoints = [
-            Waypoint(x=record.x, y=record.y, arrival_radius_m=record.arrival_radius_m)
+            Waypoint(
+                x=record.x, y=record.y, arrival_radius_m=record.arrival_radius_m,
+                profile=record.profile, arrival_action=record.arrival_action,
+                wait_s=record.wait_s, align_heading=record.align_heading,
+                heading_rad=record.heading_rad)
             for record in records
         ]
         goal.start_index = arguments.start_index

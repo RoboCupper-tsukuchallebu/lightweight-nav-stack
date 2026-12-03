@@ -4,7 +4,8 @@ import math
 import random
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from enum import Enum
 
 import rclpy
 from geometry_msgs.msg import PoseStamped
@@ -19,12 +20,19 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_srvs.srv import Trigger
 
 from lightnav_mission.mission_logic import (
+    ARRIVAL_PAUSE,
+    ARRIVAL_WAIT,
     MissionEvent,
     MissionState,
     NoMotionTracker,
     advance_waypoint_index,
+    effective_arrival_action,
     effective_arrival_radius_m,
+    find_goal_problem,
+    has_elapsed,
+    is_stopping_arrival,
     next_state,
+    segment_end_index,
     should_replan_on_large_correction,
     update_no_motion,
     validate_plan_response,
@@ -59,15 +67,27 @@ POSITIVE_PARAMETERS = (
 )
 
 
-def is_goal_valid(goal: FollowWaypoints.Goal) -> bool:
-    waypoint_count = len(goal.waypoints)
-    if waypoint_count == 0 or goal.start_index >= waypoint_count:
-        return False
-    return all(
-        math.isfinite(waypoint.x) and math.isfinite(waypoint.y)
-        and math.isfinite(waypoint.arrival_radius_m) and waypoint.arrival_radius_m >= 0.0
-        for waypoint in goal.waypoints
-    )
+class ArrivalOutcome(Enum):
+    RUNNING = "running"  # まだ待機中
+    COMPLETED = "completed"  # 到着時の行動が済んだ（次の区間の計画、または最後の点なら完了へ）
+    PAUSED = "paused"  # PAUSE の行動で PAUSED に入った
+
+
+@dataclass(frozen=True)
+class ArrivalProgress:
+    """到着した点で止まって、待機・一時停止をしている間の進み具合（不変。tick が新しい値を返す）。"""
+
+    waypoint_index: int  # 着いた点の番号（feedback の current_waypoint_index に出す）
+    action: int  # 最後の PASS を STOP に読み替えたあとの arrival_action
+    wait_s: float  # 待つ秒数（pause から戻ったときは残りの秒数）
+    phase_started_s: float  # 待機を始めた時刻
+
+    def remaining_wait(self, now_s: float) -> "ArrivalProgress | None":
+        """pause で待機を止めるときの、残りの待機。待つものが無ければ None。"""
+        if self.action != ARRIVAL_WAIT or self.wait_s <= 0.0:
+            return None
+        return replace(self, wait_s=max(0.0, self.wait_s - (now_s - self.phase_started_s)))
+
 
 
 class MissionNode(LifecycleNode):
@@ -250,7 +270,8 @@ class MissionNode(LifecycleNode):
     def _on_pause(self, request, response):
         # PAUSED 中の再送や resume 直後の pause でも要求を立てる（再開させない）
         response.success = self._state in (
-            MissionState.FOLLOWING, MissionState.PLANNING, MissionState.PAUSED)
+            MissionState.FOLLOWING, MissionState.PLANNING, MissionState.PAUSED,
+            MissionState.WAITING)
         if response.success:
             self._is_pause_requested = True
         response.message = "" if response.success else "実行中の goal が無い"
@@ -265,10 +286,14 @@ class MissionNode(LifecycleNode):
         return response
 
     def _on_goal(self, goal: FollowWaypoints.Goal) -> GoalResponse:
-        is_accepted = self._is_active() and is_goal_valid(goal)
-        if not is_accepted:
-            self.get_logger().warn("goal を reject（非 active または不正な goal）")
-        return GoalResponse.ACCEPT if is_accepted else GoalResponse.REJECT
+        if not self._is_active():
+            self.get_logger().warn("goal を reject（非 active）")
+            return GoalResponse.REJECT
+        problem = find_goal_problem(goal.waypoints, goal.start_index)
+        if problem:
+            self.get_logger().warn(f"goal を reject（不正または未対応）: {problem}")
+            return GoalResponse.REJECT
+        return GoalResponse.ACCEPT
 
     def _is_active(self) -> bool:
         return self._path_publisher.is_activated
@@ -354,7 +379,7 @@ class MissionNode(LifecycleNode):
     def _begin_plan(self, waypoints, index, parameters) -> "PendingPlan":
         """計画要求を作る。応答待ちは tick ごとに _poll_plan で行い、スレッドをブロックしない。"""
         return PendingPlan(
-            waypoints=waypoints, index=index,
+            waypoints=waypoints, index=index, segment_end=segment_end_index(waypoints, index),
             deadline_s=self._now_s() + parameters["plan_timeout_s"],
             timeout_s=parameters["plan_timeout_s"])
 
@@ -372,7 +397,7 @@ class MissionNode(LifecycleNode):
             request = PlanPath.Request()
             request.frame_id = GLOBAL_FRAME_ID
             request.start = self._latest_pose
-            request.waypoints = list(pending.waypoints[pending.index:])
+            request.waypoints = list(pending.waypoints[pending.index:pending.segment_end + 1])
             pending.future = self._plan_client.call_async(request)
         if not pending.future.done():
             if self._now_s() > pending.deadline_s:
@@ -385,10 +410,47 @@ class MissionNode(LifecycleNode):
             return "failed", f"PlanPath 失敗: {reason}", None, None
         problem = validate_plan_response(
             len(response.path.poses), response.waypoint_indices,
-            len(pending.waypoints) - pending.index)
+            pending.segment_end + 1 - pending.index)
         if problem:
             return "failed", f"PlanPath 応答が不正: {problem}", None, None
         return "done", "", response.path, list(response.waypoint_indices)
+
+    def _start_arrival(self, generation, target, waypoint_index, is_final) -> ArrivalProgress:
+        """点に着いたので止める。行動（待機・一時停止）は次の tick から _tick_arrival が進める。"""
+        self._publish_if_current(generation)  # 停止
+        return ArrivalProgress(
+            waypoint_index=waypoint_index,
+            action=effective_arrival_action(target.arrival_action, is_final),
+            wait_s=float(target.wait_s),
+            phase_started_s=self._now_s(),
+        )
+
+    def _pause_at_arrival(self, generation) -> None:
+        """PAUSE の行動。既存の pause と同じ PAUSED に入り、resume で次の点へ進む。"""
+        self._is_pause_requested = True
+        if self._publish_if_current(generation):
+            self._transition_if_current(generation, MissionEvent.PAUSE)
+
+    def _tick_arrival(self, generation, progress: ArrivalProgress):
+        """到着した点の行動を 1 tick 進める。戻り値: (新しい進み具合, ArrivalOutcome)。"""
+        now_s = self._now_s()
+        if progress.action == ARRIVAL_PAUSE:
+            self._pause_at_arrival(generation)
+            return progress, ArrivalOutcome.PAUSED
+        if progress.action == ARRIVAL_WAIT and progress.wait_s > 0.0:
+            if self._state is not MissionState.WAITING:
+                self._transition_if_current(generation, MissionEvent.WAIT_STARTED)
+                progress = replace(progress, phase_started_s=now_s)
+            if has_elapsed(progress.phase_started_s, now_s, progress.wait_s):
+                return progress, ArrivalOutcome.COMPLETED
+            return progress, ArrivalOutcome.RUNNING
+        return progress, ArrivalOutcome.COMPLETED
+
+    def _distance_to_waypoint_m(self, target, parameters) -> float:
+        if not self._is_pose_fresh(parameters):
+            return 0.0
+        position = self._latest_pose.pose.position
+        return math.hypot(position.x - target.x, position.y - target.y)
 
     def _execute(self, goal_handle):
         generation = self._bump_generation()
@@ -413,7 +475,9 @@ class MissionNode(LifecycleNode):
         if is_superseded:
             return self._finish(goal_handle, generation, False, "開始前に打ち切られた", index)
         pending = self._begin_plan(waypoints, index, parameters)
-        path_indices, plan_offset = None, index
+        path_indices, plan_offset, segment_end = None, index, index
+        arrival: ArrivalProgress | None = None
+        suspended_wait: ArrivalProgress | None = None  # pause で止めた待機の残り（resume で続ける）
         tracker = NoMotionTracker()
         plan_sent_s, has_resent = self._now_s(), False
         period_s = 1.0 / parameters["tick_hz"]
@@ -428,17 +492,45 @@ class MissionNode(LifecycleNode):
 
             if self._state is MissionState.PAUSED:
                 if not self._is_pause_requested:
-                    self._transition_if_current(generation, MissionEvent.RESUME)
                     self._is_large_correction_pending = False
-                    pending = self._begin_plan(waypoints, index, parameters)
-                goal_handle.publish_feedback(self._build_feedback(index, 0.0, False))
+                    if suspended_wait is not None:  # 待機中の pause からの resume: 残りを待つ（飛ばさない）
+                        arrival = replace(suspended_wait, phase_started_s=self._now_s())
+                        suspended_wait = None
+                        self._transition_if_current(generation, MissionEvent.WAIT_RESUMED)
+                    else:
+                        self._transition_if_current(generation, MissionEvent.RESUME)
+                        if index >= len(waypoints):  # 最後の点の PAUSE からの resume: 計画し直さず完了
+                            return self._finish(goal_handle, generation, True, "全点到達", index)
+                        pending = self._begin_plan(waypoints, index, parameters)
                 if self._state is MissionState.PAUSED:
+                    goal_handle.publish_feedback(self._build_feedback(index, 0.0, False))
                     continue
             elif self._is_pause_requested:
                 pending = None  # 計画待ちも破棄して停止する
+                if arrival is not None:  # 待機は止めて残りを取っておく（resume で続ける）
+                    suspended_wait = arrival.remaining_wait(self._now_s())
+                    arrival = None
                 if self._publish_if_current(generation):
                     self._transition_if_current(generation, MissionEvent.PAUSE)
                 continue
+            if arrival is not None:
+                arrival, outcome = self._tick_arrival(generation, arrival)
+                if outcome is ArrivalOutcome.PAUSED:
+                    arrival = None
+                    continue
+                if outcome is ArrivalOutcome.RUNNING:
+                    goal_handle.publish_feedback(self._build_feedback(
+                        arrival.waypoint_index,
+                        self._distance_to_waypoint_m(waypoints[arrival.waypoint_index], parameters),
+                        False))
+                    continue
+                arrival = None  # COMPLETED
+                if index >= len(waypoints):
+                    self._transition_if_current(generation, MissionEvent.FINAL_REACHED)
+                    return self._finish(goal_handle, generation, True, "全点到達", index)
+                self._transition_if_current(generation, MissionEvent.ARRIVAL_COMPLETED)
+                self._is_large_correction_pending = False
+                pending = self._begin_plan(waypoints, index, parameters)
             if (
                 pending is None
                 and should_replan_on_large_correction(
@@ -461,7 +553,7 @@ class MissionNode(LifecycleNode):
                 if not self._publish_if_current(generation, path, indices):
                     continue  # 次の tick で打ち切りを検出する
                 self._transition_if_current(generation, MissionEvent.PLAN_SUCCEEDED)
-                path_indices, plan_offset = indices, pending.index
+                path_indices, plan_offset, segment_end = indices, pending.index, pending.segment_end
                 plan_sent_s, has_resent = self._now_s(), False
                 pending = None
             if path_indices is None:
@@ -487,17 +579,29 @@ class MissionNode(LifecycleNode):
             target = waypoints[index]
             distance_m = math.hypot(
                 pose.pose.position.x - target.x, pose.pose.position.y - target.y)
+            # 区間の最後の点は経路の終わりなので、最後の点と同じ扱い（最後の到達半径、距離条件だけ）にする
             radius_m = effective_arrival_radius_m(
-                target.arrival_radius_m, index == len(waypoints) - 1,
+                target.arrival_radius_m, index == segment_end,
                 parameters["default_arrival_radius_m"], parameters["final_arrival_radius_m"])
             new_index = advance_waypoint_index(
-                index, len(waypoints), distance_m, radius_m,
+                index, segment_end + 1, distance_m, radius_m,
                 status.closest_index if status is not None else None,
                 path_indices[index - plan_offset], parameters["pass_index_margin"])
-            if new_index == len(waypoints):
-                self._transition_if_current(generation, MissionEvent.FINAL_REACHED)
-                return self._finish(goal_handle, generation, True, "全点到達", new_index)
-            index = new_index
+            if new_index > index:
+                arrived = waypoints[index]
+                is_final = new_index == len(waypoints)
+                if not is_stopping_arrival(arrived.arrival_action, arrived.align_heading, is_final):
+                    index = new_index  # 中間点の PASS: 止まらず、減速もしないで次の区間へ
+                elif is_final and effective_arrival_action(
+                        arrived.arrival_action, is_final) not in (ARRIVAL_WAIT, ARRIVAL_PAUSE):
+                    # 最後の点の STOP（PASS の読み替えを含む）: 経路の終わりで止まって完了
+                    self._transition_if_current(generation, MissionEvent.FINAL_REACHED)
+                    return self._finish(goal_handle, generation, True, "全点到達", new_index)
+                else:
+                    arrival = self._start_arrival(generation, arrived, index, is_final)
+                    index = new_index
+                    goal_handle.publish_feedback(self._build_feedback(arrival.waypoint_index, distance_m, False))
+                    continue
 
             tracker, is_not_moving = update_no_motion(
                 tracker, self._now_s(), pose.pose.position.x, pose.pose.position.y,
@@ -516,6 +620,7 @@ class PendingPlan:
 
     waypoints: list
     index: int
+    segment_end: int  # 計画する区間の最後の点（最初の止まる点。無ければ最後の点）
     deadline_s: float
     timeout_s: float
     future: object = None
