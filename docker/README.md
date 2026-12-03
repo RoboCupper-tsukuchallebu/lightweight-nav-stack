@@ -99,13 +99,17 @@ or address into the repository). `LIGHTNAV_ROBOT_HOST` is always required.
 | Place | How | Transfer |
 |---|---|---|
 | Build machine (the normal way) | `LIGHTNAV_BUILD_HOST=<ssh destination>` (`LIGHTNAV_BUILD_ON=host` is the default when it is set) | `docker save \| docker load` through this machine |
-| The robot PC itself | `LIGHTNAV_BUILD_ON=robot` (or `LIGHTNAV_BUILD_HOST` equal to `LIGHTNAV_ROBOT_HOST`) | none: cloned, checked out and built on the robot |
-| This machine | `LIGHTNAV_BUILD_ON=local` | `docker save \| docker load` from this machine |
+| The robot PC itself | `LIGHTNAV_BUILD_ON=robot` | none: cloned, checked out and built on the robot |
+| This machine (an x86_64 Linux machine, **not a Mac**) | `LIGHTNAV_BUILD_ON=local` | `docker save \| docker load` from this machine |
 
-Preview a choice without contacting anything: `scripts/deploy.sh --dry-run [git-ref]`.
+Preview a choice: `LIGHTNAV_ROBOT_HOST=<ssh destination> LIGHTNAV_BUILD_ON=robot scripts/deploy.sh --dry-run [git-ref]` (or with
+`LIGHTNAV_BUILD_HOST=...` instead of `LIGHTNAV_BUILD_ON`). The same variables as a real run are required. A dry run uses no
+ssh and no docker, but it still runs `git fetch origin` (to show the commit a real run would deploy) and, like a real run,
+stops when the working tree is not clean.
 
 When the build machine does not answer, the script stops within `LIGHTNAV_SSH_CONNECT_TIMEOUT` seconds (default 10) and lists
-the other places. It does **not** switch by itself: building on the robot is heavy, so a person chooses it.
+the other places. It does **not** switch by itself: building on the robot is heavy, so a person chooses it. For the same
+reason `LIGHTNAV_BUILD_HOST` equal to `LIGHTNAV_ROBOT_HOST` is refused (exit 2); say `LIGHTNAV_BUILD_ON=robot`.
 
 ### A build machine behind a jump host
 
@@ -155,9 +159,16 @@ LIGHTNAV_ROBOT_HOST=<ssh destination> LIGHTNAV_BUILD_ON=robot scripts/deploy.sh 
   The script refuses to build while a `lightnav` Compose container is running on the robot; stop it first (CLAUDE.md,
   "Docker"). Other containers (drivers) keep running and compete with the build: the safest time is with the motors off
   and the vehicle not in use.
-- Parallelism: `LIGHTNAV_BUILD_MAKEFLAGS` (default `-j2` for a build on the robot; `-j2` is the value that passed on
-  2026-12-02) is passed to the Dockerfile as `--build-arg MAKEFLAGS=...`. If the build is killed for memory, lower it to
-  `-j1`. Set it to an empty string to use all cores.
+- Parallelism has two limits, and the compile jobs at once are at most their product:
+  - `LIGHTNAV_BUILD_PARALLEL_WORKERS`: how many packages colcon builds at the same time (`--build-arg
+    COLCON_PARALLEL_WORKERS=...`, which becomes `colcon build --parallel-workers`). Default `1` for a build on the robot
+    (provisional, chosen for memory); colcon's own default is the number of CPUs.
+  - `LIGHTNAV_BUILD_MAKEFLAGS`: the make jobs of one package (`--build-arg MAKEFLAGS=...`). Default `-j2` for a build on
+    the robot (`-j2` passed on 2026-12-02).
+  - `MAKEFLAGS` alone does not bound the total: each package colcon builds at the same time runs its own make, so with the
+    colcon default the total is (packages at once) x 2, and there are five ament_cmake packages. If the build is killed for
+    memory, keep `LIGHTNAV_BUILD_PARALLEL_WORKERS=1` and lower `LIGHTNAV_BUILD_MAKEFLAGS` to `-j1`. Set either to an empty
+    string to drop that limit.
 - The robot needs network access to GitHub (the script clones the repository there) and to the Docker Hub (the ROS base
   image), and at least 10 GiB free in its Docker storage (the check is stricter than the 3 GiB of the other places).
 - Time: not measured on the robot. It is longer than on the build machine; expect to wait. The first build also pulls the
@@ -166,14 +177,15 @@ LIGHTNAV_ROBOT_HOST=<ssh destination> LIGHTNAV_BUILD_ON=robot scripts/deploy.sh 
 
 ### Building on this machine
 
-`LIGHTNAV_BUILD_ON=local` builds from the exported commit, not the working tree. On a machine that is not x86_64 (an Apple
-silicon Mac) it uses `docker buildx build --platform linux/amd64`, which is emulated and slow; the script stops with a
-reason when `docker buildx inspect` shows no `linux/amd64` platform.
+`LIGHTNAV_BUILD_ON=local` builds from the exported commit, not the working tree. It is refused on a Mac (`uname -s` is
+`Darwin`, Intel or Apple silicon): CLAUDE.md says no `docker build` on the Mac. Use it when deploy.sh runs on an x86_64 Linux
+machine. On a Linux machine that is not x86_64 it uses `docker buildx build --platform linux/amd64`, which is emulated and slow;
+the script stops with a reason when `docker buildx inspect` shows no `linux/amd64` platform.
 
 ### Test of the script
 
 `scripts/test_deploy.sh` runs `deploy.sh` with fake `ssh`, `docker` and `uname` commands (no machine is contacted, nothing
-is built). Run `shellcheck scripts/deploy.sh scripts/test_deploy.sh` too.
+is built; `git fetch` goes to a local bare repository). Run `shellcheck scripts/deploy.sh scripts/test_deploy.sh` too.
 
 ## Registering waypoints with the pad (`gamepad-waypoints`, Issue #109)
 

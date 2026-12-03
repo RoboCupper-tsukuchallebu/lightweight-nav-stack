@@ -6,16 +6,21 @@
 # Where the image is built (LIGHTNAV_BUILD_ON; default "host" when LIGHTNAV_BUILD_HOST is set, otherwise it must be given):
 #   host   the build machine LIGHTNAV_BUILD_HOST; the image goes build machine -> this machine -> robot (the build machine
 #          cannot reach the robot directly). The normal way.
-#   robot  the robot PC itself (also chosen when LIGHTNAV_BUILD_HOST equals LIGHTNAV_ROBOT_HOST): cloned, checked out and
-#          built on the robot, no image transfer. HEAVY: do not drive while it runs, see docker/README.md.
-#   local  this machine; linux/amd64 through `docker buildx` when this machine is not x86_64 (slow when emulated).
-# The build machine is never replaced automatically: when it is unreachable the script stops and lists the other choices.
+#   robot  the robot PC itself: cloned, checked out and built on the robot, no image transfer. HEAVY: do not drive while it
+#          runs, see docker/README.md.
+#   local  this machine, which must not be a Mac (CLAUDE.md: no docker build on the Mac; refused); linux/amd64 through
+#          `docker buildx` when this machine is not x86_64 (slow when emulated).
+# The place is never chosen automatically: when the build machine is unreachable the script stops and lists the other choices,
+# and LIGHTNAV_BUILD_HOST equal to LIGHTNAV_ROBOT_HOST is refused (say LIGHTNAV_BUILD_ON=robot instead).
 #
 # git-ref defaults to origin/develop and must be pushed. The destinations are only read from the environment:
 # no host name or address belongs in this repository. This script never starts a container on the robot.
-# Other variables: LIGHTNAV_BUILD_MAKEFLAGS (build parallelism, e.g. -j2; default -j2 for a build on the robot and unset
-# otherwise, set it to an empty string to disable), LIGHTNAV_SSH_CONNECT_TIMEOUT (seconds, default 10),
-# LIGHTNAV_DRY_RUN=1 (same as --dry-run: resolve the commit and print the plan; no ssh, no docker).
+# Other variables: LIGHTNAV_BUILD_MAKEFLAGS (make jobs per package, e.g. -j2; default -j2 for a build on the robot and unset
+# otherwise, set it to an empty string to disable), LIGHTNAV_BUILD_PARALLEL_WORKERS (packages colcon builds at the same time;
+# default 1 for a build on the robot and unset otherwise = colcon's default, the number of CPUs; empty disables). The compile
+# jobs at once are at most workers x make jobs. LIGHTNAV_SSH_CONNECT_TIMEOUT (seconds, default 10),
+# LIGHTNAV_DRY_RUN=1 (same as --dry-run: runs `git fetch origin` to resolve the commit a real run would deploy, needs a clean
+# tree, and prints the plan; no ssh, no docker).
 # config/robot.local.yaml on the robot (site tuning written by tsukuchalle_viewer, read after robot.yaml) is neither sent, nor
 # deleted, nor compared: step 5 extracts only files of the repository, and the end of this script only reports how much it holds.
 set -euo pipefail
@@ -27,13 +32,14 @@ MINIMUM_FREE_GIB=3
 MINIMUM_FREE_GIB_FOR_ROBOT_BUILD=10
 EXPECTED_ARCHITECTURE=x86_64
 DEFAULT_MAKE_FLAGS_FOR_ROBOT_BUILD='-j2'
+DEFAULT_PARALLEL_WORKERS_FOR_ROBOT_BUILD=1
 DEFAULT_SSH_CONNECT_TIMEOUT_SECONDS=10
 
 usage() {
   cat >&2 <<EOF_USAGE
 usage: LIGHTNAV_ROBOT_HOST=<ssh destination> [LIGHTNAV_BUILD_HOST=<ssh destination>] [LIGHTNAV_BUILD_ON=host|robot|local] $0 [--dry-run] [git-ref]
   git-ref: a pushed commit (default origin/develop)
-  LIGHTNAV_BUILD_ON: where to build. host (needs LIGHTNAV_BUILD_HOST; the default when it is set), robot, or local
+  LIGHTNAV_BUILD_ON: where to build. host (needs LIGHTNAV_BUILD_HOST; the default when it is set), robot, or local (not on a Mac)
 EOF_USAGE
 }
 
@@ -72,10 +78,20 @@ case "$build_on" in
       exit 2
     fi
     if [ "$LIGHTNAV_BUILD_HOST" = "$LIGHTNAV_ROBOT_HOST" ]; then
-      build_on=robot
+      echo "deploy: LIGHTNAV_BUILD_HOST and LIGHTNAV_ROBOT_HOST are the same (${LIGHTNAV_ROBOT_HOST}). The place is not switched by" >&2
+      echo "deploy: itself: to build on the robot PC, say LIGHTNAV_BUILD_ON=robot (heavy; see docker/README.md)." >&2
+      exit 2
     fi
     ;;
-  robot | local) ;;
+  robot) ;;
+  local)
+    # CLAUDE.md: no docker build on the Mac. The rule is about the OS, so an Intel Mac is refused too.
+    if [ "$(uname -s)" = Darwin ]; then
+      echo "deploy: LIGHTNAV_BUILD_ON=local is not on a Mac (CLAUDE.md: no docker build on the Mac). Use the build machine" >&2
+      echo "deploy: (LIGHTNAV_BUILD_HOST), LIGHTNAV_BUILD_ON=robot, or run deploy.sh on an x86_64 Linux machine with LIGHTNAV_BUILD_ON=local." >&2
+      exit 2
+    fi
+    ;;
   *)
     usage
     echo "deploy: LIGHTNAV_BUILD_ON must be host, robot or local (got '${build_on}')" >&2
@@ -89,12 +105,19 @@ if ! [[ "$ssh_connect_timeout" =~ ^[0-9]+$ ]]; then
   exit 2
 fi
 default_make_flags=''
+default_parallel_workers=''
 if [ "$build_on" = robot ]; then
   default_make_flags="$DEFAULT_MAKE_FLAGS_FOR_ROBOT_BUILD"
+  default_parallel_workers="$DEFAULT_PARALLEL_WORKERS_FOR_ROBOT_BUILD"
 fi
 build_make_flags="${LIGHTNAV_BUILD_MAKEFLAGS-$default_make_flags}"
 if ! [[ "$build_make_flags" =~ ^[-A-Za-z0-9_=]*$ ]]; then
   echo "deploy: LIGHTNAV_BUILD_MAKEFLAGS may only contain letters, digits, '-', '_' and '=' (got '${build_make_flags}')" >&2
+  exit 2
+fi
+build_parallel_workers="${LIGHTNAV_BUILD_PARALLEL_WORKERS-$default_parallel_workers}"
+if ! [[ "$build_parallel_workers" =~ ^([1-9][0-9]*)?$ ]]; then
+  echo "deploy: LIGHTNAV_BUILD_PARALLEL_WORKERS must be a positive number or empty (got '${build_parallel_workers}')" >&2
   exit 2
 fi
 
@@ -130,10 +153,10 @@ describe_site_parameters() {
 echo "deploy: ${git_ref} = ${short_sha}"
 
 if [ "$is_dry_run" = true ]; then
-  echo "deploy: dry run, nothing is contacted. Plan:"
+  echo "deploy: dry run (only \`git fetch origin\` was run; no ssh, no docker). Plan:"
   echo "  image:       ${image_tag} (then latest)"
   echo "  build on:    ${build_on}"
-  echo "  parallelism: MAKEFLAGS='${build_make_flags}'"
+  echo "  parallelism: MAKEFLAGS='${build_make_flags}', colcon parallel workers: ${build_parallel_workers:-colcon default (number of CPUs)}"
   case "$build_on" in
     host) echo "  transfer:    docker save | docker load, build machine -> this machine -> robot" ;;
     robot) echo "  transfer:    none (clone, checkout and build on the robot; do not drive while it runs)" ;;
@@ -162,7 +185,7 @@ deploy: cannot reach the build machine (ssh failed within ConnectTimeout=${ssh_c
 deploy: the script does not switch by itself. Choose one and run it again:
 deploy:   another build machine: set LIGHTNAV_BUILD_HOST to it
 deploy:   the robot PC itself:    LIGHTNAV_BUILD_ON=robot (heavy; stop driving first; see docker/README.md)
-deploy:   this machine:           LIGHTNAV_BUILD_ON=local (linux/amd64 through docker buildx unless this is x86_64)
+deploy:   an x86_64 Linux machine: run deploy.sh there with LIGHTNAV_BUILD_ON=local (not on a Mac: CLAUDE.md)
 deploy:   preview a choice:       add --dry-run
 EOF_UNREACHABLE
 }
@@ -250,7 +273,8 @@ fi
 # 3. Build. On a build machine or on the robot: in the clone that only this script uses (do not use it by hand: it is
 # checked out detached). The parallelism is passed through the environment because an empty ssh argument would vanish.
 build_on_remote_machine() {
-  ssh_build env "LIGHTNAV_BUILD_MAKEFLAGS=${build_make_flags}" bash -s -- "$repository_url" "$commit_sha" "$image_tag" <<'REMOTE_SCRIPT'
+  ssh_build env "LIGHTNAV_BUILD_MAKEFLAGS=${build_make_flags}" "LIGHTNAV_BUILD_PARALLEL_WORKERS=${build_parallel_workers}" \
+    bash -s -- "$repository_url" "$commit_sha" "$image_tag" <<'REMOTE_SCRIPT'
 set -euo pipefail
 repository_url=$1
 commit_sha=$2
@@ -270,6 +294,9 @@ build_arguments=()
 if [ -n "${LIGHTNAV_BUILD_MAKEFLAGS:-}" ]; then
   build_arguments+=(--build-arg "MAKEFLAGS=${LIGHTNAV_BUILD_MAKEFLAGS}")
 fi
+if [ -n "${LIGHTNAV_BUILD_PARALLEL_WORKERS:-}" ]; then
+  build_arguments+=(--build-arg "COLCON_PARALLEL_WORKERS=${LIGHTNAV_BUILD_PARALLEL_WORKERS}")
+fi
 docker build -f docker/Dockerfile ${build_arguments[@]+"${build_arguments[@]}"} -t "$image_tag" .
 REMOTE_SCRIPT
 }
@@ -282,6 +309,9 @@ build_on_this_machine() {
   local build_arguments=()
   if [ -n "$build_make_flags" ]; then
     build_arguments+=(--build-arg "MAKEFLAGS=${build_make_flags}")
+  fi
+  if [ -n "$build_parallel_workers" ]; then
+    build_arguments+=(--build-arg "COLCON_PARALLEL_WORKERS=${build_parallel_workers}")
   fi
   if [ "$local_uses_buildx" = true ]; then
     echo "deploy: building linux/amd64 with docker buildx on a ${local_architecture} machine; emulation can take a long time" >&2

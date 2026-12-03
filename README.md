@@ -16,8 +16,8 @@ pixi run lint
 docker build -f docker/Dockerfile -t lightnav:local .                                  # build（ビルド機で）
 docker build -f docker/Dockerfile --target test -t lightnav:test . && docker run --rm --shm-size=1g lightnav:test   # test
 LIGHTNAV_BUILD_HOST=... LIGHTNAV_ROBOT_HOST=... scripts/deploy.sh [git-ref]          # deploy（ssh の宛先。Mac で）
-LIGHTNAV_BUILD_ON=robot LIGHTNAV_ROBOT_HOST=... scripts/deploy.sh [git-ref]           # ビルド機が使えないとき: ロボット PC でビルド（local も可。注意は docker/README.md）
-scripts/deploy.sh --dry-run [git-ref]                                                  # 動きを確かめる（どこにも接続しない）
+LIGHTNAV_BUILD_ON=robot LIGHTNAV_ROBOT_HOST=... scripts/deploy.sh [git-ref]           # ビルド機が使えないとき: ロボット PC でビルド（注意は docker/README.md）
+LIGHTNAV_BUILD_ON=robot LIGHTNAV_ROBOT_HOST=... scripts/deploy.sh --dry-run [git-ref] # 動きを確かめる（ssh・docker は使わない。git fetch origin はする。作業ツリーはきれいに）
 ```
 
 ライセンス: Apache-2.0
