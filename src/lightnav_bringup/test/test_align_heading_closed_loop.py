@@ -33,7 +33,8 @@ from lightnav_msgs.action import FollowWaypoints
 from lightnav_msgs.msg import FollowStatus, ObstacleStatus, VelocityCommand, Waypoint
 from lightnav_msgs.srv import PlanPath
 
-MODEL_PERIOD_S = 0.02
+MODEL_PERIOD_S = 0.05
+MAX_STEP_S = 0.2  # 実行が遅れても、一度に進める時間はこれまで
 WAIT_TIMEOUT_S = 20.0
 HEADING_RAD = 1.0  # controller の rotate_in_place_heading_threshold_rad（1.2 rad）より小さい向きのずれ（以前は前進してしまった）
 HEADING_TOLERANCE_RAD = 0.1
@@ -72,6 +73,7 @@ class Plant(Node):
             FollowStatus, "/lightnav/follow_status", self._on_status, 10, callback_group=group)
         self.pose_publisher = self.create_publisher(PoseStamped, "/lightnav/pose", 10)
         self.obstacle_publisher = self.create_publisher(ObstacleStatus, "/lightnav/obstacle_status", 10)
+        self._last_step_s = time.monotonic()
         self.create_timer(MODEL_PERIOD_S, self._step, callback_group=group)
         self.action_client = ActionClient(
             self, FollowWaypoints, "/lightnav/mission/follow_waypoints", callback_group=group)
@@ -109,12 +111,15 @@ class Plant(Node):
         return response
 
     def _step(self):
+        now_s = time.monotonic()
+        step_s = min(now_s - self._last_step_s, MAX_STEP_S)  # 実時間で積分する（遅れても動きの速さは変わらない）
+        self._last_step_s = now_s
         command = self.commanded
         velocity, angular = (0.0, 0.0) if command.is_hard_stop else (
             command.twist.linear.x, command.twist.angular.z)
-        self.yaw_rad = wrap_angle_rad(self.yaw_rad + angular * MODEL_PERIOD_S)
-        self.x_m += velocity * math.cos(self.yaw_rad) * MODEL_PERIOD_S
-        self.y_m += velocity * math.sin(self.yaw_rad) * MODEL_PERIOD_S
+        self.yaw_rad = wrap_angle_rad(self.yaw_rad + angular * step_s)
+        self.x_m += velocity * math.cos(self.yaw_rad) * step_s
+        self.y_m += velocity * math.sin(self.yaw_rad) * step_s
         pose = PoseStamped()
         pose.header.frame_id = "map"
         pose.header.stamp = self.get_clock().now().to_msg()
@@ -181,6 +186,16 @@ def loop():
         controller.wait(timeout=10.0)
 
 
+def describe(mission, plant):
+    """失敗したときに、閉ループのどこで止まったかが分かる状態の一覧。"""
+    status = plant.follow_status
+    return (
+        f"mission={mission._state.value} x={plant.x_m:.2f} y={plant.y_m:.2f} yaw={plant.yaw_rad:.2f} "
+        f"follow_state={status.state if status else None} path_id={status.path_id if status else None} "
+        f"command=({plant.commanded.twist.linear.x:.2f}, {plant.commanded.twist.angular.z:.2f}, "
+        f"hard_stop={plant.commanded.is_hard_stop})")
+
+
 def aligned_goal():
     first = Waypoint(
         x=2.0, y=0.0, arrival_action=Waypoint.ARRIVAL_STOP, align_heading=True, heading_rad=HEADING_RAD)
@@ -191,7 +206,7 @@ def test_arrives_turns_in_place_to_the_heading_then_goes_on_without_a_timeout(lo
     mission, plant = loop
     goal_handle = plant.send_goal(aligned_goal())
     assert goal_handle.accepted
-    assert wait_until(lambda: mission._state.value == "ALIGNING")
+    assert wait_until(lambda: mission._state.value == "ALIGNING"), describe(mission, plant)
     start_x, start_y = plant.x_m, plant.y_m
     plant.max_angular_seen_rps = 0.0
     max_translation_m = 0.0
@@ -211,9 +226,10 @@ def test_arrives_turns_in_place_to_the_heading_then_goes_on_without_a_timeout(lo
 
 def test_a_blocked_turn_waits_in_aligning_and_resumes_when_the_zone_clears(loop):
     mission, plant = loop
-    plant.is_stop_zone_occupied = True
     goal_handle = plant.send_goal(aligned_goal())
     assert wait_until(lambda: mission._state.value == "ALIGNING")
+    plant.is_stop_zone_occupied = True  # 着いてから障害物が来る（先に置くと、着く前に走行が止まる）
+    time.sleep(0.3)  # 占有が controller に届いて指令が 0 に落ちるのを待つ
     yaw_when_blocked = plant.yaw_rad
     time.sleep(2.0)
     assert mission._state.value == "ALIGNING"  # 勝手に次へ進まず、時間切れにもしない

@@ -483,9 +483,13 @@ class MissionNode(LifecycleNode):
         status = self._latest_follow_status
         if status is None or status.state == progress.reported_follow_state:
             return progress
-        log = self.get_logger().warn if status.state != FollowStatus.OK else self.get_logger().info
-        log(f"点 {progress.waypoint_index} の向き合わせ中、controller の状態が {status.state} になった"
+        message = (
+            f"点 {progress.waypoint_index} の向き合わせ中、controller の状態が {status.state} になった"
             "（BLOCKED=4 は障害物で止まっている。向きが合うまで待ち続ける）")
+        if status.state == FollowStatus.OK:  # rclpy は 1 か所の呼び出しで重大度を変えられないので、別々に呼ぶ
+            self.get_logger().info(message)
+        else:
+            self.get_logger().warn(message)
         return replace(progress, reported_follow_state=status.state)
 
     def _tick_arrival(self, generation, progress: ArrivalProgress):
