@@ -1,4 +1,4 @@
-"""localization.launch.py mode:=mapping needs no map_file, reaches ACTIVE and saves once on SIGINT."""
+"""localization.launch.py mode:=mapping needs no map_file, reaches ACTIVE and saves once on SIGINT (into data/maps)."""
 
 import unittest
 
@@ -47,6 +47,10 @@ class TestMappingModeShutdown(unittest.TestCase):
             proc_output, SAVED_ON_SHUTDOWN_MESSAGE, launch_process, strip_ansi_escape_sequences=True,
             stream=OUTPUT_STREAM,
         )
+        # Issue #134: the stop-time save goes to a new map-YYYYMMDD-HHMM directory next to map_output_dir, never into it.
+        saved_directories = sorted((output_directory.parent / "maps").glob("map-*"))
+        self.assertEqual(len(saved_directories), 1, f"saved maps: {saved_directories}")
         for name in MAP_FILE_NAMES:
-            self.assertTrue((output_directory / name).is_file(), f"{name} was not written")
+            self.assertTrue((saved_directories[0] / name).is_file(), f"{name} was not written")
+        self.assertFalse((output_directory / "map.yaml").exists(), "the stop-time save wrote the active map")
         self.assertEqual(read_all_output_text(proc_output).count(SAVED_ON_SHUTDOWN_MESSAGE), 1)

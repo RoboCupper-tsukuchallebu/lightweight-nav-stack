@@ -6,6 +6,7 @@
 #include <builtin_interfaces/msg/time.hpp>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
@@ -16,7 +17,9 @@
 
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <lightnav_msgs/msg/localization_status.hpp>
+#include <lightnav_msgs/srv/save_map.hpp>
 #include <lightnav_msgs/srv/set_initial_pose.hpp>
+#include <lightnav_msgs/srv/use_map.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <nav_msgs/msg/path.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -120,9 +123,31 @@ class LocalizationNode : public rclcpp_lifecycle::LifecycleNode {
       std::shared_ptr<lightnav_msgs::srv::SetInitialPose::Response> response);
   void handle_reload_map(const std::shared_ptr<std_srvs::srv::Trigger::Request> request,
                          std::shared_ptr<std_srvs::srv::Trigger::Response> response);
+  // Loads map_file / map_yaml again and restarts the localization on it (reload_map, use_map).
+  bool reload_map_from_disk(std::string& message);
   void handle_save_map(const std::shared_ptr<std_srvs::srv::Trigger::Request> request,
                        std::shared_ptr<std_srvs::srv::Trigger::Response> response);
-  bool save_mapping_outputs(std::string& message, bool should_close_loops);
+  void handle_save_map_with_options(const std::shared_ptr<lightnav_msgs::srv::SaveMap::Request> request,
+                                    std::shared_ptr<lightnav_msgs::srv::SaveMap::Response> response);
+  void handle_use_map(const std::shared_ptr<lightnav_msgs::srv::UseMap::Request> request,
+                      std::shared_ptr<lightnav_msgs::srv::UseMap::Response> response);
+  // Issue #134: the result of one save of the map being recorded.
+  struct MapSaveOutcome {
+    bool success = false;
+    std::string message;
+    std::filesystem::path saved_directory;  // empty when nothing was saved
+    bool did_save_now = false;  // false when the map had already been saved and was only reported or copied
+  };
+  // Saves into a new directory of the saved maps (named, or map-YYYYMMDD-HHMM when `name` is empty), or with
+  // `should_overwrite` into the active map directory after moving the current one aside. See SaveMap.srv.
+  MapSaveOutcome save_map_as_requested(const std::string& name, bool should_overwrite, bool should_close_loops);
+  // Writes the map being recorded into `output_directory` (the three stages of Localizer::save_map).
+  bool save_mapping_outputs(const std::filesystem::path& output_directory, std::string& message,
+                            bool should_close_loops);
+  bool is_map_already_saved() const;
+  // map_output_dir in mapping mode, the directory of map_file in localization mode.
+  std::filesystem::path active_map_directory() const;
+  std::filesystem::path saved_maps_directory() const;
   // on_deactivate / on_shutdown: saves once, unless save_map already saved and no keyframe was added since.
   void stop_mapping_recording_after_save_map();
   void save_mapping_outputs_on_stop(const char* phase);
@@ -176,6 +201,7 @@ class LocalizationNode : public rclcpp_lifecycle::LifecycleNode {
   std::string map_file_;
   std::string map_yaml_;
   std::string map_output_dir_;
+  std::string saved_maps_dir_;  // empty: "maps" next to the active map directory (Issue #134)
   double map_voxel_size_m_ = 0.2;
   double keyframe_cloud_voxel_m_ = 0.25;
   int batch_max_iterations_ = 100;
@@ -234,6 +260,8 @@ class LocalizationNode : public rclcpp_lifecycle::LifecycleNode {
   bool mapping_interrupted_ = false;
   // Keyframe count right after a successful save_map call (Issue #43 D7 (2)).
   std::optional<std::size_t> keyframe_count_at_save_map_;
+  // Where that save_map put the map (Issue #134): a later save with a name or with overwrite copies it.
+  std::filesystem::path last_saved_map_directory_;
   std::string mapping_recording_stopped_note_;
   bool has_mapping_activation_time_ = false;
   double mapping_activation_sec_ = 0.0;
@@ -314,6 +342,8 @@ class LocalizationNode : public rclcpp_lifecycle::LifecycleNode {
   rclcpp::Service<lightnav_msgs::srv::SetInitialPose>::SharedPtr set_initial_pose_service_;
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr reload_map_service_;
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr save_map_service_;
+  rclcpp::Service<lightnav_msgs::srv::SaveMap>::SharedPtr save_map_with_options_service_;
+  rclcpp::Service<lightnav_msgs::srv::UseMap>::SharedPtr use_map_service_;
   rclcpp::TimerBase::SharedPtr watchdog_timer_;
   std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;

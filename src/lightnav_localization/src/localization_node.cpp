@@ -31,6 +31,7 @@
 
 #include "lightnav_localization/deskew.hpp"
 #include "lightnav_localization/downsample.hpp"
+#include "lightnav_localization/map_library.hpp"
 #include "lightnav_localization/mapping_initialization.hpp"
 #include "lightnav_localization/point_cloud_extraction.hpp"
 
@@ -326,6 +327,9 @@ void LocalizationNode::declare_parameters() {
   declare_parameter<double>("init_fine_corr_m", 0.5);
   declare_parameter<double>("init_inlier_ratio_min", 0.6);
   declare_parameter<std::string>("map_output_dir", "");
+  // Issue #134: where saved maps go (empty: "maps" next to map_output_dir in mapping, next to the directory of
+  // map_file in localization).
+  declare_parameter<std::string>("saved_maps_dir", "");
   declare_parameter<double>("map_voxel_size_m", 0.2);
   declare_parameter<double>("keyframe_cloud_voxel_m", 0.25);
   declare_parameter<int>("batch_max_iterations", 100);
@@ -479,6 +483,7 @@ bool LocalizationNode::read_parameters(std::string& error) {
   alignment_parameters_.fine_correspondence_m = get_parameter("init_fine_corr_m").as_double();
   alignment_parameters_.inlier_ratio_min = get_parameter("init_inlier_ratio_min").as_double();
   map_output_dir_ = get_parameter("map_output_dir").as_string();
+  saved_maps_dir_ = get_parameter("saved_maps_dir").as_string();
   map_voxel_size_m_ = get_parameter("map_voxel_size_m").as_double();
   keyframe_cloud_voxel_m_ = get_parameter("keyframe_cloud_voxel_m").as_double();
   batch_max_iterations_ = static_cast<int>(get_parameter("batch_max_iterations").as_int());
@@ -823,6 +828,7 @@ void LocalizationNode::reset_runtime_state() {
   mapping_has_gps_origin_ = false;
   mapping_interrupted_ = false;
   keyframe_count_at_save_map_.reset();
+  last_saved_map_directory_.clear();
   mapping_recording_stopped_note_.clear();
   has_mapping_activation_time_ = false;
   mapping_activation_sec_ = 0.0;
@@ -950,9 +956,22 @@ LocalizationNode::CallbackReturn LocalizationNode::on_configure(
              std::shared_ptr<std_srvs::srv::Trigger::Response> response) {
         handle_save_map(request, response);
       });
+  save_map_with_options_service_ = create_service<lightnav_msgs::srv::SaveMap>(
+      "~/save_map_with_options",
+      [this](const std::shared_ptr<lightnav_msgs::srv::SaveMap::Request> request,
+             std::shared_ptr<lightnav_msgs::srv::SaveMap::Response> response) {
+        handle_save_map_with_options(request, response);
+      });
+  use_map_service_ = create_service<lightnav_msgs::srv::UseMap>(
+      "~/use_map",
+      [this](const std::shared_ptr<lightnav_msgs::srv::UseMap::Request> request,
+             std::shared_ptr<lightnav_msgs::srv::UseMap::Response> response) {
+        handle_use_map(request, response);
+      });
 
   if (is_mapping()) {
-    RCLCPP_INFO(get_logger(), "configured mapping mode, output %s", map_output_dir_.c_str());
+    RCLCPP_INFO(get_logger(), "configured mapping mode, active map %s, saved maps %s", map_output_dir_.c_str(),
+                saved_maps_directory().c_str());
   } else {
     RCLCPP_INFO(get_logger(), "configured localization mode with %zu map points from %s",
                 map_points_.size(), map_file_.c_str());
@@ -1015,6 +1034,8 @@ LocalizationNode::CallbackReturn LocalizationNode::on_cleanup(
   set_initial_pose_service_.reset();
   reload_map_service_.reset();
   save_map_service_.reset();
+  save_map_with_options_service_.reset();
+  use_map_service_.reset();
   odom_publisher_.reset();
   status_publisher_.reset();
   aligned_scan_publisher_.reset();
@@ -1057,6 +1078,8 @@ LocalizationNode::CallbackReturn LocalizationNode::on_shutdown(
   set_initial_pose_service_.reset();
   reload_map_service_.reset();
   save_map_service_.reset();
+  save_map_with_options_service_.reset();
+  use_map_service_.reset();
   tf_listener_.reset();
   tf_buffer_.reset();
   tf_broadcaster_.reset();
@@ -1749,11 +1772,14 @@ void LocalizationNode::handle_reload_map(
     response->message = "reload_map is not available in mapping mode";
     return;
   }
+  response->success = reload_map_from_disk(response->message);
+}
+
+bool LocalizationNode::reload_map_from_disk(std::string& message) {
   std::string error;
   if (!load_map_data(error)) {
-    response->success = false;
-    response->message = error;
-    return;
+    message = error;
+    return false;
   }
   remember_gyro_fusion_state();
   localizer_.reset();
@@ -1767,11 +1793,11 @@ void LocalizationNode::handle_reload_map(
   last_output_map_to_base_.reset();
   // Reload starts a new localization session, so errors from the old map no longer apply.
   node_error_.clear();
-  response->success = true;
-  response->message = "map reloaded: " + std::to_string(map_points_.size()) + " points";
+  message = "map reloaded: " + std::to_string(map_points_.size()) + " points";
   if (visualization_path_) visualization_path_->clear();
   publish_prior_map_cloud();
   publish_status();
+  return true;
 }
 
 void LocalizationNode::handle_save_map(
@@ -1782,18 +1808,222 @@ void LocalizationNode::handle_save_map(
     response->message = "localization node is not active";
     return;
   }
-  if (localizer_ && keyframe_count_at_save_map_ &&
-      localizer_->mapping_keyframe_count() == *keyframe_count_at_save_map_) {
-    // The previous save_map succeeded and nothing was recorded since: the files are already final.
-    response->success = true;
-    response->message = kMapAlreadySavedMessage;
+  // Issue #134: a new directory of the saved maps, never the active map. Only an explicit save closes loops
+  // (when enabled); the stop-time save never does.
+  const MapSaveOutcome outcome = save_map_as_requested("", false, localizer_parameters_.loop_closure.enabled);
+  response->success = outcome.success;
+  response->message = outcome.message;
+  if (outcome.success && outcome.did_save_now) stop_mapping_recording_after_save_map();
+}
+
+void LocalizationNode::handle_save_map_with_options(
+    const std::shared_ptr<lightnav_msgs::srv::SaveMap::Request> request,
+    std::shared_ptr<lightnav_msgs::srv::SaveMap::Response> response) {
+  if (!is_active()) {
+    response->success = false;
+    response->message = "localization node is not active";
     return;
   }
+  const MapSaveOutcome outcome =
+      save_map_as_requested(request->name, request->overwrite, localizer_parameters_.loop_closure.enabled);
+  response->success = outcome.success;
+  response->message = outcome.message;
+  response->saved_directory = outcome.saved_directory.string();
+  if (outcome.success && outcome.did_save_now) stop_mapping_recording_after_save_map();
+}
+
+bool LocalizationNode::is_map_already_saved() const {
+  return localizer_ && keyframe_count_at_save_map_ &&
+         localizer_->mapping_keyframe_count() == *keyframe_count_at_save_map_;
+}
+
+std::filesystem::path LocalizationNode::active_map_directory() const {
+  if (is_mapping()) return normalize_directory(map_output_dir_);
+  return normalize_directory(map_file_).parent_path();
+}
+
+std::filesystem::path LocalizationNode::saved_maps_directory() const {
+  return resolve_saved_maps_directory(saved_maps_dir_, active_map_directory());
+}
+
+namespace {
+
+// Removes a directory this save created when nothing was written into it. One with files (a stage that
+// reached the disk before the failure) is kept: it can be the only copy of the drive.
+std::string drop_empty_directory(const std::filesystem::path& directory) {
+  std::error_code error;
+  if (std::filesystem::is_empty(directory, error) && !error) {
+    std::filesystem::remove(directory, error);
+    return "";
+  }
+  return "; what was written stays in " + directory.string();
+}
+
+}  // namespace
+
+LocalizationNode::MapSaveOutcome LocalizationNode::save_map_as_requested(const std::string& name,
+                                                                         bool should_overwrite,
+                                                                         bool should_close_loops) {
+  MapSaveOutcome outcome;
+  if (!is_mapping()) {
+    outcome.message = "save_map is only available in mapping mode";
+    return outcome;
+  }
+  if (should_overwrite && !name.empty()) {
+    outcome.message = "name must be empty when overwrite is true (the map goes to " +
+                      active_map_directory().string() + ")";
+    return outcome;
+  }
+  if (!name.empty()) {
+    outcome.message = describe_invalid_saved_map_name(name);
+    if (!outcome.message.empty()) return outcome;
+  }
+  const bool is_already_saved = is_map_already_saved();
+  if (is_already_saved && name.empty() && !should_overwrite) {
+    // The previous save_map succeeded and nothing was recorded since: the files are already final.
+    outcome.success = true;
+    outcome.message = std::string(kMapAlreadySavedMessage) + ": " + last_saved_map_directory_.string();
+    outcome.saved_directory = last_saved_map_directory_;
+    return outcome;
+  }
+  if (!is_already_saved && (!localizer_ || !is_localizer_initialized_)) {
+    outcome.message = "mapping has not started; no keyframes to save";
+    return outcome;
+  }
+  const std::filesystem::path maps_directory = saved_maps_directory();
+  const std::string timestamp_name = make_timestamp_map_name_now();
+  std::filesystem::path target_directory;
+  if (!name.empty()) {
+    std::string error;
+    if (!create_named_saved_map_directory(maps_directory, name, target_directory, error)) {
+      outcome.message = error;
+      return outcome;
+    }
+  } else {
+    try {
+      // overwrite: a hidden directory (a name that is not a valid saved map name) until the whole save succeeded.
+      target_directory =
+          create_unique_saved_map_directory(maps_directory, (should_overwrite ? ".saving-" : "") + timestamp_name);
+    } catch (const std::exception& exception) {
+      outcome.message = exception.what();
+      return outcome;
+    }
+  }
+
   std::string message;
-  // Only an explicit save_map closes loops (when enabled); the stop-time save never does.
-  response->success = save_mapping_outputs(message, localizer_parameters_.loop_closure.enabled);
-  response->message = message;
-  if (response->success) stop_mapping_recording_after_save_map();
+  const bool is_written =
+      is_already_saved ? copy_map_directory(last_saved_map_directory_, target_directory, message)
+                       : save_mapping_outputs(target_directory, message, should_close_loops);
+  if (!is_written) {
+    outcome.message = message + drop_empty_directory(target_directory);
+    return outcome;
+  }
+  if (is_already_saved) {
+    message = "copied the saved map " + last_saved_map_directory_.string() + " to " + target_directory.string() +
+              " (no keyframe added since)";
+  }
+
+  std::filesystem::path final_directory = target_directory;
+  if (should_overwrite) {
+    std::filesystem::path replaced_directory;
+    std::string error;
+    if (!install_map_directory(target_directory, active_map_directory(), maps_directory, timestamp_name,
+                               replaced_directory, error)) {
+      outcome.message =
+          "the map was saved in " + target_directory.string() + " but could not replace the active map: " + error;
+      outcome.saved_directory = target_directory;
+      return outcome;
+    }
+    final_directory = active_map_directory();
+    message += "; it is now the active map " + final_directory.string() +
+               (replaced_directory.empty() ? " (there was no previous map)"
+                                           : "; the previous map was moved to " + replaced_directory.string());
+  }
+  RCLCPP_INFO(get_logger(), "%s", message.c_str());
+  last_saved_map_directory_ = final_directory;
+  outcome.success = true;
+  outcome.message = message;
+  outcome.saved_directory = final_directory;
+  outcome.did_save_now = !is_already_saved;
+  return outcome;
+}
+
+void LocalizationNode::handle_use_map(const std::shared_ptr<lightnav_msgs::srv::UseMap::Request> request,
+                                      std::shared_ptr<lightnav_msgs::srv::UseMap::Response> response) {
+  response->success = false;
+  if (!is_active()) {
+    response->message = "localization node is not active";
+    return;
+  }
+  if (is_mapping()) {
+    response->message = "use_map is not available in mapping mode (restart in localization mode)";
+    return;
+  }
+  const std::string invalid_name = describe_invalid_saved_map_name(request->name);
+  if (!invalid_name.empty()) {
+    response->message = invalid_name;
+    return;
+  }
+  const std::filesystem::path map_directory = active_map_directory();
+  const std::filesystem::path map_file_name = normalize_directory(map_file_).filename();
+  // A map_yaml from another directory would pair the new map.pcd with an old origin.
+  if (!map_yaml_.empty() && normalize_directory(map_yaml_).parent_path() != map_directory) {
+    response->message = "use_map needs map_yaml in the directory of map_file (" + map_directory.string() + ")";
+    return;
+  }
+  const std::filesystem::path maps_directory = saved_maps_directory();
+  const std::filesystem::path source_directory = maps_directory / request->name;
+  if (!std::filesystem::is_directory(source_directory)) {
+    response->message = "no saved map named " + request->name + " in " + maps_directory.string();
+    return;
+  }
+  // Read the saved map before anything is moved: a broken one never replaces the map in use.
+  try {
+    if (read_pcd((source_directory / map_file_name).string()).empty()) {
+      response->message = "the saved map " + request->name + " has no points";
+      return;
+    }
+    if (!map_yaml_.empty()) {
+      read_map_metadata_or_no_origin(
+          (source_directory / normalize_directory(map_yaml_).filename()).string());
+    }
+  } catch (const std::exception& exception) {
+    response->message = "the saved map " + request->name + " cannot be read: " + exception.what();
+    return;
+  }
+  const std::string timestamp_name = make_timestamp_map_name_now();
+  std::filesystem::path staging_directory;
+  try {
+    staging_directory = create_unique_saved_map_directory(maps_directory, ".using-" + timestamp_name);
+  } catch (const std::exception& exception) {
+    response->message = exception.what();
+    return;
+  }
+  std::string error;
+  std::filesystem::path replaced_directory;
+  if (!copy_map_directory(source_directory, staging_directory, error) ||
+      !install_map_directory(staging_directory, map_directory, maps_directory, timestamp_name, replaced_directory,
+                             error)) {
+    std::error_code ignored;
+    std::filesystem::remove_all(staging_directory, ignored);  // a copy of the saved map, never the only one
+    response->message = error;
+    response->replaced_directory = replaced_directory.string();
+    return;
+  }
+  response->replaced_directory = replaced_directory.string();
+  const std::string replaced_note =
+      replaced_directory.empty() ? "" : "; the previous map was moved to " + replaced_directory.string();
+  std::string reload_message;
+  if (!reload_map_from_disk(reload_message)) {
+    response->message = "the saved map " + request->name + " is in " + map_directory.string() +
+                        " but could not be loaded (" + reload_message +
+                        "); the previous map is still in use: restart localization" + replaced_note;
+    RCLCPP_WARN(get_logger(), "%s", response->message.c_str());
+    return;
+  }
+  response->success = true;
+  response->message = "using the saved map " + request->name + ": " + reload_message + replaced_note;
+  RCLCPP_INFO(get_logger(), "%s", response->message.c_str());
 }
 
 void LocalizationNode::stop_mapping_recording_after_save_map() {
@@ -1803,38 +2033,31 @@ void LocalizationNode::stop_mapping_recording_after_save_map() {
   mapping_interrupted_ = true;
   keyframe_count_at_save_map_ = localizer_->mapping_keyframe_count();
   mapping_recording_stopped_note_ = "mapping recording stopped after save_map";
-  RCLCPP_INFO(get_logger(), "%s; restart mapping to record more (the saved map is overwritten then)",
+  RCLCPP_INFO(get_logger(), "%s; restart mapping to record more (a new map is saved separately then)",
               mapping_recording_stopped_note_.c_str());
 }
 
 void LocalizationNode::save_mapping_outputs_on_stop(const char* phase) {
   if (!is_mapping() || !localizer_) return;
-  if (keyframe_count_at_save_map_ &&
-      localizer_->mapping_keyframe_count() == *keyframe_count_at_save_map_) {
+  if (is_map_already_saved()) {
     RCLCPP_INFO(get_logger(),
-                "mapping map not saved on %s: save_map already saved it and no keyframe was added since",
-                phase);
+                "mapping map not saved on %s: save_map already saved it in %s and no keyframe was added since",
+                phase, last_saved_map_directory_.c_str());
     return;
   }
-  std::string message;
-  if (save_mapping_outputs(message, false)) {
-    RCLCPP_INFO(get_logger(), "mapping map saved on %s: %s", phase, message.c_str());
+  // Issue #134: always a new directory of the saved maps; the active map is never overwritten on stop.
+  const MapSaveOutcome outcome = save_map_as_requested("", false, false);
+  if (outcome.success) {
+    RCLCPP_INFO(get_logger(), "mapping map saved on %s: %s", phase, outcome.message.c_str());
   } else {
-    RCLCPP_WARN(get_logger(), "mapping map could not be saved on %s: %s", phase, message.c_str());
+    RCLCPP_WARN(get_logger(), "mapping map could not be saved on %s: %s", phase, outcome.message.c_str());
   }
 }
 
-bool LocalizationNode::save_mapping_outputs(std::string& message, bool should_close_loops) {
-  if (!is_mapping()) {
-    message = "save_map is only available in mapping mode";
-    return false;
-  }
-  if (!localizer_ || !is_localizer_initialized_) {
-    message = "mapping has not started; no keyframes to save";
-    return false;
-  }
+bool LocalizationNode::save_mapping_outputs(const std::filesystem::path& output_directory, std::string& message,
+                                            bool should_close_loops) {
   MapOutputParameters parameters;
-  parameters.map_output_dir = map_output_dir_;
+  parameters.map_output_dir = output_directory.string();
   parameters.map_voxel_size_m = map_voxel_size_m_;
   parameters.batch_max_iterations = batch_max_iterations_;
   parameters.created = utc_now_iso8601();
@@ -1845,7 +2068,7 @@ bool LocalizationNode::save_mapping_outputs(std::string& message, bool should_cl
   MapOutputResult result;
   std::string error;
   // Logged as each stage reaches the disk: when the stop time limit kills the process in the middle of
-  // the save, the log still says which map is in map_output_dir.
+  // the save, the log still says which map is in the output directory.
   const MapSaveProgress log_progress = [this](const std::string& line) {
     RCLCPP_INFO(get_logger(), "map save: %s", line.c_str());
   };
@@ -1853,7 +2076,7 @@ bool LocalizationNode::save_mapping_outputs(std::string& message, bool should_cl
     message = "save_map failed: " + error;
     return false;
   }
-  message = format_save_map_message(result, map_output_dir_, should_close_loops);
+  message = format_save_map_message(result, output_directory.string(), should_close_loops);
   RCLCPP_INFO(get_logger(), "%s", message.c_str());
   for (const std::string& warning : result.warnings) {
     RCLCPP_WARN(get_logger(), "map save: %s", warning.c_str());

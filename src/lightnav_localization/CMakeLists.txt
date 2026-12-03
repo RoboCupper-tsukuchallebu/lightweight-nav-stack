@@ -42,6 +42,7 @@ add_library(lightnav_localization_core
   src/global_initialization.cpp
   src/loop_closure.cpp
   src/map_save.cpp
+  src/map_library.cpp
   src/point_cloud_extraction.cpp
   src/visualization.cpp
   src/gyro_yaw.cpp
@@ -108,7 +109,7 @@ if(BUILD_TESTING)
   foreach(test_name pcd_io map_metadata pose_buffer deskew matcher performance pose_graph gps_input
                     corrector state_machine lidar_odometry localizer match_information
                     performance_large initial_alignment global_initialization point_cloud_extraction mapping
-                    visualization map_build_allocation loop_closure gyro_yaw keyframe_clouds)
+                    visualization map_build_allocation loop_closure gyro_yaw keyframe_clouds map_library)
     add_executable(test_${test_name} test/test_${test_name}.cpp)
     target_link_libraries(test_${test_name} lightnav_localization_core GTest::gtest GTest::gtest_main)
     target_compile_options(test_${test_name} PRIVATE -Wall -Wextra -Werror)
@@ -132,6 +133,17 @@ if(BUILD_TESTING)
     # One binary holds every node test, several of which hold 10 s of input; the sum is close to the ament default of
     # 60 s, and ctest killed it under load with no result file. The per-test waits keep their own limits.
     TIMEOUT 240)
+
+  # Issue #134: save_map_with_options and use_map. A binary of its own: test_localization_node is close to its limit.
+  add_executable(test_localization_node_saved_maps test/test_localization_node_saved_maps.cpp)
+  target_link_libraries(test_localization_node_saved_maps
+    lightnav_localization_node_lib GTest::gtest GTest::gtest_main)
+  target_compile_options(test_localization_node_saved_maps PRIVATE -Wall -Wextra -Werror)
+  ament_add_test(test_localization_node_saved_maps
+    COMMAND $<TARGET_FILE:test_localization_node_saved_maps>
+      --gtest_output=xml:${AMENT_TEST_RESULTS_DIR}/${PROJECT_NAME}/test_localization_node_saved_maps.gtest.xml
+    GENERATE_RESULT_FOR_RETURN_CODE_ZERO
+    TIMEOUT 120)
 
   find_package(ament_cmake_pytest REQUIRED)
   ament_add_pytest_test(test_pose_adapter_acceptance test/test_pose_adapter_acceptance.py)

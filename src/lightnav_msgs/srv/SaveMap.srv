@@ -1,0 +1,21 @@
+# localization_node ~/save_map_with_options (Issue #134). Mapping mode only; the map being recorded is saved.
+# The active map directory is map_output_dir (data/map, the map localization reads). The saved maps directory is
+# saved_maps_dir (empty: "maps" next to map_output_dir, i.e. data/maps).
+#
+# overwrite false (the default, also what ~/save_map and the stop-time save do): a new directory
+#   <saved maps>/<name>/. An empty name gives map-YYYYMMDD-HHMM (local time; -2, -3, ... when taken). A name that
+#   already exists is refused (nothing is overwritten).
+# overwrite true: the map is written into a hidden directory in <saved maps> first; when the whole save succeeded,
+#   the current active map is renamed to <saved maps>/map-YYYYMMDD-HHMM-replaced/ (never deleted) and the new map
+#   takes its place. name must be empty with overwrite true.
+# name: letters, digits, '-' and '_' only, 1 to 64 characters.
+#
+# After a successful save the recording stops. A later request with a name or with overwrite copies that saved map
+# (it is not optimised again); one with neither reports the earlier save in saved_directory.
+string name
+bool overwrite
+---
+bool success
+string message
+# Where map.pcd, trajectory.csv, map.yaml (and keyframes.bin) are; empty when nothing was saved.
+string saved_directory
