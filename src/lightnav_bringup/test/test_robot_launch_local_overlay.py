@@ -1,9 +1,9 @@
 """robot.launch.py with robot_local_config: a value in the overlay wins over robot.yaml in the running nodes.
 
 launch_testing runs the unittest.TestCase classes of this module while the launch is up (a plain `def test_...`
-function is not run, see test_robot_launch_without_gate.py). The overlay sets one parameter that robot.yaml also
-sets (controller_node v_max) and one that robot.yaml does not set (obstacle_monitor stop_zone_y_half_m); a parameter
-that only robot.yaml sets (obstacle_monitor stop_zone_x_m) must keep its robot.yaml value.
+function is not run, see test_robot_launch_without_gate.py). The overlay sets two parameters that robot.yaml also
+sets to other values (controller_node v_max, obstacle_monitor stop_zone_y_half_m); a parameter that only robot.yaml
+sets (obstacle_monitor stop_zone_x_m) must keep its robot.yaml value.
 """
 
 import tempfile
