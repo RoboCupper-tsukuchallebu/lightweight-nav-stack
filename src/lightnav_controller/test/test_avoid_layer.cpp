@@ -557,3 +557,90 @@ TEST(ArcAvoidLayer, ClosedLoopAlignsToGoalBehindThenFollows) {
   EXPECT_TRUE(followed);
   EXPECT_LT(pose.x_m, -1.0);
 }
+
+namespace {
+
+// Wall that blocks every arc, as in BlockedWaitsThenReportsStuckAndRecovers.
+LocalGrid makeWall() {
+  LocalGrid wall = makeEmptyGrid();
+  fillRectangle(wall, 0.5, 0.7, -3.9, 3.9);
+  return wall;
+}
+
+// The memory clear at STUCK (10 s): obstacle status is stale and the grid is missing for 2 s.
+void runClearInterruption(ArcAvoidLayer& layer, const std::vector<Point2D>& path, double start_s) {
+  for (double now_s = start_s; now_s < start_s + 2.0; now_s += 0.05) {
+    auto stale = makeContext(path, nullptr, now_s, kOrigin, false);
+    stale.is_obstacle_status_fresh = false;
+    layer.compute(stale);
+  }
+}
+
+}  // namespace
+
+TEST(ArcAvoidLayer, HeldWaitRotatesAtTheSameTimeAsWithoutTheClear) {
+  // Arrange: reference without the clear, rotation at stuck_timeout_s + stuck_rotate_after_s.
+  const auto path = makeStraightPath();
+  const LocalGrid wall = makeWall();
+  ArcAvoidLayer reference{makeAvoidParameters()};
+  reference.compute(makeContext(path, &wall, 0.0));
+  const auto reference_rotation = reference.compute(makeContext(path, &wall, 12.0));
+  ASSERT_EQ(reference_rotation.reason, StopReason::kStuck);
+  ASSERT_NE(reference_rotation.twist.angular_rps, 0.0);
+  ArcAvoidLayer layer{makeAvoidParameters()};
+  layer.compute(makeContext(path, &wall, 0.0));
+  ASSERT_EQ(layer.compute(makeContext(path, &wall, 10.0)).reason, StopReason::kStuck);
+  // Act: the clear is requested at STUCK and interrupts the wait for 2 s.
+  layer.holdWaitingUntil(13.0);
+  runClearInterruption(layer, path, 10.05);
+  const auto after_clear = layer.compute(makeContext(path, &wall, 12.05));
+  // Assert: still STUCK and rotating in the same direction as without the clear.
+  EXPECT_EQ(after_clear.reason, StopReason::kStuck);
+  EXPECT_DOUBLE_EQ(after_clear.twist.angular_rps, reference_rotation.twist.angular_rps);
+}
+
+TEST(ArcAvoidLayer, WithoutHoldTheInterruptionRestartsTheWait) {
+  // The behavior the hold avoids: the wait starts again after the stale period.
+  const auto path = makeStraightPath();
+  const LocalGrid wall = makeWall();
+  ArcAvoidLayer layer{makeAvoidParameters()};
+  layer.compute(makeContext(path, &wall, 0.0));
+  runClearInterruption(layer, path, 10.05);
+  EXPECT_EQ(layer.compute(makeContext(path, &wall, 12.05)).reason, StopReason::kBlocked);
+}
+
+TEST(ArcAvoidLayer, ExpiredHoldStartsANewWait) {
+  const auto path = makeStraightPath();
+  const LocalGrid wall = makeWall();
+  ArcAvoidLayer layer{makeAvoidParameters()};
+  layer.compute(makeContext(path, &wall, 0.0));
+  layer.holdWaitingUntil(13.0);
+  runClearInterruption(layer, path, 10.05);
+  // The block comes back only after the hold has ended.
+  EXPECT_EQ(layer.compute(makeContext(path, &wall, 13.0)).reason, StopReason::kBlocked);
+  EXPECT_EQ(layer.compute(makeContext(path, &wall, 22.9)).reason, StopReason::kBlocked);
+  EXPECT_EQ(layer.compute(makeContext(path, &wall, 23.0)).reason, StopReason::kStuck);
+}
+
+TEST(ArcAvoidLayer, FeasibleArcDropsTheHeldWait) {
+  const auto path = makeStraightPath();
+  const LocalGrid wall = makeWall();
+  ArcAvoidLayer layer{makeAvoidParameters()};
+  layer.compute(makeContext(path, &wall, 0.0));
+  layer.holdWaitingUntil(13.0);
+  runClearInterruption(layer, path, 10.05);
+  // The clear freed the path: the robot moves, and a new block is a new wait.
+  LocalGrid obstacle = makeEmptyGrid();
+  fillRectangle(obstacle, 1.0, 1.4, -0.3, 0.3);
+  ASSERT_EQ(layer.compute(makeContext(path, &obstacle, 12.05)).reason, StopReason::kOk);
+  EXPECT_EQ(layer.compute(makeContext(path, &wall, 12.1)).reason, StopReason::kBlocked);
+}
+
+TEST(ArcAvoidLayer, HoldWithoutWaitDoesNothing) {
+  const auto path = makeStraightPath();
+  const LocalGrid wall = makeWall();
+  ArcAvoidLayer layer{makeAvoidParameters()};
+  layer.holdWaitingUntil(100.0);
+  layer.compute(makeContext(path, &wall, 50.0));
+  EXPECT_EQ(layer.compute(makeContext(path, &wall, 59.9)).reason, StopReason::kBlocked);
+}
