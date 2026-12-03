@@ -63,6 +63,8 @@ FROM build AS test
 COPY tools tools
 # lightnav_bringup's launch test reads the robot parameters (docker/config/robot.yaml) from the repository tree.
 COPY docker/config docker/config
+# lightnav_mission's launch test feeds the gamepad-waypoints command of compose to `ros2 launch`'s argument parser.
+COPY docker/compose.yaml docker/compose.yaml
 ENV ROS_DOMAIN_ID=44 \
     PYTHONPATH=/ws/tools/pytest_plugins \
     PYTEST_PLUGINS=lightnav_test_environment \

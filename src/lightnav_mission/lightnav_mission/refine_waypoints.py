@@ -59,10 +59,12 @@ def main(argv=None) -> int:
         source_trajectory=arguments.trajectory,
     )
     try:
-        write_yaml_atomically(arguments.output, document)
+        is_durable = write_yaml_atomically(arguments.output, document)
     except OSError as error:
         print(f"書き出せない: {error}", file=sys.stderr)
         return EXIT_INVALID_INPUT
+    if not is_durable:
+        print("書き出したが、ディスクへの確定を確かめられなかった（電源断で残らないことがある）", file=sys.stderr)
     flagged_count = sum(1 for record in refined if record.flagged)
     if flagged_count:
         print(f"{flagged_count} 点が flagged（要確認）", file=sys.stderr)
