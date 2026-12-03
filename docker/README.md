@@ -295,8 +295,11 @@ docker compose stop gamepad-mission-buttons       # SIGINT
   mission plans from the current pose to the next waypoint and the robot starts moving. Release the deadman (A) before pressing X; while A is held,
   teleop wins in twist_mux (priority 100 over nav 10) and nav takes over 0.5 s after A is released. X does not resume `PAUSED`: resume from the viewer.
 - mission refuses X when localization is `LOST`, `INPUT_STALE`, `INITIALIZING` or not received, or the pose is stale; the reason is in the log and in `/diagnostics`.
-- Y pauses `FOLLOWING`, `PLANNING`, `ALIGNING` and `WAITING`. It is refused in `IDLE` and `MANUAL` (the robot is already stopped there).
+- Y pauses `FOLLOWING`, `PLANNING`, `ALIGNING` and `WAITING`, whatever X is doing (Y and X together, or Y while X is held, call only pause). It is refused in `IDLE` and
+  in `MANUAL` (the robot is already stopped there), except right after an accepted X that has not taken effect yet: then it cancels that X and the robot stays in the manual segment.
+  X pressed while Y is held is not called.
 - It needs `/joy` (the drivers container) and `nav` (the mission services). Before `nav` is up, `/diagnostics` is WARN (services not visible) and presses are reported as `unavailable`.
 - Before the first use on a robot, check the button numbers with `ros2 topic echo /joy`: Y must change `buttons[3]` and X `buttons[2]`. The node refuses to start with 0, 4, 5, 6 or 7.
-- An override that replaces the DDS profile (e.g. `config/field/x13-20261130/compose.override.yaml`) must mount the same file on `gamepad-mission-buttons` too, or it may not see the mission services.
-  That field record was not changed by this PR.
+- An override that replaces the DDS profile must mount the same file on `gamepad-mission-buttons` too, or it may not see the mission services: Y and X are then only
+  reported as `unavailable` (log and `/diagnostics`), and without `/joy` nothing is reported at all. `config/field/x13-20261130/compose.override.yaml` has this mount
+  since 2026-12-03 (the X13 of 2026-11-30 did not); copy it to the X13 (`~/lightnav/compose.override.yaml`) before using the buttons there.

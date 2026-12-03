@@ -67,7 +67,7 @@ ROS_DOMAIN_ID=48 を使用し、実機用の domain 42 は使用しません。
 5. **最後の点の MANUAL**: `resume_manual` で計画せずに goal が成功で終わる（次の点が無いので、自己位置は問わない）。
 
 - feedback: `state = "MANUAL"`、`current_waypoint_index` は抜けたら向かう次の点（最後の点なら waypoint の数）、`distance_to_waypoint_m` はその点までの距離（最後の点なら 0）。
-- `MANUAL` の pause は断る（`success=false`。止まっていて経路を出していないため。理由に resume_manual と cancel を書く）。cancel は停止経路を出して `CANCELED`、新しい goal は preempt、deactivate は停止経路を出して `IDLE`（どれも他の状態と同じ）。
+- `MANUAL` の pause は断る（`success=false`。止まっていて経路を出していないため。理由に resume_manual と cancel を書く）。ただし `resume_manual`（または resume）を受け付けて、まだ抜けていない（次の tick を待っている）ときは、その要求を取り消して `success=true` を返し、手動区間のまま止まる（X の直後の Y が効く）。要求の確認・取り消し・抜ける遷移は同じ lock の中で行い、取り消したのに走り出すことはない。cancel は停止経路を出して `CANCELED`、新しい goal は preempt、deactivate は停止経路を出して `IDLE`（どれも他の状態と同じ）。
 - 着いた直後（手動区間に入る前の 1 tick）に pause が届いたときは、resume で手動区間に入り直す（手動区間を飛ばさない）。
 - 受け付けた要求は、goal の受理・終了・deactivate・次の手動区間に入る瞬間に捨てる（前の要求で、次の MANUAL の点に着いた瞬間に勝手に自動へ戻らない）。
 
@@ -168,13 +168,14 @@ ros2 launch lightnav_mission gamepad_mission_buttons.launch.py
 
 | 入力 | 動き |
 |---|---|
-| ボタン 3（Y） | 押した瞬間に 1 回、`/lightnav/mission/pause` を呼ぶ。mission は `FOLLOWING`・`PLANNING`・`ALIGNING`・`WAITING`（と `PAUSED` の念押し）で受け付ける。`IDLE`・`MANUAL` では断る |
+| ボタン 3（Y） | 押した瞬間に 1 回、`/lightnav/mission/pause` を呼ぶ。X の状態に関係なく呼ぶ（X と同時に押しても、X を押したままでも）。mission は `FOLLOWING`・`PLANNING`・`ALIGNING`・`WAITING`（と `PAUSED` の念押し）で受け付ける。`MANUAL` では、X を受け付けてまだ抜けていなければ X を取り消し、そうでなければ断る。`IDLE` では断る |
 | ボタン 2（X） | 押した瞬間に 1 回、`/lightnav/mission/resume_manual` を呼ぶ。`MANUAL` のときだけ受け付けられ、ロボットが次の点へ**自分で走り出す**。`PAUSED` からは再開しない（PAUSED からの再開はビューアの resume。走り出す操作をパッドの 1 ボタンにしない。統括の仮の決定） |
 | 押しっぱなし（joy_node の autorepeat 20 Hz）・起動時に押していたボタン | 反応しない（離して押し直すまで）。最初の 1 通は基準にするだけ |
-| Y と X を同時に押す、片方を押したままもう片方を押す | どちらも呼ばない |
+| Y と X を同時に押す、X を押したまま Y を押す | pause だけを呼ぶ（Y は操作者の一時停止なので捨てない） |
+| Y を押したまま X を押す | どちらも呼ばない（走り出す X を実行しない。`ignored` として知らせる） |
 
 - サービスが見えない（mission が動いていない）ときは呼ばずに知らせます。前に押した分の応答を待っている間に同じボタンを押しても、もう一度は呼びません。応答が `response_timeout_s` 以内に来なければ「受け付けられたかは分からない」と知らせます（遅れて来た応答は使いません）。
-- 通知: ログと `/diagnostics` の `gamepad_mission_buttons: buttons`（1 Hz と押すたびに。OK = 使える、WARN = サービスが見えない・直前の押下が断られた・応答が来ない・無視した・ボタン番号が `/joy` の配列に届かない）。値に `pause_button`・`resume_manual_button`・`last_event` = `started` / `requested` / `accepted` / `refused` / `unavailable` / `timed_out` / `ignored`・`last_button`・`last_event_detail`（mission が断った理由を含む）。F310 は振動しないので、ビューアの「状態」タブかログで結果を確かめてください。
+- 通知: ログと `/diagnostics` の `gamepad_mission_buttons: buttons`（1 Hz と押すたびに。OK = 使える、WARN = サービスが見えない・直前の押下が断られた・応答が来ない・無視した（Y を押したままの X、応答待ち中の再押下）・ボタン番号が `/joy` の配列に届かない）。値に `pause_button`・`resume_manual_button`・`last_event` = `started` / `requested` / `accepted` / `refused` / `unavailable` / `timed_out` / `ignored`・`last_button`・`last_event_detail`（mission が断った理由を含む）。F310 は振動しないので、ビューアの「状態」タブかログで結果を確かめてください。
 
 | パラメータ | 既定値 | 意味 |
 |---|---|---|

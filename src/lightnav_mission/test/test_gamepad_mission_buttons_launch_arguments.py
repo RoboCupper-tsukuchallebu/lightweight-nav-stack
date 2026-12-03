@@ -61,3 +61,25 @@ def test_compose_service_shares_the_common_ros_settings_and_mounts_nothing():
     assert f"  {COMPOSE_SERVICE_NAME}:\n    <<: *ros-common\n" in compose_text
     assert service["network_mode"] == "host" and service["ipc"] == "host" and service["pid"] == "host"
     assert "volumes" not in service
+
+
+DDS_PROFILE_CONTAINER_PATH = "/fastdds_profiles.xml"
+FIELD_OVERRIDE_PATHS = sorted((COMPOSE_FILE_PATH.parent / "config" / "field").glob("*/compose.override.yaml"))
+
+
+def dds_profile_mounts(service):
+    return {volume for volume in (service or {}).get("volumes", []) if volume.split(":")[1] == DDS_PROFILE_CONTAINER_PATH}
+
+
+def test_there_is_a_field_override_to_check():
+    assert FIELD_OVERRIDE_PATHS
+
+
+@pytest.mark.parametrize("override_path", FIELD_OVERRIDE_PATHS, ids=lambda path: path.parent.name)
+def test_a_field_override_that_replaces_the_dds_profile_of_nav_also_replaces_it_for_the_buttons(override_path):
+    """profile が nav と違うと mission のサービスが見えず、Y（一時停止）と X が unavailable になるだけ。"""
+    services = yaml.safe_load(override_path.read_text())["services"]
+    nav_mounts = dds_profile_mounts(services.get("nav"))
+    if not nav_mounts:
+        pytest.skip("this override keeps the default DDS profile")
+    assert dds_profile_mounts(services.get(COMPOSE_SERVICE_NAME)) == nav_mounts
