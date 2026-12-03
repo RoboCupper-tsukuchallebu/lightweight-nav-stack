@@ -131,7 +131,7 @@ TEST(ObstacleMemoryTest, SafetyParameterUpdateKeepsExistingMemory)
   const auto index = *geometry.cellIndex(1.05, 0.05);
   occupied[index] = 1;
   memory.update(occupied, ground, pose(0), Eigen::Vector3d::Zero(), 0);
-  memory.updateSafetyParameters(1.5, 60);
+  memory.updateSafetyParameters(1.5, 60, std::numeric_limits<double>::infinity());
   EXPECT_EQ(memory.size(), 1U);
   occupied[index] = 0;
   ground[index] = 1;
@@ -150,5 +150,173 @@ TEST(ObstacleMemoryTest, RotationJumpClears)
   rotated.rotate(Eigen::AngleAxisd(1.0, Eigen::Vector3d::UnitZ()));
   EXPECT_TRUE(memory.update(empty, empty, rotated, Eigen::Vector3d::Zero(), 1));
   EXPECT_EQ(memory.size(), 0U);
+}
+
+namespace
+{
+// Proposed node default of memory_unobserved_max_age_s (README).
+constexpr double kUnobservedMaxAgeSeconds = 10.0;
+constexpr double kInfiniteAgeSeconds = std::numeric_limits<double>::infinity();
+
+ObstacleMemory makeExpiringMemory(const GridGeometry & geometry)
+{
+  return ObstacleMemory(geometry, 0.6, 30, 1, 0.785, 10.0, kUnobservedMaxAgeSeconds);
+}
+}  // namespace
+
+TEST(ObstacleMemoryTest, CellWithoutReturnsExpiresAfterUnobservedAge)
+{
+  // Arrange: a cell outside the blind radius with no ground or obstacle returns afterwards.
+  ObstacleMonitorParameters parameters;
+  const auto geometry = GridGeometry::fromParameters(parameters);
+  auto memory = makeExpiringMemory(geometry);
+  std::vector<std::uint8_t> occupied(geometry.cellCount(), 0), empty(geometry.cellCount(), 0);
+  occupied[*geometry.cellIndex(1.05, 0.05)] = 1;
+  memory.update(occupied, empty, pose(0), Eigen::Vector3d::Zero(), 0);
+  // Act / Assert
+  memory.update(empty, empty, pose(0), Eigen::Vector3d::Zero(), kUnobservedMaxAgeSeconds - 0.1);
+  EXPECT_EQ(memory.size(), 1U);
+  memory.update(empty, empty, pose(0), Eigen::Vector3d::Zero(), kUnobservedMaxAgeSeconds);
+  EXPECT_EQ(memory.size(), 0U);
+}
+
+TEST(ObstacleMemoryTest, BlindCellExpiresAfterUnobservedAgeEvenOnGround)
+{
+  // Arrange: ground inside the blind radius never clears, only the unobserved age does.
+  ObstacleMonitorParameters parameters;
+  const auto geometry = GridGeometry::fromParameters(parameters);
+  auto memory = makeExpiringMemory(geometry);
+  std::vector<std::uint8_t> occupied(geometry.cellCount(), 0), ground(geometry.cellCount(), 0);
+  const auto index = *geometry.cellIndex(0.35, 0.05);
+  occupied[index] = 1;
+  memory.update(occupied, ground, pose(0), Eigen::Vector3d::Zero(), 0);
+  occupied[index] = 0;
+  ground[index] = 1;
+  // Act / Assert
+  memory.update(occupied, ground, pose(0), Eigen::Vector3d::Zero(), kUnobservedMaxAgeSeconds - 0.1);
+  EXPECT_EQ(memory.size(), 1U);
+  memory.update(occupied, ground, pose(0), Eigen::Vector3d::Zero(), kUnobservedMaxAgeSeconds);
+  EXPECT_EQ(memory.size(), 0U);
+}
+
+TEST(ObstacleMemoryTest, CellSeenOccupiedEveryFrameIsKept)
+{
+  // Arrange: an obstacle in the blind radius that still returns points (a tall object).
+  ObstacleMonitorParameters parameters;
+  const auto geometry = GridGeometry::fromParameters(parameters);
+  auto memory = makeExpiringMemory(geometry);
+  std::vector<std::uint8_t> occupied(geometry.cellCount(), 0), empty(geometry.cellCount(), 0);
+  occupied[*geometry.cellIndex(0.35, 0.05)] = 1;
+  // Act
+  for (int step = 0; step <= 300; ++step) {
+    memory.update(occupied, empty, pose(0), Eigen::Vector3d::Zero(), step * 0.1);
+  }
+  // Assert
+  EXPECT_EQ(memory.size(), 1U);
+}
+
+TEST(ObstacleMemoryTest, ExpiredCellIsRecordedAgainWhenSeen)
+{
+  // Arrange
+  ObstacleMonitorParameters parameters;
+  const auto geometry = GridGeometry::fromParameters(parameters);
+  auto memory = makeExpiringMemory(geometry);
+  std::vector<std::uint8_t> occupied(geometry.cellCount(), 0), empty(geometry.cellCount(), 0);
+  const auto index = *geometry.cellIndex(1.05, 0.05);
+  occupied[index] = 1;
+  memory.update(occupied, empty, pose(0), Eigen::Vector3d::Zero(), 0);
+  memory.update(empty, empty, pose(0), Eigen::Vector3d::Zero(), kUnobservedMaxAgeSeconds);
+  ASSERT_EQ(memory.size(), 0U);
+  // Act: the real obstacle is seen again.
+  memory.update(occupied, empty, pose(0), Eigen::Vector3d::Zero(), kUnobservedMaxAgeSeconds + 1);
+  memory.update(empty, empty, pose(0), Eigen::Vector3d::Zero(), kUnobservedMaxAgeSeconds + 2);
+  // Assert
+  EXPECT_EQ(memory.size(), 1U);
+  EXPECT_EQ(memory.cells(pose(0), kUnobservedMaxAgeSeconds + 2)[index], 1U);
+}
+
+TEST(ObstacleMemoryTest, InfiniteUnobservedAgeKeepsUnobservedCells)
+{
+  // Arrange: infinity is the behavior before memory_unobserved_max_age_s existed.
+  ObstacleMonitorParameters parameters;
+  const auto geometry = GridGeometry::fromParameters(parameters);
+  ObstacleMemory memory(geometry, 0.6, 30, 1, 0.785, 10.0, kInfiniteAgeSeconds);
+  std::vector<std::uint8_t> occupied(geometry.cellCount(), 0), empty(geometry.cellCount(), 0);
+  occupied[*geometry.cellIndex(1.05, 0.05)] = 1;
+  memory.update(occupied, empty, pose(0), Eigen::Vector3d::Zero(), 0);
+  // Act
+  memory.update(empty, empty, pose(0), Eigen::Vector3d::Zero(), 1.0e6);
+  // Assert
+  EXPECT_EQ(memory.size(), 1U);
+}
+
+TEST(ObstacleMemoryTest, SafetyParameterUpdateChangesUnobservedAge)
+{
+  // Arrange
+  ObstacleMonitorParameters parameters;
+  const auto geometry = GridGeometry::fromParameters(parameters);
+  auto memory = makeExpiringMemory(geometry);
+  std::vector<std::uint8_t> occupied(geometry.cellCount(), 0), empty(geometry.cellCount(), 0);
+  occupied[*geometry.cellIndex(1.05, 0.05)] = 1;
+  memory.update(occupied, empty, pose(0), Eigen::Vector3d::Zero(), 0);
+  // Act
+  memory.updateSafetyParameters(0.6, 30, 2 * kUnobservedMaxAgeSeconds);
+  memory.update(empty, empty, pose(0), Eigen::Vector3d::Zero(), kUnobservedMaxAgeSeconds + 1);
+  // Assert
+  EXPECT_EQ(memory.size(), 1U);
+  memory.update(empty, empty, pose(0), Eigen::Vector3d::Zero(), 2 * kUnobservedMaxAgeSeconds);
+  EXPECT_EQ(memory.size(), 0U);
+}
+
+TEST(ObstacleMemoryTest, ClearForgetsCellsAndKeepsJumpDetection)
+{
+  // Arrange
+  ObstacleMonitorParameters parameters;
+  const auto geometry = GridGeometry::fromParameters(parameters);
+  auto memory = makeExpiringMemory(geometry);
+  std::vector<std::uint8_t> occupied(geometry.cellCount(), 0), empty(geometry.cellCount(), 0);
+  occupied[*geometry.cellIndex(1.05, 0.05)] = 1;
+  memory.update(occupied, empty, pose(0), Eigen::Vector3d::Zero(), 0);
+  // Act
+  memory.clear();
+  // Assert
+  EXPECT_EQ(memory.size(), 0U);
+  EXPECT_TRUE(memory.update(empty, empty, pose(2), Eigen::Vector3d::Zero(), 1));
+}
+
+TEST(ObstacleMemoryTest, StoppedInFrontOfHiddenBoxReleasesAfterUnobservedAge)
+{
+  // Arrange: approach the box as in BoxApproachAndObservedGroundClears, then stand still in
+  // front of it. The box is inside the sensor's minimum range, so only the memory holds it.
+  ObstacleMonitorParameters parameters;
+  parameters.stopZoneXMeters = 0.5;
+  const auto geometry = GridGeometry::fromParameters(parameters);
+  auto memory = makeExpiringMemory(geometry);
+  Eigen::Isometry3d mount = Eigen::Isometry3d::Identity();
+  mount.translation().z() = 0.66;
+  double lastSeenSeconds = -1.0;
+  const auto runFrame = [&](double robotX, double nowSeconds) {
+      ObstacleGrid grid(geometry, parameters);
+      projectPointCloud(frame(robotX, true), mount, grid);
+      const auto occupied = grid.occupiedCells();
+      if (countOccupiedCellsInZone(occupied, geometry, 2.5, 0.6) >= 2) {lastSeenSeconds = nowSeconds;}
+      memory.update(occupied, grid.groundCells(), pose(robotX), mount.translation(), nowSeconds);
+      return countOccupiedCellsInZone(
+        combineOccupiedCells(occupied, memory.cells(pose(robotX), nowSeconds)), geometry, 0.5, 0.4);
+    };
+  for (int step = 0; step <= 65; ++step) {
+    runFrame(step * 0.03, step * 0.1);
+  }
+  ASSERT_GE(lastSeenSeconds, 0.0);
+  // Act / Assert: held until the unobserved age has passed since the box was last seen.
+  for (int step = 66; step <= 300; ++step) {
+    const double nowSeconds = step * 0.1;
+    const auto stopCount = runFrame(1.95, nowSeconds);
+    if (nowSeconds < lastSeenSeconds + kUnobservedMaxAgeSeconds - 0.05) {
+      EXPECT_GE(stopCount, 2U) << nowSeconds;
+    } else if (nowSeconds > lastSeenSeconds + kUnobservedMaxAgeSeconds + 0.05) {
+      EXPECT_EQ(stopCount, 0U) << nowSeconds;
+    }
+  }
 }
 }  // namespace lightnav
