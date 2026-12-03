@@ -1,3 +1,5 @@
+import glob
+
 from setuptools import find_packages, setup
 
 PACKAGE_NAME = "lightnav_mission"
@@ -9,6 +11,7 @@ setup(
     data_files=[
         ("share/ament_index/resource_index/packages", ["resource/" + PACKAGE_NAME]),
         ("share/" + PACKAGE_NAME, ["package.xml"]),
+        ("share/" + PACKAGE_NAME + "/launch", glob.glob("launch/*.py")),
     ],
     install_requires=["setuptools", "pyyaml"],
     extras_require={"test": ["pytest"]},
@@ -22,6 +25,7 @@ setup(
             "mission_node = lightnav_mission.mission_node:main",
             "send_waypoints = lightnav_mission.send_waypoints:main",
             "record_waypoints = lightnav_mission.record_waypoints:main",
+            "gamepad_waypoints = lightnav_mission.gamepad_waypoints:main",
             "refine_waypoints = lightnav_mission.refine_waypoints:main",
             "trajectory_to_waypoints = lightnav_mission.trajectory_to_waypoints:main",
         ],

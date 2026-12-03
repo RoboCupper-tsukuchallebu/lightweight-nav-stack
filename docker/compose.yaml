@@ -18,6 +18,18 @@
 # Stop: `docker compose stop localization`. `stop_signal: SIGINT` makes `ros2 launch` shut the node down, which saves a map still being
 #       recorded (without SIGINT, SIGTERM kills the node without saving). Do NOT add `tty` or `stdin_open`: launch then sends no SIGINT to the node.
 #       sigterm_timeout 45 s + sigkill_timeout 10 s must stay below stop_grace_period 60 s.
+#
+# Site tuning: ./config/robot.local.yaml (container path /config/robot.local.yaml) is read after robot.yaml by `nav` and `localization`
+# when it exists (docker/README.md). tsukuchalle_viewer writes it on the host; the containers only read it. It is not in the repository
+# and scripts/deploy.sh never sends, deletes or compares it. The whole ./config directory is mounted read-only (in addition to the
+# files below) because a bind mount of a single file that does not exist yet would make Docker create a directory in its place, and
+# a single-file mount keeps pointing at the old inode when the file is replaced by writing a new one and renaming it.
+# `gamepad-waypoints` (lightnav_mission gamepad_waypoints, Issue #109) registers a waypoint with a pad button (default RB = 5) and undoes the last one
+# (LB = 4). It publishes no /cmd_vel and sends no mission goal; it reads /joy, /lightnav/localization/odom and /lightnav/localization/status.
+# A start makes a new ./data/waypoints/gamepad_<UTC date and time>.yaml; a restart makes another file, so to carry on in the previous one
+# put LIGHTNAV_GAMEPAD_RESUME_FILE=/data/waypoints/gamepad_<...>.yaml in .env (docker/README.md).
+# Start: docker compose up -d gamepad-waypoints   Stop: docker compose stop gamepad-waypoints (SIGINT, handed to the node by ros2 launch; a point is saved at each press, nothing is lost).
+# With an override that replaces the DDS profile (e.g. docker/config/field/), give this service the same /fastdds_profiles.xml mount as nav.
 x-ros-common: &ros-common
   image: lightnav:latest
   network_mode: host
@@ -40,6 +52,7 @@ services:
       - robot.launch.py
       - safety_gate:=${LIGHTNAV_SAFETY_GATE:-true}
     volumes:
+      - ./config:/config:ro
       - ./config/robot.yaml:/config/robot.yaml:ro
       - ./data:/data
 
@@ -59,6 +72,24 @@ services:
       - sigterm_timeout:=45
       - sigkill_timeout:=10
     volumes:
+      - ./config:/config:ro
       - ./config/robot.yaml:/config/robot.yaml:ro
       - ./config/localization_indoor.yaml:/config/localization_indoor.yaml:ro
+      - ./data:/data
+
+  gamepad-waypoints:
+    <<: *ros-common
+    # Started with `ros2 launch` like the other services (CI checks that every service does): the launch hands SIGINT to the node, so `stop` ends it with exit code 0.
+    # (`ros2 run` would ignore SIGINT in its own process, and the node would be killed after the 10 s timeout.)
+    stop_signal: SIGINT
+    command:
+      - ros2
+      - launch
+      - lightnav_mission
+      - gamepad_waypoints.launch.py
+      - output_directory:=/data/waypoints
+      # `none` = a new file (the launch file does not pass it on to the node). It is not an empty string: `resume_file:=` makes `ros2 launch`
+      # stop with "malformed launch argument" before the launch file is read. `:-` also turns an empty variable in .env into `none`.
+      - resume_file:=${LIGHTNAV_GAMEPAD_RESUME_FILE:-none}
+    volumes:
       - ./data:/data

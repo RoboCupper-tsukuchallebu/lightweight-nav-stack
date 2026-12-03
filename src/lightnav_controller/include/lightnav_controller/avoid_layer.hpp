@@ -114,6 +114,11 @@ class ArcAvoidLayer final : public AvoidLayer {
 
   bool isAvoiding() const { return is_avoiding_; }
   void resetWaiting() { waiting_since_s_.reset(); }
+  // Keeps the current waiting start through an expected interruption that ends before until_s
+  // (the stale report after the obstacle memory clear, during which the grid is also missing),
+  // so STUCK and its rotation are not delayed by it. The next wait before until_s resumes from
+  // the kept start without flipping the rotation direction; after until_s it is dropped.
+  void holdWaitingUntil(double until_s);
   const std::vector<ArcCandidate>& candidates() const { return candidates_; }
   const std::optional<ArcCandidate>& selectedCandidate() const { return selected_candidate_; }
 
@@ -128,6 +133,8 @@ class ArcAvoidLayer final : public AvoidLayer {
   bool is_avoiding_{false};
   std::optional<double> release_since_s_;
   std::optional<double> waiting_since_s_;
+  std::optional<double> held_waiting_since_s_;
+  double hold_until_s_{0.0};
   double previous_curvature_per_m_{0.0};
   double rotation_sign_{-1.0};
 };

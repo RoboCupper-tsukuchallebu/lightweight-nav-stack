@@ -20,12 +20,14 @@
 #include "lightnav_controller/local_plan_layer.hpp"
 #include "lightnav_controller/local_plan_markers.hpp"
 #include "lightnav_controller/local_plan_wiring.hpp"
+#include "lightnav_controller/stuck_memory_clear.hpp"
 #include "lightnav_msgs/msg/follow_status.hpp"
 #include "lightnav_msgs/msg/obstacle_status.hpp"
 #include "lightnav_msgs/msg/path_with_id.hpp"
 #include "lightnav_msgs/msg/velocity_command.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_lifecycle/lifecycle_node.hpp"
+#include "std_srvs/srv/trigger.hpp"
 
 namespace lightnav_controller {
 
@@ -50,6 +52,12 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
     declare_parameter("grid_frame", "base_link", structural);
     declare_parameter("control_hz", 20.0, structural);
     declare_parameter("arc_markers_rate_hz", 2.0, structural);
+    // STUCK recovery: ask obstacle_monitor to forget its remembered cells (user decision 2026-11-30).
+    declare_parameter("clear_memory_on_stuck", true, structural);
+    declare_parameter("clear_memory_min_interval_s", 30.0, structural);
+    declare_parameter("clear_memory_service", "/obstacle_monitor/clear_memory", structural);
+    // Longer than obstacle_monitor memory_reset_report_s (2 s) plus the grid's return.
+    declare_parameter("clear_memory_hold_s", 3.0, structural);
     declare_parameter("lookahead_m", 1.0);
     declare_parameter("search_window_m", 5.0);
     declare_parameter("nearest_max_heading_difference_rad", 2.0);
@@ -122,6 +130,17 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
     grid_frame_ = get_parameter("grid_frame").as_string();
     if (grid_frame_.empty()) {
       RCLCPP_ERROR(get_logger(), "parameter grid_frame must not be empty");
+      return CallbackReturn::FAILURE;
+    }
+    const double clear_memory_min_interval_s = get_parameter("clear_memory_min_interval_s").as_double();
+    const std::string clear_memory_service = get_parameter("clear_memory_service").as_string();
+    clear_memory_hold_s_ = get_parameter("clear_memory_hold_s").as_double();
+    if (!std::isfinite(clear_memory_min_interval_s) || clear_memory_min_interval_s <= 0.0 ||
+        !std::isfinite(clear_memory_hold_s_) || clear_memory_hold_s_ <= 0.0 ||
+        clear_memory_service.empty()) {
+      RCLCPP_ERROR(get_logger(),
+                   "clear_memory_min_interval_s and clear_memory_hold_s must be finite and positive "
+                   "and clear_memory_service must not be empty");
       return CallbackReturn::FAILURE;
     }
     const std::vector<std::string> positive_names = {
@@ -212,6 +231,12 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
       local_plan_publisher_ = create_publisher<visualization_msgs::msg::MarkerArray>(
           "/lightnav/controller/local_plan", rclcpp::QoS(1).reliable());
     }
+    clear_memory_policy_.reset();
+    clear_memory_request_count_ = 0;
+    if (get_parameter("clear_memory_on_stuck").as_bool()) {
+      clear_memory_policy_.emplace(clear_memory_min_interval_s);
+      clear_memory_client_ = create_client<std_srvs::srv::Trigger>(clear_memory_service);
+    }
     last_grid_.reset();
     last_pose_.reset();
     last_obstacle_status_.reset();
@@ -268,6 +293,9 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
 
   bool isTimerRunning() const { return timer_ != nullptr; }
 
+  // Number of clear_memory requests sent since configure (for tests and diagnostics).
+  int clearMemoryRequestCount() const { return clear_memory_request_count_; }
+
   bool isReleased() const {
     return timer_ == nullptr && command_publisher_ == nullptr && status_publisher_ == nullptr;
   }
@@ -311,7 +339,9 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
       const auto& name = parameter.get_name();
       if (name == "use_sim_time" || name == "grid_frame" || name == "control_hz" || name == "arc_markers_rate_hz" ||
           name == "local_plan_enabled" || name == "local_plan_max_expanded_cells" ||
-          name == "local_plan_publish_rate_hz") {
+          name == "local_plan_publish_rate_hz" ||
+          name == "clear_memory_on_stuck" || name == "clear_memory_min_interval_s" ||
+          name == "clear_memory_service" || name == "clear_memory_hold_s") {
         result.reason = name + ": read-only after construction";
         break;
       }
@@ -439,6 +469,45 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
     avoid_layer_.reset();
     local_plan_layer_.reset();
     local_plan_publisher_.reset();
+    clear_memory_client_.reset();
+    clear_memory_policy_.reset();
+  }
+
+  // Sends ~/clear_memory of obstacle_monitor once per STUCK episode (see StuckMemoryClearPolicy).
+  // obstacle_monitor then reports obstacle_memory_reset (stale) for memory_reset_report_s, so
+  // the robot stops and decides again on fresh frames. The avoid layer keeps its waiting time
+  // through that stale period, so STUCK and its rotation start as they would without the clear.
+  void requestMemoryClearIfStuck(bool is_stuck, double control_time_s) {
+    if (!clear_memory_policy_ || !clear_memory_client_) {
+      return;
+    }
+    const bool is_service_ready = clear_memory_client_->service_is_ready();
+    const double now_s =
+        std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    const bool was_requested_in_episode = clear_memory_policy_->hasRequestedInEpisode();
+    if (!clear_memory_policy_->shouldRequest(is_stuck, now_s, is_service_ready)) {
+      if (is_stuck && !is_service_ready && !was_requested_in_episode) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+                             "STUCK: obstacle memory clear service %s is not available",
+                             clear_memory_client_->get_service_name());
+      }
+      return;
+    }
+    avoid_layer_->holdWaitingUntil(control_time_s + clear_memory_hold_s_);
+    ++clear_memory_request_count_;
+    RCLCPP_WARN(get_logger(), "STUCK: requesting obstacle memory clear (%s, request %d)",
+                clear_memory_client_->get_service_name(), clear_memory_request_count_);
+    const auto logger = get_logger();
+    clear_memory_client_->async_send_request(
+        std::make_shared<std_srvs::srv::Trigger::Request>(),
+        [logger](rclcpp::Client<std_srvs::srv::Trigger>::SharedFuture future) {
+          const auto response = future.get();
+          if (response->success) {
+            RCLCPP_INFO(logger, "obstacle memory clear succeeded: %s", response->message.c_str());
+          } else {
+            RCLCPP_WARN(logger, "obstacle memory clear failed: %s", response->message.c_str());
+          }
+        });
   }
 
   struct ReceivedPose {
@@ -625,6 +694,7 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
     status.commanded_angular_rps = static_cast<float>(result.twist.angular_rps);
     status.is_stuck = result.reason == StopReason::kStuck;
     status_publisher_->publish(status);
+    requestMemoryClearIfStuck(status.is_stuck, stamp.seconds());
   }
 
   const std::map<std::string, bool> safety_names_ = {
@@ -669,6 +739,10 @@ class ControllerNode : public rclcpp_lifecycle::LifecycleNode {
   std::optional<ReceivedObstacleStatus> last_obstacle_status_;
   double arc_markers_rate_hz_{0.0};
   ArcMarkerRate marker_rate_;
+  std::optional<StuckMemoryClearPolicy> clear_memory_policy_;
+  rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr clear_memory_client_;
+  int clear_memory_request_count_{0};
+  double clear_memory_hold_s_{3.0};
   rclcpp_lifecycle::LifecyclePublisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_publisher_;
   rclcpp::TimerBase::SharedPtr timer_;
   rclcpp::Subscription<lightnav_msgs::msg::PathWithId>::SharedPtr path_subscription_;

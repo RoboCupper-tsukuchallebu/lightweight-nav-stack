@@ -157,7 +157,18 @@ void ArcAvoidLayer::reset() {
   previous_curvature_per_m_ = 0.0;
 }
 
+void ArcAvoidLayer::holdWaitingUntil(double until_s) {
+  if (!waiting_since_s_.has_value()) {
+    return;
+  }
+  held_waiting_since_s_ = waiting_since_s_;
+  hold_until_s_ = until_s;
+}
+
 LayerOutput ArcAvoidLayer::compute(const AvoidContext& context) {
+  if (held_waiting_since_s_.has_value() && !(context.now_s < hold_until_s_)) {
+    held_waiting_since_s_.reset();
+  }
   candidates_.clear();
   selected_candidate_.reset();
   if (!context.is_grid_fresh || context.grid == nullptr || context.path_points.empty()) {
@@ -184,6 +195,7 @@ LayerOutput ArcAvoidLayer::compute(const AvoidContext& context) {
     }
     if (context.now_s - *release_since_s_ >= parameters_.avoid_release_hold_s) {
       reset();
+      held_waiting_since_s_.reset();  // released: a later block is a new wait
       return LayerOutput{};
     }
   } else {
@@ -197,6 +209,7 @@ LayerOutput ArcAvoidLayer::compute(const AvoidContext& context) {
   const bool is_at_path_end = context.remaining_distance_m < parameters_.goal_tolerance_m;
   if (is_at_path_end && !isPathEndOccupied(grid, context)) {
     reset();  // follow layer reports AT_PATH_END
+    held_waiting_since_s_.reset();
     return LayerOutput{};
   }
   if (!context.is_obstacle_status_fresh) {
@@ -221,6 +234,7 @@ LayerOutput ArcAvoidLayer::compute(const AvoidContext& context) {
   output.is_asserted = true;
   if (best.has_value()) {
     waiting_since_s_.reset();
+    held_waiting_since_s_.reset();  // a feasible arc ends the wait
     previous_curvature_per_m_ = best->curvature_per_m;
     const double linear_mps = std::min(parameters_.v_avoid_mps,
                                        parameters_.k_end_per_s * context.remaining_distance_m);
@@ -232,6 +246,11 @@ LayerOutput ArcAvoidLayer::compute(const AvoidContext& context) {
 }
 
 LayerOutput ArcAvoidLayer::makeWaiting(double now_s, StopReason reason) {
+  if (!waiting_since_s_.has_value() && held_waiting_since_s_.has_value()) {
+    // Resume the wait interrupted by the memory clear: same start, same rotation direction.
+    waiting_since_s_ = held_waiting_since_s_;
+    held_waiting_since_s_.reset();
+  }
   if (!waiting_since_s_.has_value()) {
     waiting_since_s_ = now_s;
     rotation_sign_ = -rotation_sign_;

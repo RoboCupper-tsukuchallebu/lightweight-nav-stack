@@ -16,8 +16,12 @@ pixi run lint
 docker build -f docker/Dockerfile -t lightnav:local .                                  # build（ビルド機で）
 docker build -f docker/Dockerfile --target test -t lightnav:test . && docker run --rm --shm-size=1g lightnav:test   # test
 LIGHTNAV_BUILD_HOST=... LIGHTNAV_ROBOT_HOST=... scripts/deploy.sh [git-ref]          # deploy（ssh の宛先。Mac で）
+LIGHTNAV_BUILD_ON=robot LIGHTNAV_ROBOT_HOST=... scripts/deploy.sh [git-ref]           # ビルド機が使えないとき: ロボット PC でビルド（注意は docker/README.md）
+LIGHTNAV_BUILD_ON=robot LIGHTNAV_ROBOT_HOST=... scripts/deploy.sh --dry-run [git-ref] # 動きを確かめる（ssh・docker は使わない。git fetch origin はする。作業ツリーはきれいに）
 ```
 
 ライセンス: Apache-2.0
 
 障害物監視の死角と記憶の設定は [lightnav_obstacle_monitor の README](src/lightnav_obstacle_monitor/README.md) を参照。LiDAR 高さ 0.66 m、最下段 −30.67° の地面の死角は約 1.12 m、ドライバの min_range は 0.9 m。
+
+走りながらパッドのボタンで waypoint を登録（RB）・取り消し（LB）する `gamepad_waypoints` は [lightnav_mission の README](src/lightnav_mission/README.md) と [docker/README.md](docker/README.md) を参照（Issue #109）。

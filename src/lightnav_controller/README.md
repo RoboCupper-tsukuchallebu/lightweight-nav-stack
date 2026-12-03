@@ -35,7 +35,7 @@ Runtime parameters are applied between control cycles without resetting the held
 | Tuning (both directions) | `lookahead_m`, `search_window_m`, `nearest_max_heading_difference_rad`, `v_max`, `v_slow`, `w_max`, `w_rotate`, `v_avoid`, `k_end`, `goal_tolerance_m`, `rotate_in_place_heading_threshold_rad`, `w_path`, `w_heading`, `w_smooth`, `arc_candidate_count`, `stuck_timeout_s` |
 | Safety (at most startup value) | `v_min`, `max_path_deviation_m`, `pose_timeout_s`, `obstacle_status_timeout_s`, `grid_timeout_s`, `arc_step_m`, `rejoin_distance_m` |
 | Safety (at least startup value) | `avoid_trigger_m`, `avoid_release_m`, `arc_length_m`, `avoid_release_hold_s` |
-| Read-only after construction | `grid_frame`, `control_hz`, `arc_markers_rate_hz`, `use_sim_time` |
+| Read-only after construction | `grid_frame`, `control_hz`, `arc_markers_rate_hz`, `clear_memory_on_stuck`, `clear_memory_min_interval_s`, `clear_memory_service`, `clear_memory_hold_s`, `use_sim_time` |
 
 All numeric values must be finite and positive; `arc_candidate_count` must be a positive integer. Safety values require a finite startup baseline and may return to that baseline. Set related parameters in an order that preserves the constraints: the `set_parameters` service validates each value separately.
 
@@ -45,6 +45,23 @@ The user decision in Issue #1 (2026-11-09) permits rotation without checking the
 The existing safety gate still stops all commands when its forward stop zone is occupied. Its acceleration limits can leave a temporary forward output while transitioning from driving to an in-place rotation command.
 
 Avoidance takes priority over heading alignment, including during STUCK rotation. If the stop zone is occupied, the unchanged safety gate stops even an in-place rotation; recovery can therefore remain blocked until the zone clears. A change to that gate requires user confirmation.
+
+### Clearing the obstacle memory on STUCK
+
+User decision 2026-11-30 (Issue #79): when the controller reports STUCK it calls `~/clear_memory` (`std_srvs/Trigger`) of `obstacle_monitor`, so cells that only the memory still holds (for example after an in-place rotation shifted them) stop blocking the path. obstacle_monitor then reports `obstacle_memory_reset` (input stale) for `memory_reset_report_s` (default 2 s): the safety gate and the controller stop (`OBSTACLE_STALE`) and decide again on fresh frames.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `clear_memory_on_stuck` | `true` | Call the service when STUCK. `false` disables the call |
+| `clear_memory_min_interval_s` | 30.0 | Minimum time between two calls (s, steady clock). Finite and positive |
+| `clear_memory_service` | `/obstacle_monitor/clear_memory` | Service name. Must not be empty |
+| `clear_memory_hold_s` | 3.0 | How long the avoid layer keeps its waiting start after a call (s). Longer than obstacle_monitor `memory_reset_report_s` (2.0) plus the time the grid needs to come back. Finite and positive |
+
+- At most one call per STUCK episode (an unbroken run of STUCK cycles) and at least `clear_memory_min_interval_s` between calls. A new episode inside the interval waits and calls once the interval has passed, if it is still STUCK. The stale report after a clear ends the episode, so a robot that is STUCK again after it calls again at most every `clear_memory_min_interval_s`.
+- If the service is not available, a warning is logged (throttled) and the call is retried on later cycles of the same episode.
+- Each call is logged as a warning (`STUCK: requesting obstacle memory clear`), and the response as info (success) or warning (failure). `FollowStatus` has no field for it (adding one changes the message contract of Issue #1).
+- The clear does not delay STUCK or its rotation (user decision 2026-11-30). The stale report stops the robot (`OBSTACLE_STALE`) and the grid is missing for a while, which normally restarts the wait of the avoid layer. After a call the avoid layer keeps the waiting start for `clear_memory_hold_s`: if the path is still blocked when the inputs return, the wait resumes from the original start with the same rotation direction. With the defaults: BLOCKED at 0 s, STUCK and the call at 10 s, stale until about 12 s, rotation at about 12 s as without the call. If `memory_reset_report_s` is longer than `stuck_rotate_after_s`, the rotation starts when the stale report ends (the safety gate stops every command while ObstacleStatus is stale). If the clear freed the path, the robot moves on and a later block is a new wait. `is_stuck` is false during the stale report.
+- Risk: the clear also forgets real obstacles that only the memory holds, such as a low object within the LiDAR minimum range in front of the robot. After the stale period the robot can drive towards it. Set `clear_memory_on_stuck: false` where that is not acceptable.
 
 ### Nearest point search and path direction
 
