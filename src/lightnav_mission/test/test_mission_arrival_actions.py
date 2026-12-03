@@ -321,3 +321,59 @@ def test_a_valid_goal_with_every_supported_action_is_accepted(rig):
         waypoint(4.0),
     ])
     assert goal_handle.accepted
+
+
+def requested_x_positions(harness, call_index):
+    return [requested.x for requested in harness.planner_requests[call_index].waypoints]
+
+
+def test_a_default_goal_is_planned_as_one_segment_through_every_waypoint(rig):
+    _mission, harness = rig
+    harness.send_waypoint_goal([waypoint(5.0), waypoint(WAYPOINT_X), waypoint(FINAL_X)])
+    assert wait_until(lambda: harness.non_empty_paths())
+    assert requested_x_positions(harness, 0) == [5.0, WAYPOINT_X, FINAL_X]
+
+
+def test_the_route_to_a_stopping_waypoint_ends_there_so_the_controller_decelerates_into_it(rig):
+    """止まる点で経路が終わる（最後の点の今の動き）。点を通り過ぎた先まで一続きに計画しない。"""
+    _mission, harness = rig
+    feedback_log = []
+    goal_handle = harness.send_waypoint_goal([
+        waypoint(5.0),
+        waypoint(WAYPOINT_X, arrival_action=Waypoint.ARRIVAL_WAIT, wait_s=0.5),
+        waypoint(15.0),
+        waypoint(FINAL_X)], feedback_log)
+    assert wait_until(lambda: harness.non_empty_paths())
+    assert requested_x_positions(harness, 0) == [5.0, WAYPOINT_X]
+    assert harness.non_empty_paths()[0].path.poses[-1].pose.position.x == WAYPOINT_X
+    arrive_at(harness, 5.0)
+    assert wait_until(lambda: ("FOLLOWING", 1) in feedback_log)  # 点 0 を通過して点 1 へ
+    arrive_at(harness, WAYPOINT_X)
+    assert wait_until(lambda: planned_requests_after(harness, 2))
+    assert requested_x_positions(harness, 1) == [15.0, FINAL_X]  # 次の区間は次の止まる点（最後）まで
+    arrive_at(harness, 15.0)
+    assert wait_until(lambda: ("FOLLOWING", 3) in feedback_log)
+    arrive_at(harness, FINAL_X)
+    assert harness.result_of(goal_handle).result.reached_count == 4
+
+
+def test_a_stopping_waypoint_is_not_reached_at_0_7_m_but_is_at_0_4_m(rig):
+    mission, harness = rig
+    harness.send_waypoint_goal(two_waypoints({"arrival_action": Waypoint.ARRIVAL_STOP}))
+    assert wait_until(lambda: harness.non_empty_paths())
+    arrive_at(harness, WAYPOINT_X - 0.7)
+    time.sleep(0.5)
+    assert mission._state.value == "FOLLOWING" and len(harness.planner_requests) == 1
+    arrive_at(harness, WAYPOINT_X - 0.4)
+    assert wait_until(lambda: planned_requests_after(harness, 2))
+
+
+def test_an_explicit_arrival_radius_on_a_stopping_waypoint_wins(rig):
+    _mission, harness = rig
+    harness.send_waypoint_goal(two_waypoints({"arrival_action": Waypoint.ARRIVAL_STOP, "arrival_radius_m": 0.2}))
+    assert wait_until(lambda: harness.non_empty_paths())
+    arrive_at(harness, WAYPOINT_X - 0.4)
+    time.sleep(0.5)
+    assert len(harness.planner_requests) == 1
+    arrive_at(harness, WAYPOINT_X - 0.1)
+    assert wait_until(lambda: planned_requests_after(harness, 2))

@@ -33,6 +33,7 @@ from lightnav_mission.mission_logic import (
     is_heading_aligned,
     is_stopping_arrival,
     next_state,
+    segment_end_index,
     should_replan_on_large_correction,
     update_no_motion,
     validate_plan_response,
@@ -382,7 +383,7 @@ class MissionNode(LifecycleNode):
     def _begin_plan(self, waypoints, index, parameters) -> "PendingPlan":
         """計画要求を作る。応答待ちは tick ごとに _poll_plan で行い、スレッドをブロックしない。"""
         return PendingPlan(
-            waypoints=waypoints, index=index,
+            waypoints=waypoints, index=index, segment_end=segment_end_index(waypoints, index),
             deadline_s=self._now_s() + parameters["plan_timeout_s"],
             timeout_s=parameters["plan_timeout_s"])
 
@@ -400,7 +401,7 @@ class MissionNode(LifecycleNode):
             request = PlanPath.Request()
             request.frame_id = GLOBAL_FRAME_ID
             request.start = self._latest_pose
-            request.waypoints = list(pending.waypoints[pending.index:])
+            request.waypoints = list(pending.waypoints[pending.index:pending.segment_end + 1])
             pending.future = self._plan_client.call_async(request)
         if not pending.future.done():
             if self._now_s() > pending.deadline_s:
@@ -413,7 +414,7 @@ class MissionNode(LifecycleNode):
             return "failed", f"PlanPath 失敗: {reason}", None, None
         problem = validate_plan_response(
             len(response.path.poses), response.waypoint_indices,
-            len(pending.waypoints) - pending.index)
+            pending.segment_end + 1 - pending.index)
         if problem:
             return "failed", f"PlanPath 応答が不正: {problem}", None, None
         return "done", "", response.path, list(response.waypoint_indices)
@@ -519,7 +520,7 @@ class MissionNode(LifecycleNode):
         if is_superseded:
             return self._finish(goal_handle, generation, False, "開始前に打ち切られた", index)
         pending = self._begin_plan(waypoints, index, parameters)
-        path_indices, plan_offset = None, index
+        path_indices, plan_offset, segment_end = None, index, index
         arrival: ArrivalProgress | None = None
         tracker = NoMotionTracker()
         plan_sent_s, has_resent = self._now_s(), False
@@ -596,7 +597,7 @@ class MissionNode(LifecycleNode):
                 if not self._publish_if_current(generation, path, indices):
                     continue  # 次の tick で打ち切りを検出する
                 self._transition_if_current(generation, MissionEvent.PLAN_SUCCEEDED)
-                path_indices, plan_offset = indices, pending.index
+                path_indices, plan_offset, segment_end = indices, pending.index, pending.segment_end
                 plan_sent_s, has_resent = self._now_s(), False
                 pending = None
             if path_indices is None:
@@ -622,11 +623,12 @@ class MissionNode(LifecycleNode):
             target = waypoints[index]
             distance_m = math.hypot(
                 pose.pose.position.x - target.x, pose.pose.position.y - target.y)
+            # 区間の最後の点は経路の終わりなので、最後の点と同じ扱い（最後の到達半径、距離条件だけ）にする
             radius_m = effective_arrival_radius_m(
-                target.arrival_radius_m, index == len(waypoints) - 1,
+                target.arrival_radius_m, index == segment_end,
                 parameters["default_arrival_radius_m"], parameters["final_arrival_radius_m"])
             new_index = advance_waypoint_index(
-                index, len(waypoints), distance_m, radius_m,
+                index, segment_end + 1, distance_m, radius_m,
                 status.closest_index if status is not None else None,
                 path_indices[index - plan_offset], parameters["pass_index_margin"])
             if new_index > index:
@@ -662,6 +664,7 @@ class PendingPlan:
 
     waypoints: list
     index: int
+    segment_end: int  # 計画する区間の最後の点（最初の止まる点。無ければ最後の点）
     deadline_s: float
     timeout_s: float
     future: object = None

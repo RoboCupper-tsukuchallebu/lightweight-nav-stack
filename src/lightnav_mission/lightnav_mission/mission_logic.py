@@ -103,6 +103,21 @@ def is_stopping_arrival(arrival_action: int, align_heading: bool, is_final: bool
     return align_heading or effective_arrival_action(arrival_action, is_final) != ARRIVAL_PASS
 
 
+def segment_end_index(waypoints, start_index: int) -> int:
+    """start_index 以降で最初の「止まる点」（無ければ最後の点）の番号。
+
+    経路はこの点で終わらせる。controller の減速は経路の終わりにしか効かないので、止まる点の先まで
+    一続きに計画すると、巡航速度のまま点の手前で急停止してしまう。最後の点は必ず止まる点なので、
+    全点が PASS の goal は 1 区間（従来と同じ）になる。
+    """
+    last_index = len(waypoints) - 1
+    for index in range(start_index, last_index):
+        waypoint = waypoints[index]
+        if is_stopping_arrival(waypoint.arrival_action, waypoint.align_heading, is_final=False):
+            return index
+    return last_index
+
+
 def _is_finite_number(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 

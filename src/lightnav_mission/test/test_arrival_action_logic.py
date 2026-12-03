@@ -22,6 +22,7 @@ from lightnav_mission.mission_logic import (
     is_heading_aligned,
     is_stopping_arrival,
     next_state,
+    segment_end_index,
     yaw_from_quaternion,
 )
 
@@ -164,3 +165,21 @@ def test_final_reached_from_alignment_or_wait_is_idle(state):
     assert next_state(state, MissionEvent.FINAL_REACHED) is MissionState.IDLE
     assert next_state(state, MissionEvent.CANCEL) is MissionState.IDLE
     assert next_state(state, MissionEvent.GOAL_ACCEPTED) is MissionState.PLANNING
+
+
+def test_segment_ends_at_the_first_stopping_waypoint_or_the_final_one():
+    passing = make_waypoint()
+    stopping = make_waypoint(arrival_action=ARRIVAL_STOP)
+    assert segment_end_index([passing, passing, passing], start_index=0) == 2  # 既定は全点を 1 区間
+    assert segment_end_index([passing, stopping, passing], start_index=0) == 1
+    assert segment_end_index([passing, stopping, passing], start_index=2) == 2
+    assert segment_end_index([stopping, passing, stopping], start_index=1) == 2
+    assert segment_end_index([passing, make_waypoint(arrival_action=ARRIVAL_WAIT, wait_s=1.0), passing], 0) == 1
+    assert segment_end_index([passing, make_waypoint(arrival_action=ARRIVAL_PAUSE), passing], 0) == 1
+    aligned = make_waypoint(arrival_action=ARRIVAL_STOP, align_heading=True, heading_rad=0.5)
+    assert segment_end_index([passing, aligned, passing], start_index=0) == 1
+
+
+def test_segment_starting_on_a_stopping_waypoint_ends_there():
+    stopping = make_waypoint(arrival_action=ARRIVAL_STOP)
+    assert segment_end_index([stopping, make_waypoint()], start_index=0) == 0
