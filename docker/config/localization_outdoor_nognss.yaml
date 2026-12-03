@@ -2,49 +2,16 @@
 # whose GNSS fit was poor). Select it with LIGHTNAV_LOCALIZATION_PARAMS=/config/localization_outdoor_nognss.yaml.
 #
 # Mounted read-only at /config/localization_outdoor_nognss.yaml by docker/compose.yaml. It replaces robot.yaml as params_file
-# (the files are not layered), and only the localization_node section is read: the sections of the other nodes below are
-# not used (the nodes started by `nav` read /config/robot.yaml). scripts/deploy.sh compares only config/robot.yaml of the
-# robot, not this file.
+# (the files are not layered), so only the localization_node section is here: the nodes started by `nav` read /config/robot.yaml.
+# (The X13 file of 2026-11-30 also holds copies of the other nodes' sections from that day; nothing reads them, and they no longer
+# match robot.yaml, so they are not taken.) scripts/deploy.sh compares only config/robot.yaml of the robot, not this file.
 #
-# It is the copy of the X13 file of 2026-11-30 (docker/config/field/x13-20261130/), made from robot.yaml of that day.
+# It is the X13 file of 2026-11-30 (docker/config/field/x13-20261130/), made from robot.yaml of that day; the X13 file of
+# 2026-12-02 added wheel_yaw_slip_threshold_rad and has the same localization_node values as this file.
 # Differences of localization_node from robot.yaml (src/lightnav_localization/test/test_localization_outdoor_nognss_params.py pins them):
 #   - GNSS off: gps_topic is a topic nobody publishes, allow_mapping_without_gps is true, gps_gate_mahalanobis is 10.0.
-# wheel_yaw_slip_threshold_rad (0.05) is the same as in robot.yaml: user decision 2026-12-02, wheel slip does not depend on
-# GNSS. The X13 file of 2026-11-30 did not have it, so this file differs from what ran that day by this one key.
-# Any other value changed in robot.yaml has to be changed here too.
-#
-# points_qos_reliability of obstacle_monitor also stays at its default (reliable) until tsukuchalle_drivers #19 is in.
-
-safety_gate_node:
-  ros__parameters:
-    v_max_ceiling: 0.8
-    w_max_ceiling: 0.6
-
-obstacle_monitor:
-  ros__parameters:
-    # TF comes from the description container (base_footprint); the code default is base_link.
-    base_frame: base_footprint
-    # Issue #1, user decision 2026-11-09: stop 0.3 m ahead of base_footprint (the body front is about 0.2 m ahead, so
-    # about 0.1 m from the front). The code default is 1.0 m. stop_zone_y_half_m and the slow zone keep their defaults.
-    stop_zone_x_m: 0.3
-    # Issue #1, user decision 2026-11-09: 0.3 m indoors and outdoors (default 0.5 m closed the passage in a room).
-    # The body is about 0.30 m wide, so about 0.15 m stays between an obstacle and the side of the body.
-    inflation_radius_m: 0.3
-
-controller_node:
-  ros__parameters:
-    # First runs only (Issue #35, tentative decision 6). The code defaults stay as they are.
-    v_max: 0.3
-    w_max: 0.4
-    stuck_rotate_after_s: 2.0
-    rotate_in_place_heading_threshold_rad: 1.2
-    # The controller refuses to configure without it (no code default, since it depends on the width of the course).
-    # TENTATIVE: 1.5 is the value of the contract table of Issue #1, not a measured one. Decide it from the width of
-    # the real course before the first run on a path (before 1c).
-    max_path_deviation_m: 1.5
-    # Must equal obstacle_monitor.base_frame above: the controller drops every local_grid whose frame_id differs
-    # (Issue #1). test_robot_config_frames.py of lightnav_bringup checks that the two stay equal.
-    grid_frame: base_footprint
+# wheel_yaw_slip_threshold_rad (0.05) is the same as in robot.yaml: user decision 2026-12-02, wheel slip does not depend on GNSS.
+# Any other value changed in the localization_node section of robot.yaml has to be changed here too.
 
 localization_node:
   ros__parameters:

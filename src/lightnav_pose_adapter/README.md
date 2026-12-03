@@ -16,7 +16,7 @@ when any pose value is non-finite, or when the x or y diagonal of `pose.covarian
 | `expected_frame_id` | `map` | empty disables the check |
 | `body_to_base_xyz_rpy` | `[0,0,0,0,0,0]` | T_body_base (x, y, z, roll, pitch, yaw) |
 | `map_from_odom_xy_yaw` | `[0,0,0]` | T_map_odom (x, y, yaw) |
-| `max_position_variance_m2` | `4.0` | covariance limit |
+| `max_position_variance_m2` | `4.0` | covariance limit (`docker/config/robot.yaml` sets `10000.0`, user decision 2026-12-02: the default dropped every pose after about 30 m of mapping without GNSS) |
 
 ## YAML examples
 

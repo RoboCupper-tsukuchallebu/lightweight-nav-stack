@@ -27,3 +27,7 @@ localization_node:
     # User decision 2026-12-02: 10 m (code default 50 m, which robot.yaml keeps): one lap of a room is about 25-30 m, so a
     # 50 m path gap is never reached indoors. The other loop keys stay at the code defaults.
     loop_closure_min_path_gap_m: 10.0
+    # User decision 2026-12-02 (X13): wheel slip detection indoors too, as in robot.yaml: it is a property of the wheels, not of GNSS.
+    # When an accepted LiDAR match and the wheels disagree on the yaw between keyframes by more than this, the wheel yaw
+    # sigma is widened to at least the difference (0 = off).
+    wheel_yaw_slip_threshold_rad: 0.05

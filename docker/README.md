@@ -17,9 +17,11 @@ multiple Compose projects, so the script checks `docker ps`, image names and Com
 before invoking `fastdds shm clean`. It conservatively refuses cleanup if any Compose container is running. Stop ROS
 processes outside containers too, and do not start ROS during cleanup.
 
-## Outdoors (user decision 2026-11-30)
+## Outdoors (user decisions 2026-11-30, 2026-12-02, 2026-12-03)
 
-`config/robot.yaml` is the setting used for the outdoor mapping and the waypoint runs on 2026-11-30 (X13).
+`config/robot.yaml` holds the values that ran on the X13 robot from 2026-11-30 (outdoor mapping and waypoint runs) to
+2026-12-03 (indoor tests of #105 / #110 / #118). The user decided on 2026-12-03 (PR #107) to take them as the default,
+including the speed, stop zone and memory values below. The comments in the files say which decision a value came from.
 
 - GNSS: `gps_topic: /gnss/merged`, which the `gnss_merge` service publishes from `config/gnss_merge_relay.py`: RTK
   (`/rtk/fix_all`, Float/Fix) while it arrives, the receiver's single point (`/fix_all`) when no Float/Fix came for 3 s.
@@ -27,17 +29,28 @@ processes outside containers too, and do not start ROS during cleanup.
   (`restart: unless-stopped`; it publishes no `/cmd_vel`). Without it nothing publishes `/gnss/merged`: there is no
   GNSS, and mapping waits for an origin.
   Weights `gps_std_m_by_status: [15.0, 1.0, 0.3]` (single very weak), GNSS height ignored.
-- Obstacle memory: `memory_frame: map`, `memory_max_age_s: 5`, `blind_radius_m: 0`, `memory_max_range_m: 0.1`.
-  The last one turns the memory practically off: cells in the blind spot (about 1.1 m around the body) were never
-  cleared and the robot spun in place (STUCK).
-- `config/localization_outdoor_nognss.yaml` is the `localization_node` section of `robot.yaml` of 2026-11-30 without
+- Obstacle memory (`obstacle_monitor`): `memory_frame: map`, `memory_max_age_s: 5`, `blind_radius_m: 0`,
+  `memory_max_range_m: 3.0`, `memory_unobserved_max_age_s: 10.0`. On 2026-11-30 `memory_max_range_m` was 0.1 (memory practically
+  off: cells in the blind spot were never cleared and the robot spun in place, STUCK); with #105 (the cells of the blind spot
+  expire after `memory_unobserved_max_age_s`) the X13 robot runs 3.0 since 2026-12-02.
+- Speed and zones: `v_max: 0.6`, `w_max: 0.6`, `arc_length_m: 0.8` (`controller_node`); `stop_zone_x_m: 0.5`,
+  `stop_zone_y_half_m: 0.25`, `inflation_radius_m: 0.2` (`obstacle_monitor`). `safety_gate_node` keeps `v_max_ceiling: 0.8` and
+  `w_max_ceiling: 0.6` (unchanged; `test_robot_config_defaults.py` fails when `v_max` / `w_max` go above them). The side margin of the
+  stop zone is about 0.10 m beside the body.
+- `pose_adapter_node`: `max_position_variance_m2: 10000.0` (code default 4.0): the adapter no longer drops the pose while the map is
+  built without GNSS (the default dropped every pose after about 30 m, and nav stopped with POSE_STALE).
+- Indoors (`config/localization_indoor.yaml`): `wheel_yaw_slip_threshold_rad: 0.05`, `loop_closure_enabled: true`,
+  `loop_closure_min_path_gap_m: 10.0` (user decision 2026-12-02).
+- `config/localization_outdoor_nognss.yaml` is the `localization_node` section of `robot.yaml` without
   GNSS, for localizing on a map whose GNSS fit is poor:
   `LIGHTNAV_LOCALIZATION_PARAMS=/config/localization_outdoor_nognss.yaml docker compose up -d localization`, then
   `set_initial_pose` with x, y, **z** and yaw of the start pose on the map (with z 0 the yaw match found no inliers).
-  It is not exactly `robot.yaml` minus GNSS: it has `gps_gate_mahalanobis: 10.0` (it also has
-  `wheel_yaw_slip_threshold_rad: 0.05`, user decision 2026-12-02, which the X13 file of 2026-11-30 did not);
+  It is not exactly `robot.yaml` minus GNSS: it has `gps_gate_mahalanobis: 10.0`;
   `test_localization_outdoor_nognss_params.py` pins the differences.
-  Change a value of `robot.yaml` in both files. `deploy.sh` compares only `config/robot.yaml` of the robot.
+  Change a value of the `localization_node` section of `robot.yaml` in both files. `deploy.sh` compares only `config/robot.yaml` of the robot.
+- The X13 `compose.override.yaml` (the `gnss_merge` service and the mount of `localization_outdoor_nognss.yaml`) is now in `compose.yaml`
+  (the whole `config/` directory is mounted). What is left in an override is the DDS profile (`fastdds_udp_only.xml` from a
+  directory of the robot's home): it differs per site, so it is not in the repository.
 
 ## Site tuning: `config/robot.local.yaml`
 
@@ -241,7 +254,7 @@ docker compose stop gamepad-waypoints       # SIGINT. Each press is already save
   Without it a restart makes a new file; join two files by hand (the `waypoints:` lists, the earlier run first). `./data/waypoints/*.tmp` may remain after a kill and can be deleted.
 - Do not start it twice (the same `/joy` registers in both). Two nodes make `/diagnostics` WARN (`other_nodes`).
 - An override that replaces the DDS profile (e.g. `config/field/x13-20261130/compose.override.yaml`, which mounts `fastdds_udp_only.xml` on `nav` and `localization`) must mount the same file on
-  `gamepad-waypoints`; otherwise the service uses the default profile and may not see the topics. That field record was not changed by this PR (it records the 2026-11-30 state).
+  `gnss_merge` and `gamepad-waypoints`; otherwise the service uses the default profile and may not see the topics. That field record was not changed by this PR (it records the 2026-11-30 state).
 - Undoing after `send_waypoints` does not change the running mission: it keeps the points it was sent.
 - Before the first use on a robot, check the button numbers: `ros2 topic echo /joy` in any lightnav container (or the drivers container), press RB and LB, and see that `buttons[5]` and `buttons[4]` change.
   Other pads number buttons differently (the node refuses to start with 0, 6 or 7, which drivers uses).

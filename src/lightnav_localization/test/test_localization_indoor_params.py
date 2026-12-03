@@ -53,3 +53,11 @@ def test_loop_closure_is_on_indoors_as_in_robot_yaml():
 def test_loop_closure_gap_is_short_enough_for_one_lap_of_a_room():
     """User decision 2026-12-02: a room lap is about 25-30 m, the code default of 50 m would never be reached indoors."""
     assert read_indoor_parameters()["loop_closure_min_path_gap_m"] == 10.0
+
+
+def test_wheel_slip_detection_is_on_indoors_as_in_robot_yaml():
+    """User decision 2026-12-02: wheel slip is a property of the wheels, with or without GNSS (the indoor file is not layered)."""
+    with ROBOT_PARAMS_PATH.open() as params_file:
+        robot_parameters = yaml.safe_load(params_file)["localization_node"]["ros__parameters"]
+    assert robot_parameters["wheel_yaw_slip_threshold_rad"] == 0.05
+    assert read_indoor_parameters()["wheel_yaw_slip_threshold_rad"] == 0.05
