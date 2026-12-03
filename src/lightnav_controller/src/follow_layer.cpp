@@ -5,11 +5,11 @@
 #include <limits>
 #include <utility>
 
+#include "lightnav_controller/pure_pursuit.hpp"
+
 namespace lightnav_controller {
 
 namespace {
-
-constexpr double kMinimumCurvature = 1e-3;
 
 double distanceBetween(const Point2D& first, const Point2D& second) {
   return std::hypot(first.x_m - second.x_m, first.y_m - second.y_m);
@@ -137,48 +137,19 @@ FollowResult FollowLayer::compute(const Pose2D& pose, const FollowInputs& inputs
     ++target_index;
   }
   const Point2D& target = path_points_[target_index];
-  const double delta_x_m = target.x_m - pose.x_m;
-  const double delta_y_m = target.y_m - pose.y_m;
-  const double forward_m = std::cos(pose.yaw_rad) * delta_x_m + std::sin(pose.yaw_rad) * delta_y_m;
-  const double lateral_m = -std::sin(pose.yaw_rad) * delta_x_m + std::cos(pose.yaw_rad) * delta_y_m;
-  const double squared_distance_m2 = delta_x_m * delta_x_m + delta_y_m * delta_y_m;
-  const double heading_error_rad = std::atan2(lateral_m, forward_m);
-
-  result.output.is_asserted = true;
-  result.output.reason = StopReason::kOk;
-
-  if (is_aligning_ ? std::fabs(heading_error_rad) > parameters_.rotate_in_place_heading_rad * 0.8
-                   : std::fabs(heading_error_rad) > parameters_.rotate_in_place_heading_rad) {
-    is_aligning_ = true;
-    const double turn_sign = lateral_m >= 0.0 ? 1.0 : -1.0;
-    result.output.twist = Twist2D{0.0, turn_sign * parameters_.w_rotate_rps};
-    return result;
-  }
-  is_aligning_ = false;
-  if (inputs.is_stop_zone_occupied) {
-    result.output.is_asserted = false;
-    result.output.reason = StopReason::kBlocked;
-    return result;
-  }
-  if (squared_distance_m2 < kMinimumCurvature * kMinimumCurvature) {
-    result.output.is_asserted = false;
-    result.output.reason = StopReason::kBlocked;
-    return result;
-  }
-
-  const double curvature_per_m = 2.0 * lateral_m / squared_distance_m2;
-  const double curve_limit_mps =
-      std::min(parameters_.v_max_mps,
-               parameters_.w_max_rps / std::max(std::fabs(curvature_per_m), kMinimumCurvature));
-  // The v_min floor does not apply near the end, where k_end must reach 0.
-  double linear_mps = std::min(std::max(curve_limit_mps, parameters_.v_min_mps),
-                               parameters_.k_end_per_s * result.remaining_distance_m);
-  if (inputs.is_slow_zone_occupied) {
-    linear_mps = std::min(linear_mps, parameters_.v_slow_mps);
-  }
-  const double angular_rps = std::clamp(linear_mps * curvature_per_m, -parameters_.w_max_rps,
-                                        parameters_.w_max_rps);
-  result.output.twist = Twist2D{linear_mps, angular_rps};
+  PurePursuitParameters pursuit_parameters;
+  pursuit_parameters.v_max_mps = parameters_.v_max_mps;
+  pursuit_parameters.v_min_mps = parameters_.v_min_mps;
+  pursuit_parameters.v_slow_mps = parameters_.v_slow_mps;
+  pursuit_parameters.w_max_rps = parameters_.w_max_rps;
+  pursuit_parameters.w_rotate_rps = parameters_.w_rotate_rps;
+  pursuit_parameters.k_end_per_s = parameters_.k_end_per_s;
+  pursuit_parameters.rotate_in_place_heading_rad = parameters_.rotate_in_place_heading_rad;
+  const PurePursuitResult pursuit = computePurePursuit(
+      pose, target, result.remaining_distance_m, is_aligning_, inputs.is_stop_zone_occupied,
+      inputs.is_slow_zone_occupied, pursuit_parameters);
+  is_aligning_ = pursuit.is_aligning;
+  result.output = pursuit.output;
   return result;
 }
 

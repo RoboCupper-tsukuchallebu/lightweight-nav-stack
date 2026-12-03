@@ -17,7 +17,10 @@ add_library(lightnav_controller_core
   src/freshness.cpp
   src/stuck_memory_clear.cpp
   src/grid_path_search.cpp
-  src/local_goal.cpp)
+  src/local_goal.cpp
+  src/local_plan_layer.cpp
+  src/path_geometry.cpp
+  src/pure_pursuit.cpp)
 target_include_directories(lightnav_controller_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
@@ -54,7 +57,7 @@ if(BUILD_TESTING)
   # conda gtest headers in the pixi env, so link the installed GTest instead.
   find_package(ament_cmake_test REQUIRED)
   find_package(GTest REQUIRED)
-  foreach(test_name test_follow_layer test_avoid_layer test_arbitrate test_freshness test_stuck_memory_clear test_grid_path_search test_local_goal)
+  foreach(test_name test_follow_layer test_avoid_layer test_arbitrate test_freshness test_stuck_memory_clear test_grid_path_search test_local_goal test_local_plan_layer)
     add_executable(${test_name} test/${test_name}.cpp)
     target_link_libraries(${test_name} lightnav_controller_core GTest::gtest GTest::gtest_main)
     target_compile_options(${test_name} PRIVATE -Wall -Wextra -Werror)
