@@ -20,6 +20,7 @@ from lightnav_mission.mission_logic import (
     has_elapsed,
     is_stopping_arrival,
     next_state,
+    quaternion_from_yaw,
     segment_end_index,
 )
 
@@ -83,12 +84,12 @@ def test_unsupported_features_are_manual_and_profile():
     assert "profile" in find_unsupported_feature(make_waypoint(profile="narrow"))
     for action in (ARRIVAL_STOP, ARRIVAL_WAIT, ARRIVAL_PAUSE):
         aligned = make_waypoint(arrival_action=action, align_heading=True, heading_rad=1.0)
-        assert "align_heading" in find_unsupported_feature(aligned)
+        assert find_unsupported_feature(aligned) is None  # 向き合わせは controller の turn in place で実行する
 
 
-def test_alignment_is_rejected_for_the_whole_goal():
+def test_alignment_with_a_stopping_action_is_accepted_for_the_whole_goal():
     waypoints = [make_waypoint(arrival_action=ARRIVAL_STOP, align_heading=True, heading_rad=1.0), make_waypoint()]
-    assert "waypoints[0]" in find_goal_problem(waypoints, start_index=1)
+    assert find_goal_problem(waypoints, start_index=0) is None
 
 
 def test_goal_problem_names_the_waypoint_index():
@@ -144,9 +145,40 @@ def test_wait_resumed_is_ignored_outside_paused():
         assert next_state(state, MissionEvent.WAIT_RESUMED) is state
 
 
-def test_the_alignment_state_is_not_offered():
-    """向き合わせは未対応なので、ALIGNING 状態は持たない（Issue #108 の feedback の追加は WAITING だけ）。"""
-    assert "ALIGNING" not in {state.value for state in MissionState}
+def test_alignment_then_wait_then_done():
+    state = next_state(MissionState.FOLLOWING, MissionEvent.ALIGN_STARTED)
+    assert state is MissionState.ALIGNING
+    state = next_state(state, MissionEvent.WAIT_STARTED)
+    assert state is MissionState.WAITING
+    assert next_state(state, MissionEvent.ARRIVAL_COMPLETED) is MissionState.PLANNING
+
+
+def test_alignment_done_goes_to_planning_or_finishes():
+    assert next_state(MissionState.ALIGNING, MissionEvent.ARRIVAL_COMPLETED) is MissionState.PLANNING
+    assert next_state(MissionState.ALIGNING, MissionEvent.FINAL_REACHED) is MissionState.IDLE
+
+
+def test_pause_during_alignment_is_paused_and_resume_returns_to_alignment():
+    paused = next_state(MissionState.ALIGNING, MissionEvent.PAUSE)
+    assert paused is MissionState.PAUSED
+    assert next_state(paused, MissionEvent.ALIGN_RESUMED) is MissionState.ALIGNING
+
+
+def test_alignment_is_left_at_once_by_cancel_abort_and_a_new_goal():
+    assert next_state(MissionState.ALIGNING, MissionEvent.CANCEL) is MissionState.IDLE
+    assert next_state(MissionState.ALIGNING, MissionEvent.ABORT) is MissionState.IDLE
+    assert next_state(MissionState.ALIGNING, MissionEvent.GOAL_ACCEPTED) is MissionState.PLANNING
+
+
+def test_align_resumed_is_ignored_outside_paused():
+    for state in (MissionState.IDLE, MissionState.PLANNING, MissionState.FOLLOWING, MissionState.ALIGNING):
+        assert next_state(state, MissionEvent.ALIGN_RESUMED) is state
+
+
+def test_quaternion_from_yaw_round_trips_through_the_yaw():
+    for yaw_rad in (0.0, 1.0, -2.5, math.pi - 0.01, 7.0):
+        _x, _y, z, w = quaternion_from_yaw(yaw_rad)
+        assert math.atan2(math.sin(yaw_rad), math.cos(yaw_rad)) == pytest.approx(2.0 * math.atan2(z, w))
 
 
 def test_final_reached_from_a_wait_is_idle():

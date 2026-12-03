@@ -1,21 +1,26 @@
 """到着時の行動（PASS / STOP / WAIT / PAUSE）の mission_node 試験（Issue #108 PR 1）。
 
-向き合わせ（align_heading）は controller が対応するまで送信時に拒否する（拒否の試験だけを持つ）。
+向き合わせ（align_heading）は、その場で回る指示（`PathWithId.is_turn_in_place`、1 点の経路で最後の姿勢が向き）を
+出し、controller が合ったと返す（その path_id の FollowStatus が AT_PATH_END）まで ALIGNING で待つ。
 
-fake の PlanPath サーバと姿勢で動かす。姿勢（pose_x）を試験が動かして「到着」を作る。
+fake の PlanPath サーバと姿勢で動かす。姿勢（pose_x, pose_yaw_rad）を試験が動かして「到着」を作る。
 fake の planner は waypoint ごとに index 1..n の経路を返し、停止指示は poses が空の経路。
+fake の controller（Harness._publish_turn_status）は、向き合わせの指示に対し、姿勢の向きが目標の 0.1 rad 以内で
+AT_PATH_END を返す。向き合わせの指示は is_turn_in_place が true の経路で見分ける。
 """
 
+import math
 import time
 
 import pytest
 from action_msgs.msg import GoalStatus
 from test_mission_node import call_trigger, wait_until
 
-from lightnav_msgs.msg import Waypoint
+from lightnav_msgs.msg import FollowStatus, Waypoint
 
 WAYPOINT_X = 10.0
 FINAL_X = 20.0
+HEADING_RAD = 1.0
 
 
 def waypoint(x, **fields):
@@ -220,6 +225,211 @@ def test_a_new_goal_preempts_a_wait(rig):
     assert wait_until(lambda: mission._state.value == "FOLLOWING")
 
 
+def turn_paths(harness):
+    """向き合わせの指示（その場で回る 1 点の経路）。"""
+    return [path for path in list(harness.received_paths) if path.is_turn_in_place and path.path.poses]
+
+
+def aligned_stop_after(harness, turn_path):
+    """向き合わせの指示のあとに出た停止指示（poses が空）の path_id。無ければ None。"""
+    for path in list(harness.received_paths):
+        if path.path_id > turn_path.path_id and not path.path.poses:
+            return path.path_id
+    return None
+
+
+def aligned_goal(**fields):
+    return two_waypoints({
+        "arrival_action": Waypoint.ARRIVAL_STOP, "align_heading": True, "heading_rad": HEADING_RAD, **fields})
+
+
+def test_alignment_publishes_a_turn_in_place_path_then_plans_the_rest_when_the_controller_says_aligned(rig):
+    mission, harness = rig
+    harness.is_turn_status_enabled = False  # controller はまだ合ったと言わない
+    feedback_log = []
+    goal_handle = start_and_arrive(harness, aligned_goal(), feedback_log)
+    assert wait_until(lambda: mission._state.value == "ALIGNING")
+    assert wait_until(lambda: turn_paths(harness))
+    turn_path = turn_paths(harness)[0]
+    assert len(turn_path.path.poses) == 1 and not turn_path.waypoint_indices
+    orientation = turn_path.path.poses[0].pose.orientation
+    assert 2.0 * math.atan2(orientation.z, orientation.w) == pytest.approx(HEADING_RAD)
+    assert turn_path.path.poses[0].pose.position.x == pytest.approx(WAYPOINT_X)
+    time.sleep(0.5)
+    assert mission._state.value == "ALIGNING" and len(harness.planner_requests) == 1
+    harness.pose_yaw_rad = HEADING_RAD - 0.05  # fake の controller の許容（0.1 rad）の内
+    harness.is_turn_status_enabled = True
+    assert wait_until(lambda: planned_requests_after(harness, 2))
+    assert ("ALIGNING", 0) in feedback_log
+    assert aligned_stop_after(harness, turn_path) is not None  # 回り終えたら向き合わせの指示を止める
+    assert wait_until(lambda: mission._state.value == "FOLLOWING")
+    arrive_at(harness, FINAL_X)
+    assert harness.result_of(goal_handle).result.reached_count == 2
+
+
+def test_alignment_is_not_complete_while_the_controller_has_not_said_aligned(rig):
+    """合否の判定は controller の 1 か所だけ。mission は姿勢の向きを自分では見ない。"""
+    mission, harness = rig
+    harness.is_turn_status_enabled = False
+    start_and_arrive(harness, aligned_goal())
+    harness.pose_yaw_rad = HEADING_RAD  # 向きは合っていても、controller が言わなければ完了にしない
+    assert wait_until(lambda: mission._state.value == "ALIGNING")
+    time.sleep(0.6)
+    assert mission._state.value == "ALIGNING" and len(harness.planner_requests) == 1
+
+
+def test_a_stale_path_end_of_an_older_path_does_not_complete_the_alignment(rig):
+    mission, harness = rig
+    harness.is_turn_status_enabled = False
+    start_and_arrive(harness, aligned_goal())
+    assert wait_until(lambda: turn_paths(harness))
+    turn_path = turn_paths(harness)[0]
+    for older_path_id in (turn_path.path_id - 1, turn_path.path_id + 5):
+        message = FollowStatus(session_id=turn_path.session_id, path_id=older_path_id, state=FollowStatus.AT_PATH_END)
+        harness.status_publisher.publish(message)
+    time.sleep(0.6)
+    assert mission._state.value == "ALIGNING" and len(harness.planner_requests) == 1
+
+
+def test_already_aligned_passes_through_alignment_without_a_timeout(rig):
+    _mission, harness = rig
+    harness.pose_yaw_rad = HEADING_RAD
+    start_and_arrive(harness, aligned_goal())
+    assert wait_until(lambda: planned_requests_after(harness, 2))
+
+
+def test_alignment_never_times_out_and_keeps_waiting_while_the_controller_cannot_turn(rig):
+    """障害物で safety_gate・controller が止めていても、時間切れにせず、勝手に次へ進まず、abort も PAUSED もしない。
+
+    状態は feedback の ALIGNING のまま（follow_state に BLOCKED が出る）。理由は controller の状態が変わったときにログへ出る。
+    """
+    mission, harness = rig
+    harness.is_turn_status_enabled = False
+    feedback_log = []
+    goal_handle = start_and_arrive(harness, aligned_goal(), feedback_log)
+    assert wait_until(lambda: turn_paths(harness))
+    turn_path = turn_paths(harness)[0]
+    blocked = FollowStatus(
+        session_id=turn_path.session_id, path_id=turn_path.path_id, state=FollowStatus.BLOCKED)
+    warnings = []
+    real_logger = mission.get_logger()
+
+    class RecordingLogger:
+        def warn(self, message, *args, **kwargs):
+            warnings.append(message)
+            real_logger.warning(message, *args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(real_logger, name)
+
+    mission.get_logger = lambda: RecordingLogger()
+    try:
+        deadline_s = time.monotonic() + 4.0
+        while time.monotonic() < deadline_s:
+            harness.status_publisher.publish(blocked)
+            time.sleep(0.05)
+    finally:
+        del mission.get_logger
+    assert mission._state.value == "ALIGNING"
+    assert not goal_handle.get_result_async().done()
+    assert len(harness.planner_requests) == 1  # 勝手に次へ進まない
+    assert [path for path in harness.received_paths if path.path_id > turn_path.path_id] == []  # 止める指示も出していない
+    assert ("ALIGNING", 0) in feedback_log  # 状態はビューアが読む feedback の ALIGNING のまま
+    assert any("向き合わせ" in message and "BLOCKED" in message for message in warnings)
+    # 障害物が無くなって向きが合えば、そのまま次へ進む
+    harness.pose_yaw_rad = HEADING_RAD
+    harness.is_turn_status_enabled = True
+    assert wait_until(lambda: planned_requests_after(harness, 2))
+
+
+def test_alignment_has_no_timeout_parameter(rig):
+    mission, _harness = rig
+    assert not any("align" in name for name in mission._mission_parameters)
+
+
+def test_alignment_then_wait_then_continue(rig):
+    mission, harness = rig
+    feedback_log = []
+    harness.is_turn_status_enabled = False
+    start_and_arrive(harness, aligned_goal(arrival_action=Waypoint.ARRIVAL_WAIT, wait_s=0.6), feedback_log)
+    assert wait_until(lambda: mission._state.value == "ALIGNING")
+    harness.pose_yaw_rad = HEADING_RAD
+    harness.is_turn_status_enabled = True
+    assert wait_until(lambda: mission._state.value == "WAITING")
+    assert wait_until(lambda: planned_requests_after(harness, 2))
+    states = [state for state, _index in feedback_log]
+    assert states.index("ALIGNING") < states.index("WAITING")
+
+
+def test_alignment_then_pause_action_pauses_after_the_turn(rig):
+    mission, harness = rig
+    harness.is_turn_status_enabled = False
+    start_and_arrive(harness, aligned_goal(arrival_action=Waypoint.ARRIVAL_PAUSE))
+    assert wait_until(lambda: mission._state.value == "ALIGNING")
+    harness.pose_yaw_rad = HEADING_RAD
+    harness.is_turn_status_enabled = True
+    assert wait_until(lambda: mission._state.value == "PAUSED")
+    assert len(harness.planner_requests) == 1
+    assert call_trigger(harness, harness.resume_client).success
+    assert wait_until(lambda: planned_requests_after(harness, 2))
+
+
+def test_alignment_at_the_final_waypoint_finishes_after_it(rig):
+    mission, harness = rig
+    harness.is_turn_status_enabled = False
+    goal_handle = harness.send_waypoint_goal([waypoint(
+        WAYPOINT_X, arrival_action=Waypoint.ARRIVAL_STOP, align_heading=True, heading_rad=HEADING_RAD)])
+    assert wait_until(lambda: harness.non_empty_paths())
+    arrive_at(harness, WAYPOINT_X)
+    assert wait_until(lambda: mission._state.value == "ALIGNING")
+    time.sleep(0.4)
+    assert mission._state.value == "ALIGNING"  # 回り終えるまで成功にしない
+    harness.pose_yaw_rad = HEADING_RAD
+    harness.is_turn_status_enabled = True
+    result = harness.result_of(goal_handle).result
+    assert result.success and result.reached_count == 1
+    assert wait_until(lambda: harness.received_paths[-1].path.poses == [])
+
+
+def test_pause_during_alignment_stops_and_resume_turns_again_instead_of_skipping(rig):
+    mission, harness = rig
+    harness.is_turn_status_enabled = False
+    start_and_arrive(harness, aligned_goal())
+    assert wait_until(lambda: mission._state.value == "ALIGNING")
+    assert call_trigger(harness, harness.pause_client).success
+    assert wait_until(lambda: mission._state.value == "PAUSED")
+    assert wait_until(lambda: harness.received_paths[-1].path.poses == [])  # 回るのを止めた（届くまで待つ）
+    turns_before = len(turn_paths(harness))
+    assert call_trigger(harness, harness.resume_client).success
+    assert wait_until(lambda: mission._state.value == "ALIGNING")
+    assert wait_until(lambda: len(turn_paths(harness)) > turns_before)  # もう一度回る指示を出す
+    assert len(harness.planner_requests) == 1  # 向き合わせを飛ばして次の点へ進まない
+    harness.pose_yaw_rad = HEADING_RAD
+    harness.is_turn_status_enabled = True
+    assert wait_until(lambda: planned_requests_after(harness, 2))
+
+
+def test_cancel_during_alignment_stops_and_is_canceled(rig):
+    mission, harness = rig
+    harness.is_turn_status_enabled = False
+    goal_handle = start_and_arrive(harness, aligned_goal())
+    assert wait_until(lambda: mission._state.value == "ALIGNING")
+    goal_handle.cancel_goal_async()
+    assert harness.result_of(goal_handle).status == GoalStatus.STATUS_CANCELED
+    assert wait_until(lambda: harness.received_paths[-1].path.poses == [])
+    assert not harness.received_paths[-1].is_turn_in_place
+
+
+def test_a_new_goal_preempts_an_alignment(rig):
+    mission, harness = rig
+    harness.is_turn_status_enabled = False
+    start_and_arrive(harness, aligned_goal())
+    assert wait_until(lambda: mission._state.value == "ALIGNING")
+    harness.send_waypoint_goal([waypoint(5.0), waypoint(6.0)])
+    assert wait_until(lambda: mission._state.value == "FOLLOWING")
+    assert wait_until(lambda: not harness.received_paths[-1].is_turn_in_place)  # 新しい経路は向き合わせではない
+
+
 @pytest.mark.parametrize("fields", [
     {"arrival_action": 5},
     {"arrival_action": 255},
@@ -228,10 +438,6 @@ def test_a_new_goal_preempts_a_wait(rig):
     {"arrival_action": Waypoint.ARRIVAL_WAIT, "wait_s": 601.0},
     {"arrival_action": Waypoint.ARRIVAL_WAIT, "wait_s": float("nan")},
     {"arrival_action": Waypoint.ARRIVAL_STOP, "align_heading": True, "heading_rad": float("nan")},
-    # 向き合わせは controller にその場で向きを合わせるモードができるまで未対応（PR #131 のレビュー）
-    {"arrival_action": Waypoint.ARRIVAL_STOP, "align_heading": True, "heading_rad": 1.0},
-    {"arrival_action": Waypoint.ARRIVAL_WAIT, "wait_s": 1.0, "align_heading": True, "heading_rad": 1.0},
-    {"arrival_action": Waypoint.ARRIVAL_PAUSE, "align_heading": True, "heading_rad": -2.0},
     {"arrival_action": Waypoint.ARRIVAL_MANUAL},
     {"profile": "narrow"},
 ])
@@ -253,7 +459,7 @@ def test_a_valid_goal_with_every_supported_action_is_accepted(rig):
     goal_handle = harness.send_waypoint_goal([
         waypoint(1.0, arrival_action=Waypoint.ARRIVAL_STOP),
         waypoint(2.0, arrival_action=Waypoint.ARRIVAL_WAIT, wait_s=600.0),
-        waypoint(3.0, arrival_action=Waypoint.ARRIVAL_PAUSE),
+        waypoint(3.0, arrival_action=Waypoint.ARRIVAL_PAUSE, align_heading=True, heading_rad=-2.0),
         waypoint(4.0),
     ])
     assert goal_handle.accepted
