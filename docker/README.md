@@ -117,19 +117,29 @@ repository.
 
 ```
 # ~/.ssh/config on the machine that runs deploy.sh
+Host lightnav-jump
+    HostName <jump host>
+    User <user on the jump host>
+    BatchMode yes
+    ConnectTimeout 10
 Host lightnav-build
     HostName <address of the build machine, as the jump host sees it>
     User <user on the build machine>
-    ProxyJump <user>@<jump host>
+    ProxyJump lightnav-jump
 ```
 
 ```
 LIGHTNAV_BUILD_HOST=lightnav-build LIGHTNAV_ROBOT_HOST=<ssh destination> scripts/deploy.sh [git-ref]
 ```
 
-- Check it first: `ssh -o BatchMode=yes lightnav-build uname -m` must print `x86_64` without asking anything. The script uses
-  `BatchMode=yes`, so both hops need key authentication (no password prompt).
-- `LIGHTNAV_SSH_CONNECT_TIMEOUT` applies to each hop; raise it if the jump host is slow to answer.
+- The `-o` options of the script (`BatchMode=yes`, `ConnectTimeout=${LIGHTNAV_SSH_CONNECT_TIMEOUT}`, `ServerAlive...`) apply to
+  the build machine only, not to the jump host (`man ssh`, `-J`: options on the command line generally apply to the
+  destination, not to the jump hosts). So the jump host has its own `Host` entry with `BatchMode yes` and `ConnectTimeout`:
+  without them a jump host that does not answer is not given up after the script's time-out, and an unknown host key or a
+  password prompt of the jump host waits for input.
+- Both hops need key authentication, and both host keys must already be in `known_hosts` (connect once by hand).
+- Check it first: `ssh -o BatchMode=yes -o ConnectTimeout=10 lightnav-build uname -m` must print `x86_64` without asking
+  anything.
 - The image goes build machine -> this machine -> robot (`docker save | docker load`), so the robot never needs to reach the
   build machine.
 - The build machine clones the URL of `git remote get-url origin` of this machine. With an `https://` URL it needs no GitHub key;
