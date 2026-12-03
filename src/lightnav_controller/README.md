@@ -52,7 +52,7 @@ A path with `is_turn_in_place = true` is not followed. The controller turns the 
 
 - Command: linear 0, angular `±min(w_rotate, w_max)` toward the shorter way (exactly opposite turns left). The command is constant-speed, so the unchanged safety gate stays the only rate limiter.
 - Done: when the heading error is within `align_heading_tolerance_rad` (default 0.1 rad, tuning in both directions) the status is `AT_PATH_END` for that `path_id` and the command is a hard stop. The state is kept until the next accepted path, so a jitter of the pose yaw does not start another turn. There is no timeout: it turns until aligned.
-- Obstacles: the avoid layer is not evaluated during a turn. While the stop zone is occupied the controller holds still (`BLOCKED`, hard stop) and turns again when it clears; with stale `ObstacleStatus` it reports `OBSTACLE_STALE`, with a stale pose `POSE_STALE`. Unlike the follow layer's rotation (which ignores the stop zone and relies on safety_gate), the turn holds by itself as well. safety_gate is unchanged.
+- Obstacles: the avoid layer and the local plan layer (when `local_plan_enabled`) are not evaluated during a turn; the local plan layer is reset. While the stop zone is occupied the controller holds still (`BLOCKED`, hard stop) and turns again when it clears; with stale `ObstacleStatus` it reports `OBSTACLE_STALE`, with a stale pose `POSE_STALE`. Unlike the follow layer's rotation (which ignores the stop zone and relies on safety_gate), the turn holds by itself as well. safety_gate is unchanged.
 - Ending: any newly accepted path (a stop path with empty poses, a new plan, another turn) replaces the turn, so pause, cancel and a new goal of mission stop it at once.
 
 ### Clearing the obstacle memory on STUCK
