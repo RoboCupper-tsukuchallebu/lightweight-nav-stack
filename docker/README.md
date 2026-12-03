@@ -278,3 +278,25 @@ docker compose stop gamepad-waypoints       # SIGINT. Each press is already save
 - Undoing after `send_waypoints` does not change the running mission: it keeps the points it was sent.
 - Before the first use on a robot, check the button numbers: `ros2 topic echo /joy` in any lightnav container (or the drivers container), press RB and LB, and see that `buttons[5]` and `buttons[4]` change.
   Other pads number buttons differently (the node refuses to start with 0, 6 or 7, which drivers uses).
+
+## Pausing with Y and leaving a manual segment with X (`gamepad-mission-buttons`, Issue #108)
+
+The `gamepad-mission-buttons` service of compose runs `ros2 launch lightnav_mission gamepad_mission_buttons.launch.py` (no launch arguments):
+**Y (button 3) calls `/lightnav/mission/pause` and X (button 2) calls `/lightnav/mission/resume_manual`.** mission decides whether to accept;
+the node publishes only `/diagnostics` and never touches `/cmd_vel` or a mission goal. Details: `src/lightnav_mission/README.md`.
+
+```
+docker compose up -d gamepad-mission-buttons
+docker compose logs -f gamepad-mission-buttons    # accepted / refused (with the reason of mission) / unavailable
+docker compose stop gamepad-mission-buttons       # SIGINT
+```
+
+- **X makes the robot drive by itself.** It is accepted only while mission is `MANUAL` (it stopped at a waypoint with `arrival_action: manual`):
+  mission plans from the current pose to the next waypoint and the robot starts moving. Release the deadman (A) before pressing X; while A is held,
+  teleop wins in twist_mux (priority 100 over nav 10) and nav takes over 0.5 s after A is released. X does not resume `PAUSED`: resume from the viewer.
+- mission refuses X when localization is `LOST`, `INPUT_STALE`, `INITIALIZING` or not received, or the pose is stale; the reason is in the log and in `/diagnostics`.
+- Y pauses `FOLLOWING`, `PLANNING`, `ALIGNING` and `WAITING`. It is refused in `IDLE` and `MANUAL` (the robot is already stopped there).
+- It needs `/joy` (the drivers container) and `nav` (the mission services). Before `nav` is up, `/diagnostics` is WARN (services not visible) and presses are reported as `unavailable`.
+- Before the first use on a robot, check the button numbers with `ros2 topic echo /joy`: Y must change `buttons[3]` and X `buttons[2]`. The node refuses to start with 0, 4, 5, 6 or 7.
+- An override that replaces the DDS profile (e.g. `config/field/x13-20261130/compose.override.yaml`) must mount the same file on `gamepad-mission-buttons` too, or it may not see the mission services.
+  That field record was not changed by this PR.

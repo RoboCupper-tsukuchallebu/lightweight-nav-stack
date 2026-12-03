@@ -25,3 +25,5 @@ LIGHTNAV_BUILD_ON=robot LIGHTNAV_ROBOT_HOST=... scripts/deploy.sh --dry-run [git
 障害物監視の死角と記憶の設定は [lightnav_obstacle_monitor の README](src/lightnav_obstacle_monitor/README.md) を参照。LiDAR 高さ 0.66 m、最下段 −30.67° の地面の死角は約 1.12 m、ドライバの min_range は 0.4 m（2026-12-03 に 0.9 m から下げた。tsukuchalle_drivers PR #47）。
 
 走りながらパッドのボタンで waypoint を登録（RB）・取り消し（LB）する `gamepad_waypoints` は [lightnav_mission の README](src/lightnav_mission/README.md) と [docker/README.md](docker/README.md) を参照（Issue #109）。
+
+パッドの Y で mission を一時停止し、X で手動区間（`arrival_action: manual`）から自動に戻す `gamepad_mission_buttons` も同じ 2 つの README を参照（Issue #108）。

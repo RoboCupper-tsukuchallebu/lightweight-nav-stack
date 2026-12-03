@@ -50,7 +50,7 @@ def test_compose_runs_the_launch_file_with_ros2_launch_and_stops_it_with_sigint(
 
     assert service["command"] == ["ros2", "launch", "lightnav_mission", "gamepad_mission_buttons.launch.py"]
     assert service["stop_signal"] == "SIGINT"
-    assert parse_launch_arguments(service["command"][4:]) == []
+    assert list(parse_launch_arguments(service["command"][4:])) == []
     assert LAUNCH_FILE_PATH.is_file()
 
 
