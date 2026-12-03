@@ -11,6 +11,12 @@ namespace {
 constexpr double kGroundHeightToleranceMeters = 0.1;
 }
 
+bool BodyBox::contains(double xMeters, double yMeters, double zMeters) const
+{
+  return xMeters >= minXMeters && xMeters <= maxXMeters && yMeters >= minYMeters &&
+         yMeters <= maxYMeters && zMeters >= minZMeters && zMeters <= maxZMeters;
+}
+
 GridGeometry GridGeometry::fromParameters(const ObstacleMonitorParameters & parameters)
 {
   const int sideCellCount =
@@ -62,6 +68,9 @@ void ObstacleGrid::addPoint3d(double xMeters, double yMeters, double zMeters)
   if (!(zMeters <= parameters_.zMaxMeters)) {  // also drops NaN
     return;
   }
+  if (isInsideBody(xMeters, yMeters, zMeters)) {
+    return;
+  }
   const auto index = geometry_.cellIndex(xMeters, yMeters);
   if (!index) {
     return;
@@ -77,12 +86,20 @@ void ObstacleGrid::addPoint3d(double xMeters, double yMeters, double zMeters)
   }
 }
 
-void ObstacleGrid::addScanHit(double xMeters, double yMeters)
+void ObstacleGrid::addScanHit(double xMeters, double yMeters, double zMeters)
 {
+  if (isInsideBody(xMeters, yMeters, zMeters)) {
+    return;
+  }
   const auto index = geometry_.cellIndex(xMeters, yMeters);
   if (index) {
     scanHits_[*index] = 1;
   }
+}
+
+bool ObstacleGrid::isInsideBody(double xMeters, double yMeters, double zMeters) const
+{
+  return parameters_.bodyBox && parameters_.bodyBox->contains(xMeters, yMeters, zMeters);
 }
 
 bool ObstacleGrid::hasNeighborStep(std::size_t index) const

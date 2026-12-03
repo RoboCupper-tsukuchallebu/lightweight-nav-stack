@@ -27,6 +27,41 @@ LiDAR・車輪オドメトリ・GPSをGTSAMの固定長窓の姿勢グラフで�
   - **停止時の保存の制限時間は 45 秒**（`docker/compose.yaml` の `sigterm_timeout:=45`、そのあと `sigkill_timeout:=10`、全体は `stop_grace_period: 60s`）。超えるとノードは強制終了され、最後に終わった段階の地図が残る。ループ閉じ込みの途中で止められたときは段階 2 の地図。
   - ビューアのサービス画面から止めると `save_map` は呼ばれない（`docker compose stop` と同じ扱いで、ループなしの地図になる）。ループを閉じた地図が要るときは、止める前に `save_map` を呼ぶ。
 
+### `keyframes.bin` の書き方と古いファイル（Issue #127）
+
+`keyframes.bin` は、地図 3 ファイル（`map.pcd`・`trajectory.csv`・`map.yaml`）を置いたあとに、次の順で書く。
+
+1. 同じディレクトリに `keyframes.bin` が既にあれば、`keyframes.bin.stale-<UTC 日時>`（例: `keyframes.bin.stale-20261203T014500Z`。同じ名前があれば `-1`、`-2` を付ける）に名前を変える。古い `keyframes.bin` は新しい地図と食い違うので、新しい地図の横には置かない。消さず、上書きもしない。
+2. 新しい `keyframes.bin` を `keyframes.bin.tmp` に書く。
+3. `keyframes.bin.tmp` を `keyframes.bin` に rename する。
+
+こうすると、書き込み中にプロセスが殺されても、古い `keyframes.bin` が新しい地図の横に残らない。
+
+- `keyframes.bin` を書く設定（`true`）でも書かない設定（`false`、既定）でも、1 は行う。`false` のときは 2 と 3 を行わない。
+- 1 の名前変更が失敗したら、`true` でも新しい `keyframes.bin` は書かない（古い実走データを上書きで失わないため）。地図は保存され、警告をログ（`map save: ...`）に出す。2 や 3 が失敗したときも同じで、地図は残り、`keyframes.bin` は外れて警告が出る。
+- **`keyframes.bin.stale-*` は溜まる。ノードは消さない。要らなければ人が消す。**（1 回の保存は 84 MB ほどなので、SSD の空きに気をつける。）
+- 保存の途中の段階（`Localizer::save_map` の 2 段階目以降）は、最初の段階が書いた `keyframes.bin` を名前変えもせず残す。
+- 前回の保存が殺されて残った `keyframes.bin.tmp` は、次の保存が消す。
+- 「アトミック」は、書き込み中にプロセスが死ぬ場合の話で、電源断は守らない（fsync をしていない）。
+
+### `keyframes.bin` と `trajectory.csv` の突き合わせ（Issue #127）
+
+`keyframes.bin`（`map_save_keyframe_clouds: true` のとき）は `LNKF1` 形式で、キーフレームごとに `node_index`・`stamp`・点（base 座標の float32 xyz）を持つ。`trajectory.csv` には `node_index` の列が無い。**行の順番をキーフレームの `node_index` や並びと同じとみなしてはいけない**:
+
+- 姿勢を持たないキーフレームは `trajectory.csv` に行を作らない（`make_trajectory`）。
+- mapping 中に姿勢グラフの最適化が失敗して窓が再起動されると、`node_index` が 1 つ飛ぶ。合成コースで 20 秒に失敗させて測ると、71 キーフレームのうち 51 で行番号と `node_index` が食い違った（再起動より後のすべて）。
+
+`read_trajectory_csv` が返す `node_index` は行番号であり、そのまま `keyframes.bin` と組み合わせると、再起動より後のキーフレームが隣の行の姿勢で地図に置かれる。突き合わせには `match_trajectory_to_keyframes(keyframes, rows, stamp_tolerance_s)` を使う。
+
+- `stamp` が許容差以内の組を 1 対 1 で対応づけ、`node_index` をキーフレームのものに直す。
+- 対応しない行・キーフレームは一覧にして返す。近すぎて 1 つに決まらない組も、推測せず不一致にする。
+- `loop_closure_probe` もこれを使い、不一致なら終了コード 1 で止まる。
+
+`trajectory.csv` の `stamp_sec` は有効数字 12 桁で書かれる。
+
+- Unix 時間の stamp（整数部 10 桁）は 0.01 s に丸められ、`keyframes.bin`（float64 のまま）との差は最大 0.005 s になる。double の表現誤差でわずかに超える（1764000000.125 で 0.0050001 s）ので、ちょうど 0.005 s の許容差では足りない。
+- 許容差の既定は 0.01 s（`kDefaultStampToleranceSec`）。キーフレームは 1 s か 1 m 以上離れるので、近い 2 つを取り違えにくい。
+
 ## 起動
 
 ```bash
@@ -40,6 +75,8 @@ launch は lifecycle を `configure` → `activate` まで自動で進める。`
 モードでは必須で、読めない・空の場合は `configure` が失敗する。`map_yaml` は任意で、無い
 （または原点が無い）場合は GPS を無効化し `last_error` に残す。`params_file:=...` で
 `config/localization.yaml` を差し替えられる。
+
+現地で調整した値は `local_params_file:=...`（既定 `/config/robot.local.yaml`、ビューアが書く）から、`params_file` のあとに重ねて渡す（`params_file` が `robot.yaml` でも `localization_indoor.yaml` でも同じ）。同じパラメータは重ねファイルが勝つが、launch 引数の `mode`・`map_file`・`map_yaml` は重ねファイルにも勝つ。ファイルが無い・空・コメントだけのときは何もしない。重ねてよいのは `obstacle_monitor`・`controller_node`・`lightnav_mission`・`localization_node` だけで（`robot.launch.py` と同じ一覧。1 つのファイルが両方の launch に読まれ、ノードは自分以外の節を無視する。ユーザー確認待ち）、ほかのノード（`safety_gate_node`・`/**`・名前空間つきの名前など）があるとファイルのパスとノード名を示して起動を止める。値が `y`・`n`・`inf`・`1e3` のように rcl が bool や数として読みうる文字列のときも止める（引用符付きでも）。形の誤り・壊れた YAML・読めないときも止める。一度だけ読んで検査し、そのバイト列の一時コピーを渡し、sha256 と `node.parameter` を INFO で出す（`docker/README.md`）。室内用の `params_file` を選んでいても重ねファイルの `localization_node` の値が勝つ。
 
 ノード単体で動かす場合:
 
@@ -60,6 +97,26 @@ LiDAR の外部パラメータ（`base_frame→点群の frame_id`）と GPS ア
 （`base_frame→gps_frame`、既定 `gnss`）はパラメータではなく **TF から読む**。最初に必要に
 なったとき（`on_activate` 後）に lookup し、取れるまでは `INITIALIZING` のまま
 `last_error` を出す。`lidar_to_base_xyz_rpy` / `gps_antenna_xyz` パラメータは持たない。
+
+LiDAR の取り付け（傾き）は、bag の `/tf_static` で確かめる。HDL-32E の最下ビームの角度（−30.67°）は LiDAR の傾きではない。
+2026-11-28 と 11-29 の bag では、`base_link → velodyne` は xyz = (0, 0, 0.5665)・roll 0°・pitch 0°・yaw +90°（水平置き）で、`base_footprint → base_link` の z = 0.0935 と合わせて LiDAR は `base_footprint` の 0.66 m 上にある（Issue #127）。確かめ方（rosbag2_py のある環境で。`pixi run` の中で動く）:
+
+```python
+import math, sys
+import rosbag2_py
+from rclpy.serialization import deserialize_message
+from rosidl_runtime_py.utilities import get_message
+
+reader = rosbag2_py.SequentialReader()
+reader.open(rosbag2_py.StorageOptions(uri=sys.argv[1], storage_id="mcap"), rosbag2_py.ConverterOptions("", ""))
+reader.set_filter(rosbag2_py.StorageFilter(topics=["/tf_static"]))
+while reader.has_next():
+    _, data, _ = reader.read_next()
+    for t in deserialize_message(data, get_message("tf2_msgs/msg/TFMessage")).transforms:
+        q = t.transform.rotation
+        pitch = math.degrees(math.asin(max(-1.0, min(1.0, 2 * (q.w * q.y - q.z * q.x)))))
+        print(t.header.frame_id, "->", t.child_frame_id, t.transform.translation, "pitch[deg]", pitch)
+```
 
 ## トピック・サービス
 
@@ -146,7 +203,7 @@ W-1 は既定で無効。スリップ判定の根拠は LiDAR の照合だけな
 | `loop_closure_min_path_gap_m` / `loop_closure_query_spacing_m` | 50.0 / 10.0 | 経路に沿ってこれ以上離れた組だけを候補にする / 経路に沿ってこの間隔で照合する |
 | `loop_closure_search_radius_m` / `loop_closure_search_radius_per_m` / `loop_closure_max_search_radius_m` | 5.0 / 0.05 / 20.0 | 推定上で近い組を探す半径。基本 + 経路長 × 係数、上限つき |
 | `loop_closure_max_rounds` | 3 | 検出と最適化を繰り返す最大回数（1 回目の補正で次の候補が見つかる） |
-| `map_save_keyframe_clouds` | false | 保存時に `keyframes.bin`（全キーフレームの点群。30 分で約 100 MB）も書く。`loop_closure_probe` でループ検出を後から試すためのもの |
+| `map_save_keyframe_clouds` | false | 保存時に `keyframes.bin`（全キーフレームの点群。37 分で約 84 MB）も書く。`loop_closure_probe` でループ検出を後から試すためのもの。書き方と古いファイルの扱いは「`keyframes.bin` の書き方と古いファイル」を見る |
 | `lidar_odom_slip_gate_yaw_rad` | 0.0 | 既定では拡張ゲートは無効。既存ゲートより大きい値を設定すると有効になる。直進中・停止中とスリップを区別する独立の根拠がないため。有効にすると直進中に最大この値まで yaw の誤照合を通す。車輪 yaw レートが閾値未満の場合に既存ゲートとこの値の大きい方を使い、収束・inlier・並進ゲートも必要 |
 | `lidar_odom_slip_wheel_yaw_rate_rad_s` / `lidar_odom_slip_wheel_rate_window_s` | 0.05 / 0.05 | 拡張ゲートの車輪 yaw レート閾値（rad/s）と、その計測窓（秒、有限かつ正） |
 | `visualization_enabled` | true | `map_cloud` と `path` を出す。false で両方とも作らない |

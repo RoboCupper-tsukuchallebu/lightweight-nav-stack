@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from lightnav_mission.waypoint_files import WaypointRecord
 
 from lightnav_mission import send_waypoints
 
@@ -86,7 +87,7 @@ def test_acceptance_timeout_warns(monkeypatch, capsys):
 def test_interrupt_before_send_does_not_send_goal(monkeypatch):
     interrupted = SimpleNamespace(requested=False)
     monkeypatch.setattr(send_waypoints, "load_waypoints_file", Mock(return_value=[
-        SimpleNamespace(x=1.0, y=0.0, arrival_radius_m=0.5)]))
+        WaypointRecord(x=1.0, y=0.0, arrival_radius_m=0.5)]))
     monkeypatch.setattr(
         send_waypoints, "rclpy", SimpleNamespace(Context=Mock(), init=Mock(), create_node=Mock()))
     monkeypatch.setattr(send_waypoints, "SingleThreadedExecutor", Mock())

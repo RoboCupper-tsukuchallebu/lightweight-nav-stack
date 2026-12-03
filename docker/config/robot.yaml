@@ -1,7 +1,10 @@
 # Parameters of the nodes started by lightnav_bringup/robot.launch.py and of localization_node (started by
 # lightnav_localization/launch/localization.launch.py with this file as params_file). The top-level keys are the node names.
 # Mounted read-only at /config/robot.yaml by docker/compose.yaml; scripts/deploy.sh stops when the copy on the
-# robot differs from this file, so a value changed on site goes back through a PR.
+# robot differs from this file, so do not edit the copy on the robot.
+# Values tuned on site go into config/robot.local.yaml on the robot PC (written from the viewer, tsukuchalle_viewer #27 / PR #28).
+# nav and localization read it after this file, so its values win; deploy.sh never sends, deletes or compares it (docker/README.md).
+# To make a site value the new baseline, change it here through a PR and remove it from robot.local.yaml.
 #
 # points_qos_reliability of obstacle_monitor also stays at its default (reliable) until tsukuchalle_drivers #19 is in.
 

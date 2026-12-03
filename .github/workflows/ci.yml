@@ -137,7 +137,9 @@ jobs:
           jq -e '.services.nav.user == "1000:1000" and .services.localization.user == "1000:1000"' "$RUNNER_TEMP/compose-example.json"
           jq -e '.services.localization | .stop_signal == "SIGINT" and .stop_grace_period == "1m0s" and (has("tty") | not) and (has("stdin_open") | not)' "$RUNNER_TEMP/compose-example.json"
           jq -e '.services.localization.command | index("mode:=localization") != null and index("map_file:=/data/map/map.pcd") != null' "$RUNNER_TEMP/compose-example.json"
-          jq -e '.services.localization.volumes | map(.target) | sort == ["/config/localization_indoor.yaml", "/config/localization_outdoor_nognss.yaml", "/config/robot.yaml", "/data"]' "$RUNNER_TEMP/compose-example.json"
+          jq -e '.services.localization.volumes | map(.target) | sort == ["/config", "/config/localization_indoor.yaml", "/config/localization_outdoor_nognss.yaml", "/config/robot.yaml", "/data"]' "$RUNNER_TEMP/compose-example.json"
+          # The whole config directory is mounted read-only, so the site overlay config/robot.local.yaml (not in the repository, written on the robot PC) is visible at /config/robot.local.yaml when it exists.
+          jq -e '[.services.nav, .services.localization] | all(.volumes | map(select(.target == "/config")) | length == 1 and .[0].read_only == true and (.[0].source | endswith("/config")))' "$RUNNER_TEMP/compose-example.json"
           # localization needs /gnss/merged (robot.yaml gps_topic), which only gnss_merge publishes: compose starts it with localization.
           jq -e '.services.localization.depends_on | has("gnss_merge")' "$RUNNER_TEMP/compose-example.json"
           # params_file defaults to robot.yaml; LIGHTNAV_LOCALIZATION_PARAMS selects a file that is mounted (indoors: no GNSS, Issue #43 section 12).
@@ -173,9 +175,10 @@ jobs:
           test "$status" -eq 2
           # The earlier steps write to RUNNER_TEMP, so the tree is clean here: the same call must get past the dirty check
           # and fail at the first ssh (exit 255; a failed fetch would be 128), and only the untracked file below makes it exit 1.
+          # The two destinations differ: equal ones are refused with 2 before the build machine is tried.
           test -z "$(git status --porcelain)"
-          status=0; LIGHTNAV_BUILD_HOST=unused LIGHTNAV_ROBOT_HOST=unused scripts/deploy.sh > /dev/null 2>&1 || status=$?
+          status=0; LIGHTNAV_BUILD_HOST=unused-build-machine LIGHTNAV_ROBOT_HOST=unused-robot scripts/deploy.sh > /dev/null 2>&1 || status=$?
           test "$status" -eq 255
           touch untracked-file-for-the-dirty-check
-          status=0; LIGHTNAV_BUILD_HOST=unused LIGHTNAV_ROBOT_HOST=unused scripts/deploy.sh > /dev/null 2>&1 || status=$?
+          status=0; LIGHTNAV_BUILD_HOST=unused-build-machine LIGHTNAV_ROBOT_HOST=unused-robot scripts/deploy.sh > /dev/null 2>&1 || status=$?
           test "$status" -eq 1

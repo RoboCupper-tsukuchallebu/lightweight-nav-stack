@@ -1855,6 +1855,9 @@ bool LocalizationNode::save_mapping_outputs(std::string& message, bool should_cl
   }
   message = format_save_map_message(result, map_output_dir_, should_close_loops);
   RCLCPP_INFO(get_logger(), "%s", message.c_str());
+  for (const std::string& warning : result.warnings) {
+    RCLCPP_WARN(get_logger(), "map save: %s", warning.c_str());
+  }
   if (!result.loop_closure_report.empty()) {
     RCLCPP_INFO(get_logger(), "loop closures: %zu in total; %s", result.loop_closure_count,
                 result.loop_closure_report.c_str());
