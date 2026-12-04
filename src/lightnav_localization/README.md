@@ -181,8 +181,14 @@ while reader.has_next():
 ## LOST からの復帰（Issue #138）
 
 `lost_recovery_enabled: true`（既定）では LOST をラッチしない。LOST の間も scan の処理と地図照合は続き、
-照合は odom で進めた最後の推定の近く（走行中と同じゲート）で行う。照合が TRACKING の基準を満たすと `TRACKING`、
+照合は odom で進めた最後の推定の近くで行う。照合が TRACKING の基準を満たすと `TRACKING`、
 GNSS の fix が受理されて GPS_ONLY の条件を満たすと `GPS_ONLY` に戻り、odom の出力を再開する。
+
+LOST の間は、照合のゲートを位置の不確かさで広げない（`map_gate_translation_m` / `map_gate_rotation_rad` の 1 倍、
+TRACKING と同じ）。ODOM_ONLY の間は `max(1, 3 × グラフの σ)` 倍に広げるが、LOST ではグラフの σ が増え続けるため、
+同じ規則だと受理 1 回で、ゲートと同じだけ離れた場所の TRACKING に戻ってしまう。LOST に入った後は、
+`TRACKING`・`GPS_ONLY`・`ODOM_ONLY` のどれかに戻るまでこの扱いを続ける（途中の `INPUT_STALE` でも広げない）。
+odom のずれがゲートを超えていると照合では戻らず、従来どおり `~/set_initial_pose` で戻す。
 戻ったときは INFO のログ（`left LOST for ...`）を出し、`/diagnostics` の state に `lost_recoveries_total` を数える。
 LOST に入ったときは WARN のログを出す。`false` にすると従来どおり、`~/set_initial_pose`（`Localizer::initialize`）まで LOST のまま。
 

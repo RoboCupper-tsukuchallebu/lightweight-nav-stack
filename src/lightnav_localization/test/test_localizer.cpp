@@ -119,6 +119,8 @@ struct Scenario {
   bool reinitialize_after_lost = false;
   int false_convergence_every = 0;
   double false_shift_m = 0.0;
+  // Every map match after the map hole lands this far to the left of truth (a match at the wrong place).
+  double after_hole_lateral_shift_m = 0.0;
   // No wheel, scan or GPS input in (begin, end): the odometry keeps integrating, as it does while
   // a bag has a hole in it (Issue #45).
   double wheel_gap_begin_sec = -1.0;
@@ -248,6 +250,10 @@ Report run(const Scenario& scenario) {
         result.converged = false;
         result.inlier_ratio = 0.0;
         return;
+      }
+      if (scenario.after_hole_lateral_shift_m != 0.0 && current_time_sec > scenario.map_hole_end_sec) {
+        const Eigen::Vector3d left = course.truth_at(current_time_sec).rotation().col(1);
+        result.target_to_source.translation() += scenario.after_hole_lateral_shift_m * left;
       }
       if (scenario.false_convergence_every == 0) return;
       if (++match_counter % scenario.false_convergence_every != 0) return;
@@ -563,6 +569,26 @@ TEST(Localizer, StaysLostWhileTheMapMatchKeepsFailing) {
   const Report report = run(scenario);
   EXPECT_TRUE(report.saw_lost);
   EXPECT_FALSE(report.published_after_lost);
+}
+
+// Issue #138 review: the gate does not widen with sigma while LOST, so a match far from the carried-on
+// estimate cannot bring TRACKING back at the wrong place; a match within the base gate (1.0 m) still can.
+TEST(Localizer, LeavesLostOnlyForAMatchWithinTheBaseGate) {
+  for (const double shift_m : {4.0, 1.5, 0.5}) {
+    Scenario scenario = lost_in_a_map_hole_scenario();
+    scenario.after_hole_lateral_shift_m = shift_m;
+    const Report report = run(scenario);
+    std::printf("LOST: shift %.1f m -> tracking after lost %d, final err %.3f m\n", shift_m,
+                report.saw_tracking_after_lost, report.final_position_error_m);
+    EXPECT_TRUE(report.saw_lost);
+    if (shift_m > 1.0) {
+      EXPECT_FALSE(report.saw_tracking_after_lost);
+      EXPECT_FALSE(report.published_after_lost);
+    } else {
+      EXPECT_TRUE(report.saw_tracking_after_lost);
+      EXPECT_LT(report.final_position_error_m, shift_m + 0.3);
+    }
+  }
 }
 
 TEST(Localizer, StaysLostAfterTheMapMatchesAgainWhenRecoveryIsDisabled) {
