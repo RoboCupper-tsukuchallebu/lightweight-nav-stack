@@ -428,7 +428,7 @@ configure のときの制約: `v_min ≤ v_slow ≤ v_max`、`avoid_trigger_m < 
 
 ### localization_node
 
-`src/lightnav_localization/README.md` と `config/localization.yaml` に対応します。コードに実行中の変更を受け付ける処理が無いので、**すべて起動時だけ**です。変えるには `localization` を再起動します。
+`src/lightnav_localization/README.md` と `config/localization.yaml` に対応します。コードに実行中の変更を受け付ける処理が無いので、**すべて起動時だけ**です。変えるには `localization` を再起動します。`ros2 param set` は成功と返ることがありますが、ノードは configure のときに読んだ値のまま動きます（再起動するまで効きません）。
 
 | パラメータ | 既定値 | X13 の値 | 意味 | 走行中に変更 |
 |---|---|---|---|---|
@@ -644,7 +644,7 @@ configure のときの制約: `v_min ≤ v_slow ≤ v_max`、`avoid_trigger_m < 
 
 ### gnss_merge
 
-`docker/config/gnss_merge_relay.py` に対応します。`/rtk/fix_all` が Float / Fix の間はそれを流し、3 s 来なければ `/fix_all`（単独測位）に切り替えます。この 3 s はパラメータではなく、コードの定数です。
+`docker/config/gnss_merge_relay.py` に対応します。パラメータは起動時に 1 回読むだけで、`ros2 param set` は成功と返っても効きません。`/rtk/fix_all` が Float / Fix の間はそれを流し、3 s 来なければ `/fix_all`（単独測位）に切り替えます。この 3 s はパラメータではなく、コードの定数です。
 
 | パラメータ | 既定値 | X13 の値 | 意味 | 走行中に変更 |
 |---|---|---|---|---|
