@@ -35,8 +35,8 @@ namespace lightnav_localization {
 //    distinct_yaw_rad of the placed pose): it stays as it was placed (kKeptPlaced; the refined pose is only the
 //    evaluation), unless another place (not the same peak as the placed pose) has a hit whose fit_score is higher than
 //    the placed pose's by more than `move_fit_margin`. A refined placed pose that GICP slid farther away (a pose placed
-//    meters off and turned slides to the truth) is not the placed pose: it counts as another place. A pose that was placed right is not moved: not to another place, and not by the
-//    refinement either (GICP slides along a road: on a real map it took a pose placed right 1.8 m away).
+//    meters off and turned slides to the truth) is not the placed pose: it counts as another place. A pose that was
+//    placed right is not moved: not to another place, and not by the refinement either (GICP slides along a road: on a real map it took a pose placed right 1.8 m away).
 //  - The placed pose is not a hit (did not converge, does not reach the criterion, or slid away from its peak): the other
 //    place with the best fit_score among the hits is taken, with no margin.
 //  - No hit at all: the placed pose stays (kNotReached).
