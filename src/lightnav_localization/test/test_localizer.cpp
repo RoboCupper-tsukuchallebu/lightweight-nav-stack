@@ -163,6 +163,8 @@ struct Report {
   bool saw_lost = false;
   bool published_after_lost = false;
   bool saw_tracking_after_lost = false;  // without initialize() in between
+  // Largest map-match gate scale from LOST until TRACKING comes back, the match that ends LOST included.
+  double max_gate_scale_while_lost = 0.0;
   bool is_tracking_at_end = false;
   double wheel_only_end_error_m = 0.0;
   bool published_after_reinitialize = false;
@@ -361,6 +363,10 @@ Report run(const Scenario& scenario) {
     report.rebuild_ms_max = std::max(report.rebuild_ms_max, localizer.last_submap_rebuild_time_ms());
     const bool is_hole = time_sec >= scenario.map_hole_begin_sec && time_sec <= scenario.map_hole_end_sec;
     if (report.saw_lost && output && !has_reinitialized) report.published_after_lost = true;
+    if (report.saw_lost && !has_reinitialized && !report.saw_tracking_after_lost) {
+      report.max_gate_scale_while_lost =
+          std::max(report.max_gate_scale_while_lost, localizer.map_match_statistics().last_gate_scale);
+    }
     if (!output) {
       if (output.has_value() == false && time_sec > 3.0 && report.saw_odom_only) report.saw_lost = true;
       continue;
@@ -588,6 +594,25 @@ TEST(Localizer, LeavesLostOnlyForAMatchWithinTheBaseGate) {
       EXPECT_TRUE(report.saw_tracking_after_lost);
       EXPECT_LT(report.final_position_error_m, shift_m + 0.3);
     }
+  }
+}
+
+// Issue #138 review: in a 20 s hole sigma stays near 0.2 m, so 3 sigma never exceeded 1 even before the fix.
+// After 60 s of wheel odometry it does (1.18 at 60 s, 1.74 at 70 s without the fix), so this is the case where
+// the gate would widen; it must stay at its base for every match from LOST until TRACKING comes back.
+TEST(Localizer, KeepsTheBaseGateWhileLostAfterALongMapHole) {
+  for (const double shift_m : {4.0, 1.5}) {
+    Scenario scenario = lost_in_a_map_hole_scenario();
+    scenario.map_hole_end_sec = 60.0;
+    scenario.stop_sec = 70.0;
+    scenario.after_hole_lateral_shift_m = shift_m;
+    const Report report = run(scenario);
+    std::printf("LOST 60 s: shift %.1f m -> max gate scale %.3f, tracking after lost %d\n", shift_m,
+                report.max_gate_scale_while_lost, report.saw_tracking_after_lost);
+    EXPECT_TRUE(report.saw_lost);
+    EXPECT_DOUBLE_EQ(report.max_gate_scale_while_lost, 1.0);
+    EXPECT_FALSE(report.saw_tracking_after_lost);
+    EXPECT_FALSE(report.published_after_lost);
   }
 }
 
