@@ -8,6 +8,7 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <optional>
@@ -17,6 +18,7 @@
 
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <lightnav_msgs/msg/localization_status.hpp>
+#include <lightnav_msgs/srv/evaluate_pose.hpp>
 #include <lightnav_msgs/srv/save_map.hpp>
 #include <lightnav_msgs/srv/set_initial_pose.hpp>
 #include <lightnav_msgs/srv/use_map.hpp>
@@ -41,6 +43,7 @@
 #include "lightnav_localization/map_metadata.hpp"
 #include "lightnav_localization/pcd_io.hpp"
 #include "lightnav_localization/pose_buffer.hpp"
+#include "lightnav_localization/pose_evaluation.hpp"
 #include "lightnav_localization/visualization.hpp"
 
 namespace lightnav_localization {
@@ -81,6 +84,8 @@ class LocalizationNode : public rclcpp_lifecycle::LifecycleNode {
     if (!imu_subscription_) return std::nullopt;
     return imu_subscription_qos_;
   }
+  // Issue #140: called at the start of every ~/evaluate_initial_pose worker (on the worker thread), to hold it.
+  void set_pose_evaluation_hook_for_test(std::function<void()> hook) { pose_evaluation_hook_for_test_ = std::move(hook); }
   void inject_optimization_failure_for_test() {
     if (localizer_) localizer_->inject_optimization_failure_for_test();
   }
@@ -121,6 +126,18 @@ class LocalizationNode : public rclcpp_lifecycle::LifecycleNode {
   void handle_set_initial_pose(
       const std::shared_ptr<lightnav_msgs::srv::SetInitialPose::Request> request,
       std::shared_ptr<lightnav_msgs::srv::SetInitialPose::Response> response);
+  // Issue #140 ~/evaluate_initial_pose (localization_node_pose_evaluation.cpp). Deferred response: the refinement
+  // runs on a worker thread with copies of its inputs, and handle_watchdog sends the answer when it is done.
+  using EvaluatePose = lightnav_msgs::srv::EvaluatePose;
+  void handle_evaluate_initial_pose(const std::shared_ptr<rmw_request_id_t> request_header,
+                                    const std::shared_ptr<EvaluatePose::Request> request);
+  // Refusal reason for a new evaluation, empty when one may start.
+  std::string pose_evaluation_refusal(const EvaluatePose::Request& request) const;
+  void send_pose_evaluation_response(const rmw_request_id_t& request_header, const EvaluatePose::Response& response);
+  // Sends the answer of a finished evaluation (no-op while it runs or when none runs).
+  void poll_pose_evaluation();
+  // Waits for a running evaluation and answers it with success = false (deactivate / cleanup / shutdown).
+  void abort_pose_evaluation(const std::string& reason);
   void handle_reload_map(const std::shared_ptr<std_srvs::srv::Trigger::Request> request,
                          std::shared_ptr<std_srvs::srv::Trigger::Response> response);
   // Loads map_file / map_yaml again and restarts the localization on it (reload_map, use_map).
@@ -299,6 +316,24 @@ class LocalizationNode : public rclcpp_lifecycle::LifecycleNode {
   std::function<void(MatchResult&)> lidar_match_hook_for_test_;
   std::function<void()> scan_processing_hook_for_test_;
 
+  // ~/evaluate_initial_pose (Issue #140). Only the executor thread touches these; the worker gets copies.
+  struct PoseEvaluationOutput {
+    PoseEvaluationResult result;
+    PreparedTarget target;  // the target it matched against (kept for the next evaluation nearby)
+    Eigen::Vector2d target_center = Eigen::Vector2d::Zero();
+    bool is_reused_target = false;
+  };
+  std::shared_ptr<const PointList> latest_evaluation_scan_;  // latest deskewed scan, base frame
+  double latest_evaluation_scan_stamp_sec_ = 0.0;
+  std::future<PoseEvaluationOutput> pose_evaluation_future_;
+  std::shared_ptr<rmw_request_id_t> pose_evaluation_request_header_;
+  std::uint64_t pose_evaluation_map_generation_ = 0;  // map_generation_ when the running evaluation started
+  std::uint64_t map_generation_ = 0;                  // incremented by every load_map_data
+  std::optional<PreparedTarget> pose_evaluation_target_;
+  Eigen::Vector2d pose_evaluation_target_center_ = Eigen::Vector2d::Zero();
+  std::uint64_t pose_evaluation_target_generation_ = 0;
+  std::function<void()> pose_evaluation_hook_for_test_;
+
   // Wheel input and the node-side buffer used for initial alignment/debug deskew.
   bool has_wheel_odom_ = false;
   rclcpp::Time last_wheel_stamp_;
@@ -353,6 +388,7 @@ class LocalizationNode : public rclcpp_lifecycle::LifecycleNode {
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr save_map_service_;
   rclcpp::Service<lightnav_msgs::srv::SaveMap>::SharedPtr save_map_with_options_service_;
   rclcpp::Service<lightnav_msgs::srv::UseMap>::SharedPtr use_map_service_;
+  rclcpp::Service<EvaluatePose>::SharedPtr evaluate_initial_pose_service_;
   rclcpp::TimerBase::SharedPtr watchdog_timer_;
   std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
