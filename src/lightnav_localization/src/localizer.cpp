@@ -173,7 +173,10 @@ struct Localizer::Implementation {
   // is_recovering_from_input_loss の間に、地図照合が続けて棄却された回数。入力が途切れるたびに数え直す。
   int consecutive_map_rejections_in_recovery = 0;
 
+  // mapping は今までどおり（Issue #146 は localization だけの決定）。mapping には地図照合が無く、守りを解く受理も棄却の
+  // 数え方も働かないので、守りも LiDAR オドメトリの起点の置き直しも立てない。
   void note_input_loss() {
+    if (parameters.mapping) return;
     is_recovering_from_input_loss = true;
     is_scan_distance_origin_stale = true;
     consecutive_map_rejections_in_recovery = 0;

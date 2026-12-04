@@ -141,6 +141,8 @@ struct Scenario {
   double lidar_odometry_rejected_from_sec = std::numeric_limits<double>::infinity();
   // observe_matches_from_sec 以降で最初に LiDAR オドメトリが走ったとき、その照合を受理したかを Report に取る。
   bool observes_first_lidar_odometry_match = false;
+  // mapping モードで走らせる（地図も GNSS も無く、地図照合が無い）。
+  bool is_mapping = false;
   double correction_slew_rps = CorrectorParameters{}.slew_rps;
   double slip_gate_yaw_rad = LidarOdometryParameters{}.slip_gate_yaw_rad;
   double wheel_yaw_slip_threshold_rad = PoseGraphParameters{}.wheel_yaw_slip_threshold_rad;
@@ -240,6 +242,7 @@ Report run(const Scenario& scenario) {
   };
   const PointList full_map = world.sample_map(0.2);
   LocalizerParameters parameters;
+  parameters.mapping = scenario.is_mapping;
   parameters.graph.wheel_sigma_translation_per_m = scenario.wheel_sigma_translation_per_m;
   parameters.lidar_odometry.slip_gate_yaw_rad = scenario.slip_gate_yaw_rad;
   parameters.graph.wheel_yaw_slip_threshold_rad = scenario.wheel_yaw_slip_threshold_rad;
@@ -329,7 +332,7 @@ Report run(const Scenario& scenario) {
     report.pitch_step_recovery_sec = std::numeric_limits<double>::infinity();
   }
   bool has_reinitialized = false;
-  std::optional<MapMatchStatistics> matches_at_observation_start;
+  MapMatchStatistics matches_at_observation_start = localizer.map_match_statistics();
   double previous_accepted_gps_stamp_sec = -1.0;
   const int step_count = static_cast<int>(course.total_sec() / kDt);
   for (int step = 0; step <= step_count; ++step) {
@@ -412,16 +415,16 @@ Report run(const Scenario& scenario) {
     } else {
       const MapMatchStatistics statistics = localizer.map_match_statistics();
       report.max_gate_scale_while_observed = std::max(report.max_gate_scale_while_observed, statistics.last_gate_scale);
-      report.accepted_matches_while_observed = statistics.accepted_total - matches_at_observation_start->accepted_total;
+      report.accepted_matches_while_observed = statistics.accepted_total - matches_at_observation_start.accepted_total;
       report.translation_gate_rejections_while_observed =
-          statistics.rejected_translation_gate_total - matches_at_observation_start->rejected_translation_gate_total;
+          statistics.rejected_translation_gate_total - matches_at_observation_start.rejected_translation_gate_total;
       if (output && output->state == LocalizationState::kTracking) report.saw_tracking_while_observed = true;
       if (report.accepted_matches_while_observed > 0 && !report.rejections_before_first_acceptance_while_observed) {
         report.rejections_before_first_acceptance_while_observed =
-            (statistics.rejected_not_converged_total - matches_at_observation_start->rejected_not_converged_total) +
-            (statistics.rejected_inlier_total - matches_at_observation_start->rejected_inlier_total) +
-            (statistics.rejected_translation_gate_total - matches_at_observation_start->rejected_translation_gate_total) +
-            (statistics.rejected_rotation_gate_total - matches_at_observation_start->rejected_rotation_gate_total);
+            (statistics.rejected_not_converged_total - matches_at_observation_start.rejected_not_converged_total) +
+            (statistics.rejected_inlier_total - matches_at_observation_start.rejected_inlier_total) +
+            (statistics.rejected_translation_gate_total - matches_at_observation_start.rejected_translation_gate_total) +
+            (statistics.rejected_rotation_gate_total - matches_at_observation_start.rejected_rotation_gate_total);
       }
     }
     const double accepted_gps_stamp_sec = localizer.last_accepted_gps_stamp_sec();
@@ -862,6 +865,33 @@ TEST(Localizer, RejectsALidarOdometryCorrectionBeyondTheBaseGateRightAfterTheWhe
   EXPECT_FALSE(*report.is_first_lidar_odometry_match_accepted_while_observed);
 }
 
+// mapping は今までどおり（レビュー中 1）。mapping には地図照合が無いので、守りを立てると解ける道が無い。途切れていた間の
+// 走行で広がる幅（約 1.3 m）の内にあるずれは、LiDAR オドメトリが今までどおり引き戻す。
+Scenario mapping_lidar_odometry_after_loss_scenario() {
+  Scenario scenario = lidar_odometry_after_loss_scenario();
+  scenario.is_mapping = true;
+  scenario.has_map = false;
+  return scenario;
+}
+
+TEST(Localizer, MappingKeepsWideningTheLidarOdometryGateAfterTheScansComeBack) {
+  Scenario scenario = mapping_lidar_odometry_after_loss_scenario();
+  scenario.scan_gap_begin_sec = kLidarOdometryGapBeginSec;
+  scenario.scan_gap_end_sec = kLidarOdometryGapEndSec;
+  const Report report = run(scenario);
+  ASSERT_TRUE(report.is_first_lidar_odometry_match_accepted_while_observed.has_value());
+  EXPECT_TRUE(*report.is_first_lidar_odometry_match_accepted_while_observed);
+}
+
+TEST(Localizer, MappingKeepsWideningTheLidarOdometryGateAfterTheWheelOdometryComesBack) {
+  Scenario scenario = mapping_lidar_odometry_after_loss_scenario();
+  scenario.wheel_gap_begin_sec = kLidarOdometryGapBeginSec;
+  scenario.wheel_gap_end_sec = kLidarOdometryGapEndSec;
+  const Report report = run(scenario);
+  ASSERT_TRUE(report.is_first_lidar_odometry_match_accepted_while_observed.has_value());
+  EXPECT_TRUE(*report.is_first_lidar_odometry_match_accepted_while_observed);
+}
+
 // 対照: 入力が途切れていなければ、LiDAR オドメトリは今までどおり照合を受理する（最初のスキャンの幅を狭めるのは途切れの直後だけ）。
 TEST(Localizer, AcceptsALidarOdometryMatchWithoutAnInputLoss) {
   Scenario scenario = lidar_odometry_after_loss_scenario();
@@ -917,6 +947,8 @@ TEST(Localizer, ReleasesTheGuardAfterTheDefaultNumberOfRejectionsWhenTheWheelOdo
   const Report report = run(scenario);
   ASSERT_TRUE(report.rejections_before_first_acceptance_while_observed.has_value());
   EXPECT_EQ(*report.rejections_before_first_acceptance_while_observed, 10u);
+  EXPECT_GT(report.max_gate_scale_while_observed, 1.5);  // 守りが解けて、幅が広がった
+  EXPECT_TRUE(report.saw_tracking_while_observed);
 }
 
 // スキャンが戻って 1 回照合が受理されれば守りは終わる。元の幅の中の補正は戻った直後でも受け入れる。
