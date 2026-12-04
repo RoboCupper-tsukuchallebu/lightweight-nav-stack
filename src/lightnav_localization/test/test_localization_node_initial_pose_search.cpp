@@ -107,10 +107,13 @@ TEST_F(InitialPoseSearchNodeTest, MovesToTheTruthFromAPoseShiftedAndTurned) {
   ASSERT_TRUE(run_until([this]() { return last_status_.state == LocalizationStatus::TRACKING; }, 10000ms,
                         kInputWheel | kInputScans));
 
-  // Where it moved to and how well it matched are in the status and the diagnostics.
-  EXPECT_NE(last_status_.last_error.find("initial pose search: moved the placed pose"), std::string::npos)
-      << last_status_.last_error;
+  // Where it moved to and how well it matched are in the diagnostics (and the log); a success is not an error, so
+  // last_error stays free of it.
+  EXPECT_EQ(last_status_.last_error.find("initial pose search"), std::string::npos) << last_status_.last_error;
   ASSERT_TRUE(wait_for_search_result("found"));
+  EXPECT_GT(std::stod(state_diagnostic("initial_pose_search_moved_m")), 1.0);
+  EXPECT_GT(std::stod(state_diagnostic("initial_pose_search_turned_deg")), 45.0);
+  EXPECT_EQ(state_diagnostic("initial_pose_search_placed_pose_hit"), "false");
   EXPECT_GE(std::stod(state_diagnostic("initial_pose_search_inlier_ratio")),
             node_->get_parameter("map_inlier_ratio_min").as_double());
   EXPECT_NEAR(std::stod(state_diagnostic("initial_pose_search_x")), kTruthPosition.x(), kPositionToleranceM);
@@ -129,6 +132,57 @@ TEST_F(InitialPoseSearchNodeTest, FindsPositionAndYawWhenOnlyAPositionIsPlaced) 
                         kInputWheel | kInputScans));
   ASSERT_TRUE(future.get()->accepted);
   ASSERT_TRUE(run_until([this]() { return odom_count_ > 0; }, 15000ms, kInputWheel | kInputScans))
+      << "last_error: " << last_status_.last_error;
+  EXPECT_NEAR(last_odom_position().x(), kTruthPosition.x(), kPositionToleranceM);
+  EXPECT_NEAR(last_odom_position().y(), kTruthPosition.y(), kPositionToleranceM);
+  EXPECT_NEAR(yaw_from_quaternion(last_odom_.pose.pose.orientation), kTruthYaw, kYawToleranceRad);
+}
+
+// A pose that was placed right is not moved to another place (the decision for Issue #141): the localization starts at the
+// placed pose refined by GICP, and the search says so in the diagnostics, not in last_error.
+TEST_F(InitialPoseSearchNodeTest, StartsFromThePlacedPoseWhenItWasPlacedRight) {
+  start_node(make_search_options());
+  const Eigen::Vector3d placed = kTruthPosition + Eigen::Vector3d(0.3, -0.2, 0.0);
+  const auto response = place(placed.x(), placed.y(), kTruthYaw + 0.05);
+  ASSERT_NE(response, nullptr);
+  EXPECT_TRUE(response->accepted);
+  ASSERT_TRUE(wait_for_search_result("placed_refined"));
+  EXPECT_EQ(state_diagnostic("initial_pose_search_placed_pose_hit"), "true");
+  ASSERT_TRUE(run_until([this]() { return odom_count_ > 0; }, 15000ms, kInputWheel | kInputScans))
+      << "last_error: " << last_status_.last_error;
+  // The first odom is at the placed pose refined (a few tenths of a meter from the placed one), not at another place.
+  EXPECT_LT((last_odom_position() - placed.head<2>()).norm(), 0.6);
+  EXPECT_NEAR(last_odom_position().x(), kTruthPosition.x(), kPositionToleranceM);
+  EXPECT_EQ(last_status_.last_error.find("initial pose search"), std::string::npos) << last_status_.last_error;
+}
+
+// Issue #138 and #141 together, with the search on (its default): TRACKING, then LOST, then a new initial pose, the search
+// around it, and TRACKING again.
+TEST_F(InitialPoseSearchNodeTest, ResumesTrackingThroughTheSearchAfterLostAndANewInitialPose) {
+  rclcpp::NodeOptions options = make_search_options();
+  options.append_parameter_override("tracking_window_s", 0.5);
+  options.append_parameter_override("gps_timeout_s", 0.1);
+  options.append_parameter_override("odom_only_max_s", 3.0);
+  start_node(options);
+  ASSERT_NE(place(kTruthPosition.x(), kTruthPosition.y(), kTruthYaw), nullptr);
+  ASSERT_TRUE(run_until([this]() { return last_status_.state == LocalizationStatus::TRACKING && odom_count_ > 0; }, 15000ms,
+                        kInputWheel | kInputScans));
+  ASSERT_TRUE(wait_for_search_result("placed_refined"));
+
+  node_->set_map_match_hook_for_test([](MatchResult& result) { result.converged = false; });
+  ASSERT_TRUE(run_until([this]() { return last_status_.state == LocalizationStatus::LOST; }, 15000ms, kInputWheel | kInputScans));
+  node_->set_map_match_hook_for_test([](MatchResult&) {});  // the hook outlives the initialization: take it away
+
+  // Placed a few meters off and turned: the search finds the way back, and the localization tracks again.
+  const int odom_count_before = odom_count_;
+  const auto response = place(kTruthPosition.x() + kShiftM, kTruthPosition.y() - 1.0, kTruthYaw + kQuarterTurnRad);
+  ASSERT_NE(response, nullptr);
+  EXPECT_TRUE(response->accepted);
+  EXPECT_NE(response->message.find("searching"), std::string::npos) << response->message;
+  ASSERT_TRUE(run_until([this, odom_count_before]() { return odom_count_ > odom_count_before; }, 15000ms,
+                        kInputWheel | kInputScans))
+      << "last_error: " << last_status_.last_error;  // odom is withheld while LOST: it flows again once the search ends
+  ASSERT_TRUE(run_until([this]() { return last_status_.state == LocalizationStatus::TRACKING; }, 15000ms, kInputWheel | kInputScans))
       << "last_error: " << last_status_.last_error;
   EXPECT_NEAR(last_odom_position().x(), kTruthPosition.x(), kPositionToleranceM);
   EXPECT_NEAR(last_odom_position().y(), kTruthPosition.y(), kPositionToleranceM);
@@ -172,7 +226,7 @@ TEST_F(InitialPoseSearchNodeTest, KeepsRespondingWhileTheSearchRuns) {
   start_node(make_search_options());
   WorkerGate gate;
   node_->set_initial_pose_search_hook_for_test(gate.hook());
-  const auto response = place(kTruthPosition.x() + kShiftM, kTruthPosition.y(), kTruthYaw);
+  const auto response = place(kTruthPosition.x() + kShiftM, kTruthPosition.y(), kTruthYaw + kQuarterTurnRad);
   ASSERT_NE(response, nullptr);
   EXPECT_TRUE(response->accepted);
   EXPECT_NE(response->message.find("searching"), std::string::npos) << response->message;
@@ -281,6 +335,7 @@ TEST_F(InitialPoseSearchNodeTest, DeclaresTheSearchOnByDefaultAndConfigureReject
   EXPECT_DOUBLE_EQ(node_->get_parameter("initial_pose_search_radius_m").as_double(), 10.0);
   EXPECT_DOUBLE_EQ(node_->get_parameter("initial_pose_search_time_limit_s").as_double(), 8.0);
   EXPECT_DOUBLE_EQ(node_->get_parameter("initial_pose_search_inlier_ratio_min").as_double(), 0.0);
+  EXPECT_DOUBLE_EQ(node_->get_parameter("initial_pose_search_move_margin").as_double(), 0.10);
   close_node();
 
   const std::vector<rclcpp::Parameter> invalid_parameters = {
@@ -293,6 +348,8 @@ TEST_F(InitialPoseSearchNodeTest, DeclaresTheSearchOnByDefaultAndConfigureReject
       rclcpp::Parameter("initial_pose_search_max_iterations", 0),
       rclcpp::Parameter("initial_pose_search_inlier_ratio_min", -0.1),
       rclcpp::Parameter("initial_pose_search_inlier_ratio_min", 1.5),
+      rclcpp::Parameter("initial_pose_search_move_margin", -0.1),
+      rclcpp::Parameter("initial_pose_search_move_margin", 1.5),
       rclcpp::Parameter("initial_pose_search_time_limit_s", 0.0),
   };
   for (const auto& parameter : invalid_parameters) {

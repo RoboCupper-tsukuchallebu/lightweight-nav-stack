@@ -329,8 +329,9 @@ def start_node(arguments, out_directory, log_file):
         command += ["-p", f"map_file:={arguments.map_file}"]
     if arguments.map_yaml:
         command += ["-p", f"map_yaml:={arguments.map_yaml}"]
-    # The IMU value first, so that an explicit --node-param imu_topic:=... still wins.
-    for extra in [*replay_arguments.imu_node_parameters(arguments.imu_topic), *arguments.node_param]:
+    # The IMU and the initial pose search values first, so that an explicit --node-param for them still wins.
+    for extra in [*replay_arguments.imu_node_parameters(arguments.imu_topic),
+                  *replay_arguments.initial_pose_search_node_parameters(arguments), *arguments.node_param]:
         command += ["-p", extra]
     return subprocess.Popen(command, stdout=log_file, stderr=subprocess.STDOUT)
 
@@ -399,6 +400,9 @@ def summarize(arguments, recorder, wall_seconds, node_exit_code, out_directory):
         "scan_ms_p50": percentile(scan_samples, 0.5), "scan_ms_p95": percentile(scan_samples, 0.95),
         "scan_ms_max": scan_samples[-1] if scan_samples else float("nan"),
         "status_states": states, "last_errors": errors[-5:],
+        # Whether the node searched around the initial pose that was put (None without an initial pose): a replay with the
+        # search on can start from another pose than the one given, so the evaluations of the two are not comparable.
+        "initial_pose_search_enabled": replay_arguments.initial_pose_search_enabled(arguments),
     }
     map_directory = out_directory / "map"
     if arguments.mode == "mapping" and (map_directory / "map.pcd").is_file() and (map_directory / "trajectory.csv").is_file():

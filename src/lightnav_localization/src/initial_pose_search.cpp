@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <optional>
@@ -22,21 +23,19 @@ constexpr std::size_t kMaximumCoarseScanPointCount = 500;
 // The occupancy grid has at most this many voxels in total (a map crop that is very tall is cut off).
 constexpr std::size_t kMaximumOccupancyVoxelCount = 96000000;
 constexpr std::size_t kMaximumOccupancyLevelCount = 256;
+// The heights of the grid are the map's z between these percentiles (a single stray point far above or below the
+// map, an outlier of the mapping, must not move the levels away from the structure).
+constexpr double kOccupancyLowestHeightPercentile = 0.01;
+constexpr double kOccupancyHighestHeightPercentile = 0.99;
 // The base height is estimated once per cell of this size (the estimate itself looks 8 m around).
 constexpr double kBaseHeightCellSizeM = 2.0;
 
-// Why a search has to stop now: the caller's deadline or its cancellation (a flag set by another thread).
-struct StopCondition {
-  Clock::time_point deadline;
-  const std::atomic<bool>& is_cancelled;
-
-  bool should_stop() const { return is_cancelled.load() || Clock::now() >= deadline; }
-};
-
-struct CoarsePose {
-  Eigen::Vector2d position = Eigen::Vector2d::Zero();
-  double yaw_rad = 0.0;
-  double score = 0.0;
+struct RefinedPose {
+  PoseCandidate pose;
+  double height_m = 0.0;
+  double inlier_ratio = 0.0;
+  double fit_score = 0.0;  // the coarse score measured at the refined pose
+  bool is_hit = false;
 };
 
 double wrap_angle_rad(double angle_rad) { return std::atan2(std::sin(angle_rad), std::cos(angle_rad)); }
@@ -52,8 +51,9 @@ bool are_parameters_valid(const InitialPoseSearchParameters& parameters) {
                                               parameters.distinct_yaw_rad};
   const bool are_positive = std::all_of(positive_values.begin(), positive_values.end(),
                                         [](double value) { return std::isfinite(value) && value > 0.0; });
-  return are_positive && parameters.refinement_count > 0 && parameters.refinement_max_iterations > 0 && std::isfinite(parameters.occupancy_vertical_margin_m) &&
-         parameters.occupancy_vertical_margin_m >= 0.0;
+  const bool is_margin_valid = std::isfinite(parameters.move_fit_margin) && parameters.move_fit_margin >= 0.0;
+  return are_positive && is_margin_valid && parameters.refinement_count > 0 && parameters.refinement_max_iterations > 0 &&
+         std::isfinite(parameters.occupancy_vertical_margin_m) && parameters.occupancy_vertical_margin_m >= 0.0;
 }
 
 // The scan points that are structure: above the scan's ground (the low percentile of the heights near the base; the base
@@ -78,6 +78,23 @@ PointList select_structure_points(const PointList& scan_in_base, double scan_gro
   return thinned;
 }
 
+// The map points within `radius_m` (horizontally) of `center`.
+PointList crop_points_near(const PointList& points, const Eigen::Vector2d& center, double radius_m) {
+  PointList cropped;
+  for (const Eigen::Vector3f& point : points) {
+    if (!point.allFinite()) continue;
+    if ((point.head<2>().cast<double>() - center).norm() <= radius_m) cropped.push_back(point);
+  }
+  return cropped;
+}
+
+// The value at `fraction` (0 to 1) of the sorted values; reorders `values`.
+double percentile_of(std::vector<float>& values, double fraction) {
+  const auto index = static_cast<std::ptrdiff_t>(fraction * static_cast<double>(values.size() - 1));
+  std::nth_element(values.begin(), values.begin() + index, values.end());
+  return static_cast<double>(values[static_cast<std::size_t>(index)]);
+}
+
 // The map as a 3D grid of voxels, each marked when a map point lies within one voxel of it horizontally and within the
 // vertical margin of it (a dilation, so that the lookup of a scan point is one read). Covers the square of half-size
 // `half_extent_m` around `center`; what lies outside it is never occupied.
@@ -90,35 +107,19 @@ class OccupancyGrid {
     grid.voxel_m_ = parameters.occupancy_voxel_m;
     grid.minimum_xy_ = center - Eigen::Vector2d::Constant(half_extent_m);
     grid.width_ = static_cast<std::size_t>(std::ceil(2.0 * half_extent_m / grid.voxel_m_)) + 1;
-    double lowest_z = std::numeric_limits<double>::infinity();
-    double highest_z = -std::numeric_limits<double>::infinity();
-    std::size_t point_count = 0;
+    std::vector<float> heights;
     for (const Eigen::Vector3f& point : map_points) {
-      if (!point.allFinite() || !grid.contains_horizontally(point.x(), point.y())) continue;
-      lowest_z = std::min(lowest_z, static_cast<double>(point.z()));
-      highest_z = std::max(highest_z, static_cast<double>(point.z()));
-      ++point_count;
+      if (point.allFinite() && grid.contains_horizontally(point.x(), point.y())) heights.push_back(point.z());
     }
-    if (point_count < kMinimumStructurePointCount) return std::nullopt;
+    if (heights.size() < kMinimumStructurePointCount) return std::nullopt;
+    const double lowest_z = percentile_of(heights, kOccupancyLowestHeightPercentile);
+    const double highest_z = percentile_of(heights, kOccupancyHighestHeightPercentile);
     grid.minimum_z_ = lowest_z;
     grid.level_count_ = std::min(kMaximumOccupancyLevelCount,
                                  static_cast<std::size_t>(std::ceil((highest_z - lowest_z) / grid.voxel_m_)) + 1);
     if (grid.width_ * grid.width_ * grid.level_count_ > kMaximumOccupancyVoxelCount) return std::nullopt;
     grid.cells_.assign(grid.width_ * grid.width_ * grid.level_count_, 0);
-    const long vertical_margin_voxels = static_cast<long>(std::ceil(parameters.occupancy_vertical_margin_m / grid.voxel_m_));
-    for (const Eigen::Vector3f& point : map_points) {
-      if (!point.allFinite() || !grid.contains_horizontally(point.x(), point.y())) continue;
-      const long column = grid.column_of(point.x());
-      const long row = grid.row_of(point.y());
-      const long level = grid.level_of(point.z());
-      for (long row_offset = -1; row_offset <= 1; ++row_offset) {
-        for (long column_offset = -1; column_offset <= 1; ++column_offset) {
-          for (long level_offset = -vertical_margin_voxels; level_offset <= vertical_margin_voxels; ++level_offset) {
-            grid.mark(column + column_offset, row + row_offset, level + level_offset);
-          }
-        }
-      }
-    }
+    grid.mark_around_points(map_points, parameters);
     return grid;
   }
 
@@ -131,6 +132,22 @@ class OccupancyGrid {
   }
 
  private:
+  void mark_around_points(const PointList& map_points, const InitialPoseSearchParameters& parameters) {
+    const long vertical_margin_voxels = static_cast<long>(std::ceil(parameters.occupancy_vertical_margin_m / voxel_m_));
+    for (const Eigen::Vector3f& point : map_points) {
+      if (!point.allFinite() || !contains_horizontally(point.x(), point.y())) continue;
+      const long column = column_of(point.x());
+      const long row = row_of(point.y());
+      const long level = level_of(point.z());
+      for (long row_offset = -1; row_offset <= 1; ++row_offset) {
+        for (long column_offset = -1; column_offset <= 1; ++column_offset) {
+          for (long level_offset = -vertical_margin_voxels; level_offset <= vertical_margin_voxels; ++level_offset) {
+            mark(column + column_offset, row + row_offset, level + level_offset);
+          }
+        }
+      }
+    }
+  }
   bool contains_horizontally(double x, double y) const {
     const long column = column_of(x);
     const long row = row_of(y);
@@ -158,27 +175,37 @@ class OccupancyGrid {
   std::vector<std::uint8_t> cells_;
 };
 
-// The base height at a position, estimated once per kBaseHeightCellSizeM cell (nullopt: too few map points near it).
-class BaseHeightCache {
+// The height of the base at a position: the map's ground there (a low percentile of the heights of `height_points`,
+// the map near the search area only) minus the scan's ground below the base, which is estimated once.
+class BaseHeightEstimator {
  public:
-  BaseHeightCache(const PointList& map_points, const PointList& scan_in_base) : map_points_(map_points), scan_in_base_(scan_in_base) {}
+  BaseHeightEstimator(PointList height_points, double scan_ground_in_base_m)
+      : height_points_(std::move(height_points)), scan_ground_in_base_m_(scan_ground_in_base_m) {}
 
-  std::optional<double> at(const Eigen::Vector2d& position) {
+  // At the position itself (nullopt: too few map points near it).
+  std::optional<double> at(const Eigen::Vector2d& position) const {
+    const std::optional<double> map_ground_m = estimate_ground_height(height_points_, position);
+    if (!map_ground_m) return std::nullopt;
+    return *map_ground_m - scan_ground_in_base_m_;
+  }
+
+  // Once per kBaseHeightCellSizeM cell, at the center of the cell (for the many positions of the coarse grid).
+  std::optional<double> at_cell(const Eigen::Vector2d& position) const {
     const std::pair<long, long> cell{static_cast<long>(std::floor(position.x() / kBaseHeightCellSizeM)),
                                      static_cast<long>(std::floor(position.y() / kBaseHeightCellSizeM))};
-    const auto found = heights_.find(cell);
-    if (found != heights_.end()) return found->second;
+    const auto found = cell_heights_.find(cell);
+    if (found != cell_heights_.end()) return found->second;
     const Eigen::Vector2d cell_center((static_cast<double>(cell.first) + 0.5) * kBaseHeightCellSizeM,
                                       (static_cast<double>(cell.second) + 0.5) * kBaseHeightCellSizeM);
-    const std::optional<double> height_m = estimate_candidate_base_height(map_points_, cell_center, scan_in_base_);
-    heights_.emplace(cell, height_m);
+    const std::optional<double> height_m = at(cell_center);
+    cell_heights_.emplace(cell, height_m);
     return height_m;
   }
 
  private:
-  const PointList& map_points_;
-  const PointList& scan_in_base_;
-  std::map<std::pair<long, long>, std::optional<double>> heights_;
+  PointList height_points_;
+  double scan_ground_in_base_m_;
+  mutable std::map<std::pair<long, long>, std::optional<double>> cell_heights_;  // the worker thread alone uses it
 };
 
 // The share of the structure points that land on an occupied voxel when the base is at (position, base_height_m, yaw_rad).
@@ -200,143 +227,285 @@ double coarse_score(const OccupancyGrid& grid, const PointList& structure_points
   return static_cast<double>(hit_count) / static_cast<double>(structure_points.size());
 }
 
-bool is_distinct(const CoarsePose& left, const CoarsePose& right, const InitialPoseSearchParameters& parameters) {
-  return (left.position - right.position).norm() >= parameters.distinct_translation_m ||
-         std::abs(wrap_angle_rad(left.yaw_rad - right.yaw_rad)) >= parameters.distinct_yaw_rad;
+bool is_same_position(const Eigen::Vector2d& left, const Eigen::Vector2d& right, const InitialPoseSearchParameters& parameters) {
+  return (left - right).norm() < parameters.distinct_translation_m;
 }
 
-// Scores every pose of the grid. Returns false when the search has to stop first.
-bool score_grid(const OccupancyGrid& grid, const PointList& structure_points, const PointList& map_points,
-                const PointList& scan_in_base, double scan_ground_in_base_m, const PoseCandidate& placed,
-                const InitialPoseSearchParameters& parameters, const StopCondition& stop, std::vector<CoarsePose>& poses) {
-  const Eigen::Vector2d center(placed.x, placed.y);
-  BaseHeightCache base_heights(map_points, scan_in_base);
+// Two poses are the same peak when both the position and the yaw are close.
+bool is_same_peak(const Eigen::Vector2d& left_position, double left_yaw_rad, const Eigen::Vector2d& right_position,
+                  double right_yaw_rad, const InitialPoseSearchParameters& parameters) {
+  return is_same_position(left_position, right_position, parameters) &&
+         std::abs(wrap_angle_rad(left_yaw_rad - right_yaw_rad)) < parameters.distinct_yaw_rad;
+}
+
+// What the coarse and the fine stages share (all read only).
+struct SearchContext {
+  const PreparedTarget& target;
+  const PointList& scan_in_base;
+  const OccupancyGrid& grid;
+  const PointList& structure_points;
+  const BaseHeightEstimator& base_heights;
+  const InitialPoseSearchParameters& parameters;  // evaluation.matcher.max_iterations is the refinement's
+  double scan_ground_in_base_m;
+  Eigen::Vector2d center;
+};
+
+// Scores every pose of the grid. Returns the reason to stop when the search has to stop first.
+SearchStop score_grid(const SearchContext& context, const StopCheck& should_stop, std::vector<CoarsePose>& poses) {
+  const InitialPoseSearchParameters& parameters = context.parameters;
   const auto step_count = static_cast<long>(std::floor(parameters.radius_m / parameters.position_step_m));
   const auto yaw_count = static_cast<long>(std::ceil(kFullTurnRad / parameters.yaw_step_rad - 1e-9));
   for (long column = -step_count; column <= step_count; ++column) {
     for (long row = -step_count; row <= step_count; ++row) {
       const Eigen::Vector2d position =
-          center + parameters.position_step_m * Eigen::Vector2d(static_cast<double>(column), static_cast<double>(row));
-      if ((position - center).norm() > parameters.radius_m) continue;
-      if (stop.should_stop()) return false;
-      const std::optional<double> base_height_m = base_heights.at(position);
+          context.center + parameters.position_step_m * Eigen::Vector2d(static_cast<double>(column), static_cast<double>(row));
+      if ((position - context.center).norm() > parameters.radius_m) continue;
+      const SearchStop stop = should_stop();
+      if (stop != SearchStop::kContinue) return stop;
+      const std::optional<double> base_height_m = context.base_heights.at_cell(position);
       if (!base_height_m) continue;
       for (long yaw_index = 0; yaw_index < yaw_count; ++yaw_index) {
         const double yaw_rad = -M_PI + static_cast<double>(yaw_index) * parameters.yaw_step_rad;
         poses.push_back({position, yaw_rad,
-                         coarse_score(grid, structure_points, position, yaw_rad, *base_height_m, scan_ground_in_base_m)});
+                         coarse_score(context.grid, context.structure_points, position, yaw_rad, *base_height_m,
+                                      context.scan_ground_in_base_m)});
       }
     }
   }
-  return true;
+  return SearchStop::kContinue;
 }
 
-// The best poses first, each at least distinct from the ones before it, at most `count` of them.
-std::vector<CoarsePose> pick_distinct_best(std::vector<CoarsePose> poses, std::size_t count,
-                                           const InitialPoseSearchParameters& parameters) {
-  std::sort(poses.begin(), poses.end(), [](const CoarsePose& left, const CoarsePose& right) { return left.score > right.score; });
-  std::vector<CoarsePose> picked;
-  for (const CoarsePose& pose : poses) {
-    const bool is_new = std::all_of(picked.begin(), picked.end(),
-                                    [&](const CoarsePose& earlier) { return is_distinct(pose, earlier, parameters); });
-    if (!is_new) continue;
-    picked.push_back(pose);
-    if (picked.size() >= count) break;
+// What the fine stage counts while it refines.
+struct RefinementTally {
+  std::size_t refined_pose_count = 0;
+  double best_inlier_ratio = 0.0;  // of any refined pose, hit or not
+  SearchStop stop = SearchStop::kContinue;
+};
+
+// Refines `start` by GICP. nullopt when the base height or the match is not available there.
+std::optional<RefinedPose> refine_pose(const SearchContext& context, const PoseCandidate& start, RefinementTally& tally) {
+  const std::optional<double> start_height_m = context.base_heights.at(Eigen::Vector2d(start.x, start.y));
+  if (!start_height_m) return std::nullopt;
+  const PoseEvaluationResult evaluation =
+      evaluate_pose_candidate(context.target, context.scan_in_base, start, *start_height_m, context.parameters.evaluation);
+  if (!evaluation.success) return std::nullopt;
+  ++tally.refined_pose_count;
+  tally.best_inlier_ratio = std::max(tally.best_inlier_ratio, evaluation.inlier_ratio);
+
+  RefinedPose refined;
+  refined.inlier_ratio = evaluation.inlier_ratio;
+  refined.pose = start;
+  refined.height_m = *start_height_m;
+  if (evaluation.is_converged) {
+    refined.pose.x += evaluation.refined_dx_m;
+    refined.pose.y += evaluation.refined_dy_m;
+    refined.pose.yaw_rad = wrap_angle_rad(start.yaw_rad + evaluation.refined_dyaw_rad);
+    refined.height_m += evaluation.refined_dz_m;
   }
-  return picked;
+  const Eigen::Vector2d refined_position(refined.pose.x, refined.pose.y);
+  refined.fit_score = coarse_score(context.grid, context.structure_points, refined_position, refined.pose.yaw_rad,
+                                   refined.height_m, context.scan_ground_in_base_m);
+  refined.is_hit = evaluation.would_track && (refined_position - context.center).norm() <= context.parameters.radius_m;
+  return refined;
+}
+
+// Refines every start in order. Stops (and says why in the tally) when the stop check asks to.
+std::vector<RefinedPose> refine_starts(const SearchContext& context, const std::vector<PoseCandidate>& starts,
+                                       const StopCheck& should_stop, RefinementTally& tally) {
+  std::vector<RefinedPose> refined_poses;
+  for (const PoseCandidate& start : starts) {
+    tally.stop = should_stop();
+    if (tally.stop != SearchStop::kContinue) break;
+    if (const std::optional<RefinedPose> refined = refine_pose(context, start, tally)) refined_poses.push_back(*refined);
+  }
+  return refined_poses;
+}
+
+// The hit with the best fit_score (a tie goes to the better inlier ratio); nullptr without a hit. `is_excluded` leaves out
+// candidates.
+template <typename Predicate>
+const RefinedPose* best_hit(const std::vector<RefinedPose>& refined_poses, const Eigen::Vector2d& placed_position,
+                            Predicate is_excluded) {
+  const auto distance_to_placed = [&placed_position](const RefinedPose& refined) {
+    return (Eigen::Vector2d(refined.pose.x, refined.pose.y) - placed_position).norm();
+  };
+  const RefinedPose* best = nullptr;
+  for (const RefinedPose& refined : refined_poses) {
+    if (!refined.is_hit || is_excluded(refined)) continue;
+    bool is_better = best == nullptr || refined.fit_score > best->fit_score;
+    if (best != nullptr && refined.fit_score == best->fit_score) {
+      is_better = refined.inlier_ratio > best->inlier_ratio ||
+                  (refined.inlier_ratio == best->inlier_ratio && distance_to_placed(refined) < distance_to_placed(*best));
+    }
+    if (is_better) best = &refined;
+  }
+  return best;
 }
 
 double seconds_since(Clock::time_point start) { return std::chrono::duration<double>(Clock::now() - start).count(); }
 
-InitialPoseSearchResult finish(InitialPoseSearchResult result, Clock::time_point start, InitialPoseSearchOutcome outcome,
-                               std::string message) {
-  result.outcome = outcome;
-  result.message = std::move(message);
-  result.elapsed_sec = seconds_since(start);
+// Puts a refined pose in `result` as the answer, with how far it is from the placed pose.
+void fill_answer(const RefinedPose& answer, const PlacedPose& placed, InitialPoseSearchResult& result) {
+  result.pose = answer.pose;
+  result.height_m = answer.height_m;
+  result.inlier_ratio = answer.inlier_ratio;
+  result.fit_score = answer.fit_score;
+  result.moved_m = (Eigen::Vector2d(answer.pose.x, answer.pose.y) - Eigen::Vector2d(placed.x, placed.y)).norm();
+  if (placed.yaw_rad) result.turned_rad = std::abs(wrap_angle_rad(answer.pose.yaw_rad - *placed.yaw_rad));
+}
+
+// Fills `result` from the refined poses, by the decision in the header. `placed_refinements` are the refined poses that
+// stand for the placed pose, `other_refinements` the refined poses of the other places.
+InitialPoseSearchResult decide(const std::vector<RefinedPose>& placed_refinements, const std::vector<RefinedPose>& other_refinements,
+                               const PlacedPose& placed, const InitialPoseSearchParameters& parameters,
+                               double best_inlier_ratio, InitialPoseSearchResult result) {
+  const RefinedPose* placed_hit = best_hit(placed_refinements, Eigen::Vector2d(placed.x, placed.y), [](const RefinedPose&) { return false; });
+  // Without a hit, the refined placed pose that fits best still gives the placed fit_score (for the log).
+  const RefinedPose* placed_best = placed_hit;
+  for (const RefinedPose& refined : placed_refinements) {
+    if (placed_hit == nullptr && (placed_best == nullptr || refined.fit_score > placed_best->fit_score)) placed_best = &refined;
+  }
+  result.is_placed_pose_hit = placed_hit != nullptr;
+  result.placed_fit_score = placed_best ? placed_best->fit_score : 0.0;
+
+  // A hit at the same peak as the placed pose is the placed pose again (the next grid point), not another place.
+  const Eigen::Vector2d placed_peak_position = placed_hit ? Eigen::Vector2d(placed_hit->pose.x, placed_hit->pose.y) : Eigen::Vector2d::Zero();
+  const RefinedPose* other_hit = best_hit(other_refinements, Eigen::Vector2d(placed.x, placed.y), [&](const RefinedPose& refined) {
+    return placed_hit != nullptr && is_same_peak(Eigen::Vector2d(refined.pose.x, refined.pose.y), refined.pose.yaw_rad,
+                                                 placed_peak_position, placed_hit->pose.yaw_rad, parameters);
+  });
+  result.best_other_fit_score = other_hit ? other_hit->fit_score : 0.0;
+
+  const bool does_other_beat_placed = other_hit != nullptr && (placed_hit == nullptr || other_hit->fit_score > placed_hit->fit_score + parameters.move_fit_margin);
+  if (does_other_beat_placed) {
+    fill_answer(*other_hit, placed, result);
+    result.outcome = InitialPoseSearchOutcome::kFound;
+    result.message = placed_hit ? "another place fits the map better than the placed pose by more than the margin"
+                                : "the placed pose did not reach the TRACKING criterion; another place did";
+    return result;
+  }
+  if (placed_hit != nullptr) {
+    fill_answer(*placed_hit, placed, result);
+    result.outcome = InitialPoseSearchOutcome::kPlacedPoseRefined;
+    result.message = "the placed pose reaches the TRACKING criterion and no other place beats it by the margin";
+    return result;
+  }
+  result.inlier_ratio = best_inlier_ratio;
+  result.outcome = InitialPoseSearchOutcome::kNotReached;
+  result.message = "no pose reached the TRACKING criterion";
   return result;
 }
 
 }  // namespace
 
-InitialPoseSearchResult search_initial_pose(const PreparedTarget& target, const PointList& map_points,
-                                            const PointList& scan_in_base, const PoseCandidate& placed,
-                                            const InitialPoseSearchParameters& parameters,
-                                            Clock::time_point deadline, const std::atomic<bool>& is_cancelled) {
-  const Clock::time_point start = Clock::now();
-  const StopCondition stop{deadline, is_cancelled};
-  InitialPoseSearchResult result;
-  const auto cannot_search = [&](const std::string& message) {
-    return finish(result, start, InitialPoseSearchOutcome::kCannotSearch, message);
+std::vector<CoarsePose> pick_refinement_candidates(std::vector<CoarsePose> poses, std::size_t count,
+                                                   const Eigen::Vector2d& placed_position,
+                                                   const InitialPoseSearchParameters& parameters) {
+  std::stable_sort(poses.begin(), poses.end(), [&placed_position](const CoarsePose& left, const CoarsePose& right) {
+    if (left.score != right.score) return left.score > right.score;
+    return (left.position - placed_position).squaredNorm() < (right.position - placed_position).squaredNorm();
+  });
+  std::vector<CoarsePose> picked;
+  const auto is_new_place = [&](const CoarsePose& pose) {
+    return std::none_of(picked.begin(), picked.end(), [&](const CoarsePose& earlier) {
+      return is_same_position(pose.position, earlier.position, parameters);
+    });
   };
+  for (const CoarsePose& pose : poses) {
+    if (picked.size() >= count) return picked;
+    if (is_new_place(pose)) picked.push_back(pose);
+  }
+  const auto is_new_peak = [&](const CoarsePose& pose) {
+    return std::none_of(picked.begin(), picked.end(), [&](const CoarsePose& earlier) {
+      return is_same_peak(pose.position, pose.yaw_rad, earlier.position, earlier.yaw_rad, parameters);
+    });
+  };
+  for (const CoarsePose& pose : poses) {
+    if (picked.size() >= count) break;
+    if (is_new_peak(pose)) picked.push_back(pose);
+  }
+  return picked;
+}
+
+InitialPoseSearchResult search_initial_pose(const PreparedTarget& target, const PointList& map_points,
+                                            const PointList& scan_in_base, const PlacedPose& placed,
+                                            const InitialPoseSearchParameters& parameters, const StopCheck& should_stop) {
+  const Clock::time_point start = Clock::now();
+  InitialPoseSearchResult result;
+  result.has_placed_yaw = placed.yaw_rad.has_value();
+  const auto finish = [&](InitialPoseSearchResult finished, InitialPoseSearchOutcome outcome, const std::string& message) {
+    finished.outcome = outcome;
+    if (!message.empty()) finished.message = message;
+    finished.elapsed_sec = seconds_since(start);
+    return finished;
+  };
+  const auto cannot_search = [&](const std::string& message) { return finish(result, InitialPoseSearchOutcome::kCannotSearch, message); };
+  // Why the search ended early; the time limit leaves the placed pose where it is, whatever was found before.
+  const auto stopped = [&](SearchStop stop, const std::string& stage) {
+    if (stop == SearchStop::kCancelled) return finish(result, InitialPoseSearchOutcome::kCancelled, "cancelled during " + stage);
+    result.is_time_limit_reached = true;
+    return finish(result, InitialPoseSearchOutcome::kTimeLimit, "the time limit came during " + stage);
+  };
+
   if (!are_parameters_valid(parameters)) return cannot_search("invalid initial pose search parameters");
-  if (!std::isfinite(placed.x) || !std::isfinite(placed.y) || !std::isfinite(placed.yaw_rad)) {
+  if (!std::isfinite(placed.x) || !std::isfinite(placed.y) || (placed.yaw_rad && !std::isfinite(*placed.yaw_rad))) {
     return cannot_search("the placed pose is not finite");
   }
   if (!target.is_valid()) return cannot_search("not enough map points near the placed position");
-  InitialPoseSearchParameters evaluation_parameters = parameters;
-  evaluation_parameters.evaluation.matcher.max_iterations = parameters.refinement_max_iterations;
+  InitialPoseSearchParameters search_parameters = parameters;
+  search_parameters.evaluation.matcher.max_iterations = parameters.refinement_max_iterations;
   const double scan_ground_in_base_m = estimate_ground_height(scan_in_base, Eigen::Vector2d::Zero()).value_or(0.0);
   const PointList structure_points = select_structure_points(scan_in_base, scan_ground_in_base_m, parameters);
   if (structure_points.size() < kMinimumStructurePointCount) {
     return cannot_search("the scan has too few points above the ground to search with");
   }
+  if (const SearchStop stop = should_stop(); stop != SearchStop::kContinue) return stopped(stop, "the preparation");
 
   const Eigen::Vector2d center(placed.x, placed.y);
   const std::optional<OccupancyGrid> grid =
       OccupancyGrid::build(map_points, center, parameters.radius_m + parameters.coarse_range_m, parameters);
   if (!grid) return cannot_search("the map near the placed position is empty or too tall for the occupancy grid");
+  // The heights come from the map near the search area only (the target is 100 m around, a scan of every cell of it is slow).
+  const double height_crop_radius_m = parameters.radius_m + kBaseHeightCellSizeM + kPoseEvaluationHeightRadiusM;
+  BaseHeightEstimator base_heights(crop_points_near(map_points, center, height_crop_radius_m), scan_ground_in_base_m);
+  const SearchContext context{target, scan_in_base, *grid, structure_points, base_heights, search_parameters, scan_ground_in_base_m, center};
+
   std::vector<CoarsePose> coarse_poses;
-  if (!score_grid(*grid, structure_points, map_points, scan_in_base, scan_ground_in_base_m, placed, parameters, stop, coarse_poses)) {
-    result.coarse_pose_count = coarse_poses.size();
-    if (is_cancelled.load()) return finish(result, start, InitialPoseSearchOutcome::kCancelled, "cancelled during the coarse search");
-    result.is_time_limit_reached = true;
-    return finish(result, start, InitialPoseSearchOutcome::kTimeLimit, "the time limit came during the coarse search");
-  }
+  const SearchStop coarse_stop = score_grid(context, should_stop, coarse_poses);
   result.coarse_pose_count = coarse_poses.size();
+  if (coarse_stop != SearchStop::kContinue) return stopped(coarse_stop, "the coarse search");
   if (coarse_poses.empty()) return cannot_search("no pose of the search area has map points near it");
 
-  double best_ratio_any = 0.0;
-  std::optional<InitialPoseSearchResult> best_hit;
-  const std::vector<CoarsePose> candidates = pick_distinct_best(std::move(coarse_poses), parameters.refinement_count, parameters);
-  for (const CoarsePose& coarse : candidates) {
-    if (stop.should_stop()) {
-      result.is_time_limit_reached = !is_cancelled.load();
-      break;
-    }
-    const PoseCandidate candidate{coarse.position.x(), coarse.position.y(), coarse.yaw_rad};
-    const std::optional<double> start_height_m = estimate_candidate_base_height(map_points, coarse.position, scan_in_base);
-    if (!start_height_m) continue;
-    const PoseEvaluationResult evaluation =
-        evaluate_pose_candidate(target, scan_in_base, candidate, *start_height_m, evaluation_parameters.evaluation);
-    if (!evaluation.success) continue;
-    ++result.refined_pose_count;
-    best_ratio_any = std::max(best_ratio_any, evaluation.inlier_ratio);
-    if (!evaluation.would_track) continue;
-    const Eigen::Vector2d refined_position = coarse.position + Eigen::Vector2d(evaluation.refined_dx_m, evaluation.refined_dy_m);
-    if ((refined_position - center).norm() > parameters.radius_m) continue;
-    InitialPoseSearchResult hit;
-    hit.pose = {refined_position.x(), refined_position.y(), wrap_angle_rad(coarse.yaw_rad + evaluation.refined_dyaw_rad)};
-    hit.height_m = *start_height_m + evaluation.refined_dz_m;
-    hit.inlier_ratio = evaluation.inlier_ratio;
-    hit.fit_score = coarse_score(*grid, structure_points, refined_position, hit.pose.yaw_rad, hit.height_m, scan_ground_in_base_m);
-    const bool is_better = !best_hit || hit.fit_score > best_hit->fit_score ||
-                           (hit.fit_score == best_hit->fit_score && hit.inlier_ratio > best_hit->inlier_ratio);
-    if (is_better) best_hit = hit;
+  RefinementTally tally;
+  // The placed pose itself (there is none without a placed yaw).
+  std::vector<PoseCandidate> placed_starts;
+  if (placed.yaw_rad) placed_starts.push_back({placed.x, placed.y, *placed.yaw_rad});
+  const std::vector<RefinedPose> placed_refinements = refine_starts(context, placed_starts, should_stop, tally);
+  std::vector<PoseCandidate> other_starts;
+  for (const CoarsePose& pose : pick_refinement_candidates(std::move(coarse_poses), parameters.refinement_count, center, parameters)) {
+    other_starts.push_back({pose.position.x(), pose.position.y(), pose.yaw_rad});
   }
+  std::vector<RefinedPose> other_refinements;
+  if (tally.stop == SearchStop::kContinue) other_refinements = refine_starts(context, other_starts, should_stop, tally);
+  result.refined_pose_count = tally.refined_pose_count;
+  result.inlier_ratio = tally.best_inlier_ratio;
+  if (tally.stop != SearchStop::kContinue) return stopped(tally.stop, "the refinement");
+  // GICP is not interrupted: a deadline that passed during the last one still counts as the time limit.
+  if (const SearchStop stop = should_stop(); stop != SearchStop::kContinue) return stopped(stop, "the last refinement");
 
-  if (is_cancelled.load()) return finish(result, start, InitialPoseSearchOutcome::kCancelled, "cancelled during the refinement");
-  if (best_hit) {
-    result.pose = best_hit->pose;
-    result.height_m = best_hit->height_m;
-    result.inlier_ratio = best_hit->inlier_ratio;
-    result.fit_score = best_hit->fit_score;
-    return finish(result, start, InitialPoseSearchOutcome::kFound, "a pose reached the TRACKING criterion");
-  }
-  result.inlier_ratio = best_ratio_any;
-  if (result.is_time_limit_reached) {
-    return finish(result, start, InitialPoseSearchOutcome::kTimeLimit, "the time limit came before a pose reached the TRACKING criterion");
-  }
-  return finish(result, start, InitialPoseSearchOutcome::kNotReached, "no pose reached the TRACKING criterion");
+  InitialPoseSearchResult decided = decide(placed_refinements, other_refinements, placed, parameters, tally.best_inlier_ratio, result);
+  return finish(decided, decided.outcome, "");
+}
+
+InitialPoseSearchResult search_initial_pose(const PreparedTarget& target, const PointList& map_points,
+                                            const PointList& scan_in_base, const PlacedPose& placed,
+                                            const InitialPoseSearchParameters& parameters, Clock::time_point deadline,
+                                            const std::atomic<bool>& is_cancelled) {
+  const StopCheck should_stop = [deadline, &is_cancelled]() {
+    if (is_cancelled.load()) return SearchStop::kCancelled;
+    return Clock::now() >= deadline ? SearchStop::kTimeLimit : SearchStop::kContinue;
+  };
+  return search_initial_pose(target, map_points, scan_in_base, placed, parameters, should_stop);
 }
 
 }  // namespace lightnav_localization

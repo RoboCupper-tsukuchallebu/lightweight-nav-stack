@@ -173,7 +173,8 @@ while reader.has_next():
    `init_yaw_step_deg` 刻みの粗照合 → 精照合を行い、`init_inlier_ratio_min` 以上で採用する。
 3. 失敗・TF 待ち・GPS 待ちの間は `INITIALIZING` のまま `last_error` を出す。odom は出さない。
 4. `~/set_initial_pose` で置いた姿勢は、地図との探索でずらさない（Issue #138）。ただし `initial_pose_search_enabled: true`
-   （既定）では、まず 5 の探索（Issue #141）をかけ、当たりが届いたときだけ動かす。5 を切る（`false`）と、以下の #138 の動きになる。
+   （既定）では、まず 5 の探索（Issue #141）をかける（正しく置いた姿勢は別の場所へ動かさず、外れて置いたときだけ動かす）。
+   5 を切る（`false`）と、以下の #138 の動きになる。
    - yaw あり: 探索をせず、置いた姿勢から `ODOM_ONLY` で始める。そのあとは走行中と同じ、ゲート付きの地図照合
      （`map_gate_translation_m` / `map_gate_rotation_rad`）が局所で微調整する。照合が基準を満たさなければ、置いた姿勢のまま `ODOM_ONLY` で進む。
    - yaw 未指定: 向きが無いので 2 の探索で yaw を決める。`set_initial_pose_keeps_position: true`（既定）では
@@ -188,28 +189,40 @@ rosbag の再生などで実際とまったく違う所にいるとき、ビュ�
 位置と向きを見つける。`initial_pose_search_enabled: true`（既定）のとき、`~/set_initial_pose` は次のように動く。
 
 1. 置いた姿勢を**預かり**、最新の deskew 済みスキャンが来るのを待つ（初期化はこの間止める。状態は `INITIALIZING`、odom は出ない）。
-2. 置いた位置から半径 `initial_pose_search_radius_m`（既定 10 m）、向きは**全周**（置いた yaw は使わない）を、別スレッドで探す。
+2. 置いた位置から半径 `initial_pose_search_radius_m`（既定 10 m）、向きは**全周**を、別スレッドで探す。
    - 粗い格子: 位置 `initial_pose_search_position_step_m`（0.5 m）× 向き `initial_pose_search_yaw_step_deg`（5°）の全部を採点する。
      採点は、スキャンの「地面より 0.3 m 以上高い点」（構造物。地面は数えない。最大 500 点）を姿勢で地図の座標に移し、地図の点の
-     0.3 m 以内（高さは 0.6 m 以内）にある割合。地図は 0.3 m の 3D の格子にして、点の周りを塗っておくので、1 点の判定は配列を 1 回読むだけ
-     （GICP より桁違いに軽い）。base の高さは、#140 の評価と同じ「地図の地面 − スキャンの地面」を 2 m の升ごとに決める。
-   - 上位の候補（位置か向きが離れているもの）`initial_pose_search_refinement_count`（6）個を、#140 の評価と同じ局所の GICP で詰める。
-     詰めの反復は `initial_pose_search_max_iterations`（100）まで（走行中の照合の 30 回では、散らかった実環境で収束の判定に届かない）。
+     0.3 m 以内（高さは 0.6 m 以内）にある割合（**fit**）。地図は 0.3 m の 3D の格子にして、点の周りを塗っておくので、1 点の判定は配列を
+     1 回読むだけ（GICP より桁違いに軽い）。base の高さは、#140 の評価と同じ「地図の地面 − スキャンの地面」を 2 m の升ごとに決める
+     （地図は置いた位置から半径 + 10 m だけ切り出して使う）。格子の高さの範囲は、地図の z の 1〜99 パーセンタイル（外れ値の点で段がずれない）。
+   - **置いた姿勢そのもの**（yaw を置いたときだけ）を必ず、#140 の評価と同じ局所の GICP で詰める。詰めの反復は
+     `initial_pose_search_max_iterations`（100）まで（走行中の照合の 30 回では、散らかった実環境で収束の判定に届かない）。
+   - 粗い格子の上位から、**位置が離れた場所を 1 か所に 1 つ**（`distinct_translation_m` = 2 m 以上）、`initial_pose_search_refinement_count`（6）か所を同じ GICP で詰める
+     （道に沿って広がった 1 つの山で 6 つとも埋まらない。場所が足りないときだけ、同じ場所の別の向きで埋める。採点が同じなら置いた位置に近いほう）。
 3. 詰めた姿勢が**当たり**なのは、収束し、`inlier_ratio` が `initial_pose_search_inlier_ratio_min` 以上（0 = `map_inlier_ratio_min`、
-   つまり TRACKING と同じ基準）で、置いた位置から半径以内にあるとき。当たりのうち、**粗い採点と同じ割合を詰めた姿勢で測ったものが最大**のものへ動かす
-   （GICP の `inlier_ratio` は対応距離が 1 m なので、散らかった地図ではほぼどこでも 1 に近く、順位が付かない）。
-4. 当たりが無い・時間の上限・スキャンが来ない・地図の外、のときは**置いた姿勢のまま**始める（yaw 未指定のときは従来の yaw の探索）。
+   つまり TRACKING と同じ基準）で、置いた位置から半径以内にあるとき。GICP の `inlier_ratio` は対応距離が 1 m なので、散らかった地図では
+   ほぼどこでも 1 に近く順位が付かない。**場所どうしの比べは fit（詰めた姿勢で粗い採点と同じ割合を測ったもの）で行う**。
+   - **置いた姿勢が当たり**: 置いた姿勢を詰めた姿勢で始める（GICP が置いた姿勢に近い所へ寄せるだけ。走行中の照合も同じ動き）。
+     ほかの場所（置いた姿勢の詰めと同じ山を除く）の当たりの fit が、置いた姿勢の fit を `initial_pose_search_move_margin`（0.10）より多く上回るときだけ、
+     その場所へ動く。**正しく置いた姿勢は、前後の似た場所へ動かない**（ユーザー決定。#141 のコメント）。
+   - **置いた姿勢が当たりでない**（収束しない・基準に届かない）: ほかの場所の当たりのうち fit が最大のものへ動く（余裕は付けない）。
+   - **yaw を置かなかった**: 置いた姿勢が無いので、ほかの場所の当たりのうち fit が最大のものへ動く（置いた位置からの近さは同点のときだけ効く）。
+4. 当たりが無い・スキャンが来ない・地図の外、のときは**置いた姿勢のまま**始める（yaw 未指定のときは従来の yaw の探索）。
    - `initial_pose_search_time_limit_s`（8 s）は `~/set_initial_pose` を受けてから探索が終わるまでの上限で、スキャン待ちを含む。
-     超えたら探索を打ち切り、置いた姿勢で始める（上限の前に当たりが 1 つでも出ていれば、その中で最良のものを使う）。
-5. 見つけた姿勢は**スキャンの時刻**のものなので、その時刻から今までの車輪 odom の進みを掛けて今の姿勢にする（探索の間に
-   bag が進んでいても、走っていても合う）。
+     **超えたら、それまでに当たりがあっても、置いた姿勢のまま始める**（仕様どおり。粗い格子の途中・詰めの途中・最後の詰めが終わった後でも同じ）。
+     走っている GICP と的の作成は途中で止められないので、実際に終わるのは上限より最大で 1 回の GICP の分だけ遅れうる。
+5. 動かす姿勢は**スキャンの時刻**のものなので、その時刻から今までの車輪 odom の進みを掛けて今の姿勢にする（探索の間に
+   bag が進んでいても、走っていても合う）。置いたまま始めるときも同じ（yaw があるとき）。
 
 - **node は止まらない**: 探索は worker スレッドで、その間もスキャン・車輪・TF・status を処理する。重いのは粗い格子（地図を 1 回なめて
   壁の点を切り出す）と的の作成。評価（`~/evaluate_initial_pose`）と探索は同時に走らせず、探索中の評価は `busy`。
-- **どこへ動かしたか**: INFO のログ（`initial pose search: moved the placed pose by 4.2 m and 87 deg to (x, y), yaw ... (inlier ratio ..., criterion ...)`）、
-  置いたまま始めたときは WARN のログ（`kept the placed pose (...)`）。同じ文は `status.last_error` に 30 秒出る（契約の `LocalizationStatus` は変えない）。
-  `/diagnostics` の `localization_node: state` に `initial_pose_search_enabled` / `_pending` / `_result`（`found`・`not_reached`・`time_limit`・
-  `cannot_search`）/ `_inlier_ratio` / `_seconds` / `_coarse_poses` / `_refined_poses` と、当たりなら `_x` / `_y` / `_yaw_rad` が残る。
+- **どこへ動かしたか**: INFO のログ（`initial pose search: moved the placed pose to another place that fits better, 4.2 m and 87 deg from the placed pose, to (x, y), yaw ...: fit ... (placed pose ..., best other place ...; margin ...)`、
+  置いた姿勢の詰めで始めたときは `started from the placed pose refined by GICP`）。置いたまま始めたとき（当たり無し・時間の上限・地図の外）は WARN のログ
+  （`kept the placed pose (...)`）で、**同じ文は `status.last_error` に 30 秒出る**。成功（動かした・置いた姿勢の詰めで始めた）はエラーではないので
+  `last_error` に入れない（`tools/bag_replay` の `last_errors` にも入らない）。契約の `LocalizationStatus` は変えない。
+  `/diagnostics` の `localization_node: state` に `initial_pose_search_enabled` / `_pending` / `_result`（`found`・`placed_refined`・`not_reached`・`time_limit`・
+  `cannot_search`）/ `_inlier_ratio` / `_placed_pose_hit` / `_placed_fit_score` / `_best_other_fit_score` / `_fit_margin` / `_seconds` / `_coarse_poses` / `_refined_poses` と、
+  動かした・詰めたときは `_moved_m` / `_turned_deg`（yaw を置いたとき）/ `_x` / `_y` / `_yaw_rad` が残る。
 - **`~/evaluate_initial_pose` には同じ探索を頼めない**: `EvaluatePose.srv` に引数を足すと型が変わり、description の bridge が持つ型と合わなくなる
   ので、契約は変えていない。ビューアが探索の結果を見せるのは、`~/set_initial_pose` の後の status・diagnostics で行う。
 - **試す**（X13 では `~/lightnav` で。service 名は `/localization_node/set_initial_pose`、状態は `/lightnav/localization/status`）:
@@ -225,12 +238,20 @@ rosbag の再生などで実際とまったく違う所にいるとき、ビュ�
   docker compose exec localization bash -lc "ros2 topic echo --once --field last_error /lightnav/localization/status"
   ```
 
-  パラメータは `docker/config/robot.yaml` の `localization_node.ros__parameters` に PR で書く（現地の `config/robot.yaml` は変えない。パラメータは configure で読むので、実行中の `ros2 param set` は効かない）。
+  既定値は `config/localization.yaml` とコードにあり、`docker/config/robot.yaml` は変えていない（変えるときは `localization_node.ros__parameters` に PR で書く。
+  現地の `config/robot.yaml` は変えない。パラメータは configure で読むので、実行中の `ros2 param set` は効かない）。
   数字の目安: 粗い格子は 1257 位置 × 72 向き ≈ 9 万姿勢。Mac（M 系）で、実環境の 16 万点の地図と 4 万点のスキャンで、粗い採点 0.3〜0.4 s、
-  GICP 6 候補を含めて合計 0.6〜0.9 s（実機 PC の X13 は CPU が弱いので数倍かかる見込み。実測は PR に書く）。
-- **限界**: 前後に似た場所（長い直線の道・壁）では、半径内の似た場所へ動きうる（`global_initialization` の `margin_min` のような曖昧さの判定は入れていない）。
-  実環境の bag（散らかった屋外の道）で 5〜10 m・90〜130° ずらして置いた 4 か所では、向きは 4° 以内、位置は 2 か所が 0.2 m 以内、1 か所が 2 m、
-  1 か所は前後に 6.5 m ずれた（前後方向は特徴が少ない）。置いた位置はなるべく近くに。
+  GICP 7 個（置いた姿勢 + 6 か所）を含めて合計 0.6〜0.9 s（実機 PC の X13 は CPU が弱いので数倍かかる見込み。X13 での実測はまだ）。
+  **探索の間は `INITIALIZING` で odom が出ない**（その間ロボットは止まっている扱い。走行中・LOST 中に置き直しても同じで、以前の「yaw つきなら即 `ODOM_ONLY`」とは違う）。
+- **`move_margin` の根拠**（実環境の bag の 120 秒分から作った 16 万点の地図、Mac）: 真値に正しく置いた 4 か所では、置いた姿勢の fit が 0.994〜1.000 で、
+  ほかの場所の最良は置いた姿勢を**上回らなかった**（差は 0.000 以下）。真値から 4〜5 m ずらして置いて、なお当たりになった 4 か所でも、ほかの場所の最良との差は +0.008 以下。
+  つまり実データの fit は 1 付近で飽和し、差は 500 点の割合の揺れ（0.01 未満）の範囲に収まる。0.01 を超える値ならこの 8 件で結果は変わらず、0.10 は揺れの 10 倍の余裕。
+  代わりに、当たりになる置き方での 4〜5 m の位置ずれは、この指標では見分けがつかないので直らない（置いた姿勢の詰めで始まる）。向きを大きく外した置き方
+  （収束しない）は、ほかの場所の最良へ動く。
+- **限界**: 置いた姿勢が当たりでないとき（向きを大きく外した置き方など）は、ほかの場所の当たりのうち fit 最大へ動くが、fit は実環境で 1 付近に飽和して
+  場所の見分けが弱い（`global_initialization` の `margin_min` のような曖昧さの判定は入れていない）。実環境の bag（散らかった屋外の道）で、真値から
+  5〜10 m・70〜130° ずらして置いた 5 か所（置いた姿勢はどれも当たりでない）では、向きは 2° 以内、位置は 2 か所が 0.2 m 以内、1 か所が 2.8 m、1 か所が 7.2 m、
+  1 か所が 10.0 m ずれた。置いた位置はなるべく近くに、向きも置くこと。
 
 ## 初期位置の候補の評価（Issue #140）
 
@@ -357,11 +378,12 @@ W-1 は既定で無効。スリップ判定の根拠は LiDAR の照合だけな
 | `tracking_window_s` / `lost_position_std_m` | 5.0 / 2.0 | 状態判定 |
 | `lost_recovery_enabled` | true | LOST をラッチせず、地図照合か GNSS で戻る（「LOST からの復帰」）。false で従来の、再初期化まで LOST のまま |
 | `set_initial_pose_keeps_position` | true | yaw 未指定の `~/set_initial_pose` で、探索の yaw だけを使い位置は置いたまま（「初期位置合わせ」の 4）。false で探索の位置も使う |
-| `initial_pose_search_enabled` | true | `~/set_initial_pose` で、置いた姿勢のまわりを探して、当たりが届いたときだけ動く（「置いた初期位置のまわりの探索」）。false で #138 の動き（置いた姿勢のまま） |
+| `initial_pose_search_enabled` | true | `~/set_initial_pose` で、置いた姿勢のまわりを探す。置いた姿勢が当たりなら、ほかの場所が余裕をつけて上回るときだけ動き、当たりでないときは最良の当たりへ動く（「置いた初期位置のまわりの探索」）。探索の間は odom が出ない。false で #138 の動き（置いた姿勢のまま） |
 | `initial_pose_search_radius_m` / `initial_pose_search_position_step_m` / `initial_pose_search_yaw_step_deg` | 10.0 / 0.5 / 5.0 | 探索の半径（向きは全周）と、粗い格子の位置・向きの刻み |
 | `initial_pose_search_refinement_count` / `initial_pose_search_max_iterations` | 6 / 100 | 粗い格子の上位から GICP で詰める候補の数と、その反復回数の上限（探索の重さはほぼ積に比例） |
 | `initial_pose_search_inlier_ratio_min` | 0.0 | 当たりに要る `inlier_ratio`。0 = `map_inlier_ratio_min`（TRACKING と同じ） |
-| `initial_pose_search_time_limit_s` | 8.0 | `~/set_initial_pose` から探索が終わるまでの上限（スキャン待ちを含む）。超えたら置いた姿勢で始める |
+| `initial_pose_search_move_margin` | 0.10 | 置いた姿勢が当たりのとき、ほかの場所の当たりの fit（0〜1。スキャンの構造物の点が地図に載る割合）が、置いた姿勢の詰めの fit をこれより多く上回るときだけ、その場所へ動く |
+| `initial_pose_search_time_limit_s` | 8.0 | `~/set_initial_pose` から探索が終わるまでの上限（スキャン待ちを含む）。超えたら、それまでに当たりがあっても置いた姿勢で始める |
 | `odom_only_max_distance_m` / `odom_only_max_s` / `drift_rate` | 50 / 60 / 0.02 | ODOM_ONLY の上限。**`mode: mapping` では無効**（この 2 つで LOST にしない。D5） |
 
 VGICP は対象点のボクセルと隣接する 26 ボクセルを探索するため、対応距離を大きくしても探索範囲はボクセル幅で制限される。VGICP のインライア率は距離条件を満たすボクセル対応がある入力点の割合で、GICP の点同士の対応率とは異なる。`map_inlier_ratio_min` は方式ごとに調整する。
@@ -548,9 +570,11 @@ GNSS にならない、始点が原点・yaw 0・前進が +x・`has_gps_origin:
 での `TRACKING` の維持を確認する。`test_localization_node_pose_evaluation` が `~/evaluate_initial_pose` の拒否（非 active・mapping・スキャン無し・
 非有限・`busy`・評価中の deactivate）、当たりの値、`TRACKING` 中に呼んでも状態と odom が変わらず odom が出続けることを、
 `test_pose_evaluation` が高さの決め方と局所の照合の値を確認する。`test_initial_pose_search` が置いた初期位置のまわりの探索
-（真の位置から数 m・90° ずらして置くと真値に戻る、半径の近く・反対向き・真上に置いても戻る、半径の外・地図の外・時間の上限では当たりを出さない）を、
-`test_localization_node_initial_pose_search` が node の動き（当たりで動く、上限・地図の外では置いた姿勢のまま、探索中も応答する、
-新しい姿勢で置き換わる、スキャンから今までの車輪 odom の進みを掛ける、評価は `busy`、パラメータの範囲）を確認する。`test_initial_alignment` / `test_point_cloud_extraction` が
+（真の位置から数 m・90° ずらして置くと真値に戻る、正しく置くと動かない、同じ形が 4 m おきに続く通路で正しく置いても動かない、置いた姿勢が当たりのときは余裕を超えるまで動かない、
+yaw 無し、外れ値の点、候補の選び方（1 か所に 1 つ）、停止の条件を数える形での時間の上限・キャンセルが粗い格子の途中・詰めの途中・最後の詰めの後のどれでも置いた姿勢のまま、
+地図の外・点が少ない・不正なパラメータ）を、
+`test_localization_node_initial_pose_search` が node の動き（外して置くと動く・正しく置くと動かない、上限・地図の外では置いた姿勢のまま、探索中も応答する、
+新しい姿勢で置き換わる、スキャンから今までの車輪 odom の進みを掛ける、評価は `busy`、パラメータの範囲、既定の探索で TRACKING → LOST → `~/set_initial_pose` → 探索 → TRACKING）を確認する。`test_initial_alignment` / `test_point_cloud_extraction` が
 純ロジックと非有限点の除去を単体で確認する。
 
 bag の再生で mapping するツールは [`tools/bag_replay`](../../tools/bag_replay/README.md)（`replay` Docker ターゲット）。

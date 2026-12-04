@@ -3,7 +3,10 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <functional>
+#include <optional>
 #include <string>
+#include <vector>
 
 #include "lightnav_localization/matcher.hpp"
 #include "lightnav_localization/pcd_io.hpp"
@@ -18,33 +21,46 @@ namespace lightnav_localization {
 //    scored by the share of the scan's structure points (those above the ground; 3D, so the ground does not count) that
 //    land on or next to a map point, looked up in a dilated 3D occupancy grid of the map. The height of the base at a
 //    position is the map's ground there minus the scan's ground below the base (as in ~/evaluate_initial_pose), so the
-//    score does not depend on how high the base is above the ground.
-// 2. Fine: the best, distinct coarse poses are refined by the GICP of evaluate_pose_candidate, in order of their coarse score.
+//    score does not depend on how high the base is above the ground. This share is the `fit_score` of a pose.
+// 2. Fine: the placed pose itself is always refined by the GICP of evaluate_pose_candidate, and so are the best coarse
+//    poses of other places (one per place first). Without a placed yaw there is no placed pose to refine: only the other
+//    places are refined, and the best hit among them is the answer.
 // A refined pose is a hit when it would track (converged and an inlier ratio of at least
 // evaluation.matcher.inlier_ratio_min, the TRACKING criterion) and lies within `radius_m` of the placed position.
-// Among the hits the answer is the one that fits the map best, measured by the same occupancy lookup as the coarse score
-// at the refined pose (the inlier ratio of GICP, with a correspondence distance of a meter, is close to 1 almost anywhere
-// in a cluttered map and cannot rank them); a tie goes to the better inlier ratio.
+// The inlier ratio of GICP (a correspondence distance of a meter) is close to 1 almost anywhere in a cluttered map, so a
+// hit says little about being at the right place; the places are compared by their fit_score at the refined pose.
+//
+// The decision (the user's decision on Issue #141):
+//  - The placed pose is a hit: its refined pose is the answer (kPlacedPoseRefined: what GICP makes of the placed pose,
+//    the same pose the Localizer's own map match would move to), unless another place (not the same peak as the placed
+//    pose) has a hit whose fit_score is higher than the placed pose's by more than `move_fit_margin`. A pose that was
+//    placed right is not moved to another place.
+//  - The placed pose is not a hit (did not converge or does not reach the criterion): the other place with the best
+//    fit_score among the hits is taken, with no margin.
+//  - No hit at all: the placed pose stays (kNotReached).
+//  - The time limit comes first, wherever it comes: the placed pose stays, whatever was found so far (kTimeLimit).
 
 struct InitialPoseSearchParameters {
   double radius_m = 10.0;                // horizontal search radius around the placed position
   double position_step_m = 0.5;          // coarse grid (finer than the occupancy voxel: a pose off the grid by half a step still hits)
   double yaw_step_rad = 0.08726646259971647;  // coarse grid (5 degrees); the yaw is searched over the full circle
-  std::size_t refinement_count = 6;      // distinct coarse poses handed to GICP
+  std::size_t refinement_count = 6;      // coarse poses of other places handed to GICP (the placed pose is refined besides)
   int refinement_max_iterations = 100;   // GICP iterations (the map match of the Localizer uses 30; from a coarse pose a cluttered scene needs more)
   double coarse_range_m = 30.0;          // scan returns farther than this are not used for the coarse score
   double structure_min_height_m = 0.3;   // a scan point this far above the scan's ground counts as structure (not ground)
   double occupancy_voxel_m = 0.3;        // voxel of the occupancy grid; a scan point within one voxel of a map point hits
   double occupancy_vertical_margin_m = 0.6;  // the same, vertically (the base height is an estimate)
-  double distinct_translation_m = 1.0;   // two coarse poses closer than this in position and yaw count as one
-  double distinct_yaw_rad = 0.3490658503988659;  // 20 degrees
+  double distinct_translation_m = 2.0;   // two poses closer than this are at the same place
+  double distinct_yaw_rad = 0.3490658503988659;  // 20 degrees; at one place, two yaws this far apart are different candidates
+  double move_fit_margin = 0.10;         // how far (in fit_score, a share from 0 to 1) another place has to be above a placed pose that is a hit
   PoseEvaluationParameters evaluation;   // GICP and the TRACKING criterion (the Localizer's map matcher)
 };
 
 enum class InitialPoseSearchOutcome {
-  kFound,        // a hit: `pose` is the refined pose
+  kFound,        // another place beats the placed pose: `pose` is its refined pose
+  kPlacedPoseRefined,  // the placed pose is a hit that nothing beats: `pose` is the placed pose refined by GICP (near it)
   kNotReached,   // searched completely, no refined pose reached the criterion
-  kTimeLimit,    // the deadline came before any hit
+  kTimeLimit,    // the deadline came before the search was complete: the placed pose stays
   kCancelled,    // the caller no longer wants the answer (a newer pose was placed, the node stops)
   kCannotSearch  // invalid parameters, no usable map or scan
 };
@@ -52,24 +68,66 @@ enum class InitialPoseSearchOutcome {
 struct InitialPoseSearchResult {
   InitialPoseSearchOutcome outcome = InitialPoseSearchOutcome::kCannotSearch;
   std::string message;
-  PoseCandidate pose;                       // kFound: the refined pose
-  double height_m = 0.0;                    // kFound: the base height of the refined pose
-  double inlier_ratio = 0.0;                // kFound: of `pose`; otherwise the best of the refined poses (0 without any)
-  double fit_score = 0.0;                   // kFound: the share of structure points on the map at `pose` (the coarse score)
+  PoseCandidate pose;                       // kFound, kPlacedPoseRefined: the refined pose to start with
+  double height_m = 0.0;                    // kFound, kPlacedPoseRefined: the base height of the refined pose
+  double inlier_ratio = 0.0;                // kFound, kPlacedPoseRefined: of the refined pose; otherwise the best of the refined poses (0 without any)
+  double fit_score = 0.0;                   // kFound, kPlacedPoseRefined: the share of structure points on the map at the refined pose
+  bool is_placed_pose_hit = false;          // the refined placed pose reached the criterion
+  double placed_fit_score = 0.0;            // the fit_score of the refined placed pose (0 when it could not be refined)
+  double best_other_fit_score = 0.0;        // the best fit_score among the hits of other places (0 without one)
+  double moved_m = 0.0;                     // kFound, kPlacedPoseRefined: how far `pose` is from the placed position (0 otherwise)
+  double turned_rad = 0.0;                  // the same for the yaw, with a placed yaw (0 otherwise)
+  bool has_placed_yaw = false;              // the placed pose had a yaw
   std::size_t coarse_pose_count = 0;        // poses scored by the coarse stage
-  std::size_t refined_pose_count = 0;       // poses refined by GICP
+  std::size_t refined_pose_count = 0;       // poses refined by GICP (the placed pose included)
   double elapsed_sec = 0.0;
-  bool is_time_limit_reached = false;       // the deadline stopped the search (also after a hit)
+  bool is_time_limit_reached = false;       // the deadline stopped the search
 
+  // `pose` is an answer to start with (another place, or the placed pose refined).
+  bool has_pose() const {
+    return outcome == InitialPoseSearchOutcome::kFound || outcome == InitialPoseSearchOutcome::kPlacedPoseRefined;
+  }
   bool is_found() const { return outcome == InitialPoseSearchOutcome::kFound; }
 };
 
+// The pose that was placed. The yaw is missing when only a position was placed.
+struct PlacedPose {
+  double x = 0.0;
+  double y = 0.0;
+  std::optional<double> yaw_rad;
+};
+
+// A pose of the coarse grid and its fit_score.
+struct CoarsePose {
+  Eigen::Vector2d position = Eigen::Vector2d::Zero();
+  double yaw_rad = 0.0;
+  double score = 0.0;
+};
+
+// The poses to refine, best first: one pose per place (positions at least distinct_translation_m apart), so that one
+// broad peak along a corridor does not use every slot; if there are fewer places than `count`, the other yaws of those
+// places (at least distinct_yaw_rad apart) fill the rest. Poses with the same score (the score saturates at 1 in a
+// cluttered map) are taken nearest to `placed_position` first: the pose was placed roughly there. Exposed for the tests.
+std::vector<CoarsePose> pick_refinement_candidates(std::vector<CoarsePose> poses, std::size_t count,
+                                                   const Eigen::Vector2d& placed_position,
+                                                   const InitialPoseSearchParameters& parameters);
+
+// Why the search has to stop now (what the stop check answers). The deadline and the cancellation are checked between
+// bounded units of work: a running GICP is not interrupted.
+enum class SearchStop { kContinue, kTimeLimit, kCancelled };
+using StopCheck = std::function<SearchStop()>;
+
 // `target` is the prior map around the placed position (the one of ~/evaluate_initial_pose) and `map_points` the
-// same crop as points. `scan_in_base` is the deskewed scan in the base frame. Reads only its arguments. The deadline
-// and `is_cancelled` (set by another thread) are checked between bounded units of work: a running GICP is not
-// interrupted, and a cancelled search ends with kCancelled and no pose.
+// same crop as points. `scan_in_base` is the deskewed scan in the base frame. Reads only its arguments. The stop check
+// is asked often (once per grid position, before every GICP, at the end); a cancelled search ends with kCancelled and
+// no pose, one past its time limit with kTimeLimit and no pose.
 InitialPoseSearchResult search_initial_pose(const PreparedTarget& target, const PointList& map_points,
-                                            const PointList& scan_in_base, const PoseCandidate& placed,
+                                            const PointList& scan_in_base, const PlacedPose& placed,
+                                            const InitialPoseSearchParameters& parameters, const StopCheck& should_stop);
+
+// The same with the deadline and the cancellation flag of another thread as the stop check.
+InitialPoseSearchResult search_initial_pose(const PreparedTarget& target, const PointList& map_points,
+                                            const PointList& scan_in_base, const PlacedPose& placed,
                                             const InitialPoseSearchParameters& parameters,
                                             std::chrono::steady_clock::time_point deadline,
                                             const std::atomic<bool>& is_cancelled);

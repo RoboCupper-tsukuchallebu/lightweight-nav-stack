@@ -38,6 +38,8 @@ const char* outcome_name(InitialPoseSearchOutcome outcome) {
   switch (outcome) {
     case InitialPoseSearchOutcome::kFound:
       return "found";
+    case InitialPoseSearchOutcome::kPlacedPoseRefined:
+      return "placed_refined";
     case InitialPoseSearchOutcome::kNotReached:
       return "not_reached";
     case InitialPoseSearchOutcome::kTimeLimit:
@@ -65,6 +67,7 @@ void LocalizationNode::begin_initial_pose_search() {
   is_initial_pose_search_pending_ = true;
   ++initial_pose_search_request_id_;
   initial_pose_search_note_.clear();
+  initial_pose_search_scan_odometry_.reset();  // of the scan of a worker of this request, once one starts
   initial_pose_search_deadline_ = std::chrono::steady_clock::now() +
                                   std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                                       std::chrono::duration<double>(initial_pose_search_time_limit_sec_));
@@ -92,7 +95,7 @@ void LocalizationNode::maybe_start_initial_pose_search() {
   if (scan_age_sec > kInitialPoseSearchScanMaxAgeSec) return;
   if (std::chrono::steady_clock::now() >= initial_pose_search_deadline_) return;  // poll_initial_pose_search gives up
 
-  const PoseCandidate placed{initial_position_->x(), initial_position_->y(), initial_yaw_.value_or(0.0)};
+  const PlacedPose placed{initial_position_->x(), initial_position_->y(), initial_yaw_};
   const Eigen::Vector2d placed_position(placed.x, placed.y);
   // The same rule as the evaluation: the target of the prior map is kept until the pose moves away from its centre.
   const bool can_reuse_target =
@@ -177,63 +180,98 @@ void LocalizationNode::poll_initial_pose_search() {
   }
 }
 
+std::optional<Eigen::Isometry3d> LocalizationNode::motion_since_initial_pose_search_scan() const {
+  if (!initial_pose_search_scan_odometry_ || !has_wheel_odom_) return std::nullopt;
+  return initial_pose_search_scan_odometry_->inverse() * last_odom_to_base_;
+}
+
 void LocalizationNode::finish_initial_pose_search(const InitialPoseSearchResult& result) {
   is_initial_pose_search_pending_ = false;
   last_initial_pose_search_result_ = result;
   initial_pose_search_note_until_ = std::chrono::steady_clock::now() +
                                     std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                                         std::chrono::duration<double>(kInitialPoseSearchNoteHoldSec));
-  const double criterion = effective_initial_pose_search_inlier_ratio_min();
   const std::string effort = std::to_string(result.coarse_pose_count) + " coarse and " +
                              std::to_string(result.refined_pose_count) + " refined poses in " +
                              format_fixed(result.elapsed_sec, 2) + " s";
-
-  if (result.is_found() && initial_position_) {
-    const Eigen::Vector3d placed_position = *initial_position_;
-    const double placed_yaw = initial_yaw_.value_or(0.0);
-    Eigen::Isometry3d found = Eigen::Isometry3d::Identity();
-    found.translation() = Eigen::Vector3d(result.pose.x, result.pose.y, result.height_m);
-    found.linear() = Eigen::AngleAxisd(result.pose.yaw_rad, Eigen::Vector3d::UnitZ()).toRotationMatrix();
-    const Eigen::Isometry3d found_at_scan = found;
-    // The pose was found for the scan, which is older than now (the wait for the scan and the search take seconds, and
-    // a rosbag keeps playing): carry it to the present by the wheel odometry since the scan.
-    std::string carried_text;
-    if (initial_pose_search_scan_odometry_ && has_wheel_odom_) {
-      const Eigen::Isometry3d motion_since_scan = initial_pose_search_scan_odometry_->inverse() * last_odom_to_base_;
-      found = found * motion_since_scan;
-      carried_text = ", started at (" + format_fixed(found.translation().x(), 2) + ", " + format_fixed(found.translation().y(), 2) +
-                     ") after carrying it " + format_fixed(motion_since_scan.translation().head<2>().norm(), 2) +
-                     " m by the wheel odometry since the scan";
-    }
-    initial_position_ = found.translation();
-    initial_yaw_ = yaw_of_pose(found);
-    initial_position_from_gps_ = false;
-    // How far the search moved the placed pose (at the time of the scan, before the robot's own motion is added).
-    const double found_yaw = yaw_of_pose(found_at_scan);
-    const double moved_m = (found_at_scan.translation().head<2>() - placed_position.head<2>()).norm();
-    const double turned_deg =
-        std::abs(std::atan2(std::sin(found_yaw - placed_yaw), std::cos(found_yaw - placed_yaw))) * kDegreesPerRadian;
-    initial_pose_search_note_ = "initial pose search: moved the placed pose by " + format_fixed(moved_m, 1) + " m and " +
-                                format_fixed(turned_deg, 0) + " deg to (" + format_fixed(found_at_scan.translation().x(), 2) + ", " +
-                                format_fixed(found_at_scan.translation().y(), 2) + "), yaw " + format_fixed(found_yaw, 3) +
-                                " rad (inlier ratio " + format_fixed(result.inlier_ratio, 2) + ", criterion " +
-                                format_fixed(criterion, 2) + ")";
-    RCLCPP_INFO(get_logger(), "%s; %s%s", initial_pose_search_note_.c_str(), effort.c_str(), carried_text.c_str());
+  if (result.has_pose() && initial_position_) {
+    apply_found_initial_pose(result, effort);
   } else {
-    std::string reason = result.message;
-    if (result.outcome == InitialPoseSearchOutcome::kNotReached) {
-      reason = "no pose reached the inlier ratio " + format_fixed(criterion, 2) + " (best " +
-               format_fixed(result.inlier_ratio, 2) + ")";
-    } else if (result.outcome == InitialPoseSearchOutcome::kTimeLimit) {
-      reason = result.message + " (limit " + format_fixed(initial_pose_search_time_limit_sec_, 1) + " s, best inlier ratio " +
-               format_fixed(result.inlier_ratio, 2) + ")";
-    }
-    initial_pose_search_note_ = "initial pose search: kept the placed pose (" + reason + ")";
-    RCLCPP_WARN(get_logger(), "%s; %s", initial_pose_search_note_.c_str(), effort.c_str());
+    keep_placed_pose_after_failed_search(result, effort);
   }
-  // Without a yaw (a placed position only) and no hit, the existing yaw alignment takes over at the placed position.
+  // Without a yaw (a placed position only) and no yaw from the search, the existing yaw alignment takes over at the
+  // placed position.
   try_start_initialization();
   publish_status();
+}
+
+std::string LocalizationNode::describe_initial_pose_search_fit(const InitialPoseSearchResult& result) const {
+  return "fit " + format_fixed(result.fit_score, 3) + " (placed pose " + format_fixed(result.placed_fit_score, 3) +
+         (result.is_placed_pose_hit ? ", reaches the criterion" : ", does not reach the criterion") + "; best other place " +
+         format_fixed(result.best_other_fit_score, 3) + "; margin " + format_fixed(initial_pose_search_parameters_.move_fit_margin, 2) +
+         "), inlier ratio " + format_fixed(result.inlier_ratio, 2) + " (criterion " +
+         format_fixed(effective_initial_pose_search_inlier_ratio_min(), 2) + ")";
+}
+
+// Starts from the pose of the search: another place that fits the map better than the placed pose (or the placed pose did
+// not reach the criterion), or the placed pose refined by GICP (a hit that no other place beats by the margin).
+// A success is not an error: it goes to the log and the diagnostics, not to last_error.
+void LocalizationNode::apply_found_initial_pose(const InitialPoseSearchResult& result, const std::string& effort) {
+  Eigen::Isometry3d found = Eigen::Isometry3d::Identity();
+  found.translation() = Eigen::Vector3d(result.pose.x, result.pose.y, result.height_m);
+  found.linear() = Eigen::AngleAxisd(result.pose.yaw_rad, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  // The pose was found for the scan, which is older than now (the wait for the scan and the search take seconds, and
+  // a rosbag keeps playing): carry it to the present by the wheel odometry since the scan.
+  std::string carried_text;
+  if (const std::optional<Eigen::Isometry3d> motion_since_scan = motion_since_initial_pose_search_scan()) {
+    found = found * *motion_since_scan;
+    carried_text = ", started at (" + format_fixed(found.translation().x(), 2) + ", " + format_fixed(found.translation().y(), 2) +
+                   ") after carrying it " + format_fixed(motion_since_scan->translation().head<2>().norm(), 2) +
+                   " m by the wheel odometry since the scan";
+  }
+  initial_position_ = found.translation();
+  initial_yaw_ = yaw_of_pose(found);
+  initial_position_from_gps_ = false;
+  // How far the search moved the placed pose is the search's own (at the time of the scan, before the robot's own motion
+  // is added). Without a placed yaw there is no turn to report.
+  const std::string turned_text =
+      result.has_placed_yaw ? " and " + format_fixed(result.turned_rad * kDegreesPerRadian, 0) + " deg" : " (the yaw was not placed)";
+  const char* action_text = result.is_found() ? "moved the placed pose to another place that fits better"
+                                              : "started from the placed pose refined by GICP (no other place beats it)";
+  RCLCPP_INFO(get_logger(),
+              "initial pose search: %s, %s m%s from the placed pose, to (%.2f, %.2f), yaw %.3f rad: %s; %s%s", action_text,
+              format_fixed(result.moved_m, 1).c_str(), turned_text.c_str(), result.pose.x, result.pose.y, result.pose.yaw_rad,
+              describe_initial_pose_search_fit(result).c_str(), effort.c_str(), carried_text.c_str());
+}
+
+// The placed pose is the pose of the robot when it was placed, about the time of the scan that the search matched. The
+// robot may have moved since (a rosbag keeps playing while the search runs): a placed pose that stays (the search found
+// nothing) is carried by the wheel odometry since the scan, like a pose that was found.
+void LocalizationNode::carry_placed_pose_to_present(double yaw_rad) {
+  if (!initial_position_) return;
+  Eigen::Isometry3d placed_pose = Eigen::Isometry3d::Identity();
+  placed_pose.translation() = *initial_position_;
+  placed_pose.linear() = Eigen::AngleAxisd(yaw_rad, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  if (const std::optional<Eigen::Isometry3d> motion_since_scan = motion_since_initial_pose_search_scan()) {
+    placed_pose = placed_pose * *motion_since_scan;
+  }
+  initial_position_ = Eigen::Vector3d(placed_pose.translation().x(), placed_pose.translation().y(), initial_position_->z());
+  initial_yaw_ = yaw_of_pose(placed_pose);
+}
+
+// No hit, the time limit, no scan, outside the map: the placed pose stays. This is the case that someone should look at, so
+// it is in last_error for a while.
+void LocalizationNode::keep_placed_pose_after_failed_search(const InitialPoseSearchResult& result, const std::string& effort) {
+  const double criterion = effective_initial_pose_search_inlier_ratio_min();
+  std::string reason = result.message;
+  if (result.outcome == InitialPoseSearchOutcome::kNotReached) {
+    reason = "no pose reached the inlier ratio " + format_fixed(criterion, 2) + " (best " + format_fixed(result.inlier_ratio, 2) + ")";
+  } else if (result.outcome == InitialPoseSearchOutcome::kTimeLimit) {
+    reason = result.message + " (limit " + format_fixed(initial_pose_search_time_limit_sec_, 1) + " s)";
+  }
+  initial_pose_search_note_ = "initial pose search: kept the placed pose (" + reason + ")";
+  if (initial_yaw_) carry_placed_pose_to_present(*initial_yaw_);  // without a yaw the existing yaw alignment decides
+  RCLCPP_WARN(get_logger(), "%s; %s", initial_pose_search_note_.c_str(), effort.c_str());
 }
 
 void LocalizationNode::abort_initial_pose_search() {
@@ -257,10 +295,16 @@ void LocalizationNode::add_initial_pose_search_status_values(diagnostic_msgs::ms
   const InitialPoseSearchResult& result = *last_initial_pose_search_result_;
   add("initial_pose_search_result", outcome_name(result.outcome));
   add("initial_pose_search_inlier_ratio", format_fixed(result.inlier_ratio, 3));
+  add("initial_pose_search_placed_pose_hit", result.is_placed_pose_hit ? "true" : "false");
+  add("initial_pose_search_placed_fit_score", format_fixed(result.placed_fit_score, 3));
+  add("initial_pose_search_best_other_fit_score", format_fixed(result.best_other_fit_score, 3));
+  add("initial_pose_search_fit_margin", format_fixed(initial_pose_search_parameters_.move_fit_margin, 3));
   add("initial_pose_search_seconds", format_fixed(result.elapsed_sec, 3));
   add("initial_pose_search_coarse_poses", std::to_string(result.coarse_pose_count));
   add("initial_pose_search_refined_poses", std::to_string(result.refined_pose_count));
-  if (result.is_found()) {
+  if (result.has_pose()) {
+    add("initial_pose_search_moved_m", format_fixed(result.moved_m, 3));
+    if (result.has_placed_yaw) add("initial_pose_search_turned_deg", format_fixed(result.turned_rad * kDegreesPerRadian, 1));
     add("initial_pose_search_x", format_fixed(result.pose.x, 3));
     add("initial_pose_search_y", format_fixed(result.pose.y, 3));
     add("initial_pose_search_yaw_rad", format_fixed(result.pose.yaw_rad, 4));

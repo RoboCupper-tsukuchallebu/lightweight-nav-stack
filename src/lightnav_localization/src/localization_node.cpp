@@ -419,6 +419,7 @@ void LocalizationNode::declare_parameters() {
   declare_parameter<int>("initial_pose_search_refinement_count", 6);
   declare_parameter<int>("initial_pose_search_max_iterations", 100);
   declare_parameter<double>("initial_pose_search_inlier_ratio_min", 0.0);
+  declare_parameter<double>("initial_pose_search_move_margin", InitialPoseSearchParameters{}.move_fit_margin);
   declare_parameter<double>("initial_pose_search_time_limit_s", 8.0);
   declare_parameter<double>("drift_rate", 0.02);
 }
@@ -671,6 +672,7 @@ bool LocalizationNode::read_parameters(std::string& error) {
   const int64_t refinement_count = get_parameter("initial_pose_search_refinement_count").as_int();
   const int64_t refinement_max_iterations = get_parameter("initial_pose_search_max_iterations").as_int();
   initial_pose_search_inlier_ratio_min_ = get_parameter("initial_pose_search_inlier_ratio_min").as_double();
+  initial_pose_search_parameters_.move_fit_margin = get_parameter("initial_pose_search_move_margin").as_double();
   initial_pose_search_time_limit_sec_ = get_parameter("initial_pose_search_time_limit_s").as_double();
   const InitialPoseSearchParameters& search = initial_pose_search_parameters_;
   if (!std::isfinite(search.radius_m) || search.radius_m <= 0.0 || !std::isfinite(search.position_step_m) ||
@@ -678,11 +680,12 @@ bool LocalizationNode::read_parameters(std::string& error) {
       search.yaw_step_rad <= 0.0 || search.yaw_step_rad > M_PI || refinement_count < 1 || refinement_count > 1000 ||
       refinement_max_iterations < 1 || refinement_max_iterations > 1000 ||
       !std::isfinite(initial_pose_search_inlier_ratio_min_) || initial_pose_search_inlier_ratio_min_ < 0.0 ||
-      initial_pose_search_inlier_ratio_min_ > 1.0 || !std::isfinite(initial_pose_search_time_limit_sec_) ||
+      initial_pose_search_inlier_ratio_min_ > 1.0 || !std::isfinite(search.move_fit_margin) || search.move_fit_margin < 0.0 ||
+      search.move_fit_margin > 1.0 || !std::isfinite(initial_pose_search_time_limit_sec_) ||
       initial_pose_search_time_limit_sec_ <= 0.0) {
     error =
         "invalid initial_pose_search_* parameters (radius and steps positive, the step within the radius, the yaw step up to 180 "
-        "degrees, 1 to 1000 refined poses with 1 to 1000 iterations, an inlier ratio in [0, 1], a positive time limit)";
+        "degrees, 1 to 1000 refined poses with 1 to 1000 iterations, an inlier ratio and a move margin in [0, 1], a positive time limit)";
     return false;
   }
   initial_pose_search_parameters_.refinement_count = static_cast<std::size_t>(refinement_count);
