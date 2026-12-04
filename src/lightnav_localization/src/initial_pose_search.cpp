@@ -568,14 +568,15 @@ InitialPoseSearchResult search_initial_pose(const PreparedTarget& target, const 
   if (coarse_poses.empty()) return cannot_search("no pose of the search area has map points near it");
 
   // The anchor radius only counts without a yaw (a placed yaw has its own placed pose to refine).
-  const std::optional<double> anchor_radius_m = placed.yaw_rad ? std::nullopt : placed.anchor_radius_m;
+  const bool is_anchored = !placed.yaw_rad && placed.anchor_radius_m.has_value();
+  const double anchor_radius_m = is_anchored ? *placed.anchor_radius_m : 0.0;
   RefinementTally tally;
   // The placed pose itself (there is none without a placed yaw).
   std::vector<PoseCandidate> placed_starts;
   if (placed.yaw_rad) placed_starts.push_back({placed.x, placed.y, *placed.yaw_rad});
   const std::vector<RefinedPose> placed_refinements = refine_starts(context, placed_starts, should_stop, tally);
-  const std::vector<PoseCandidate> other_starts = anchor_radius_m
-                                                      ? pick_anchored_starts(coarse_poses, center, *anchor_radius_m, parameters)
+  const std::vector<PoseCandidate> other_starts = is_anchored
+                                                      ? pick_anchored_starts(coarse_poses, center, anchor_radius_m, parameters)
                                                       : pick_starts(std::move(coarse_poses), center, parameters);
   std::vector<RefinedPose> other_refinements;
   if (tally.stop == SearchStop::kContinue) other_refinements = refine_starts(context, other_starts, should_stop, tally);
@@ -586,7 +587,7 @@ InitialPoseSearchResult search_initial_pose(const PreparedTarget& target, const 
   if (const SearchStop stop = should_stop(); stop != SearchStop::kContinue) return stopped(stop, "the last refinement");
 
   InitialPoseSearchResult decided =
-      anchor_radius_m ? decide_around_anchor(other_refinements, placed, *anchor_radius_m, parameters, tally.best_inlier_ratio, result)
+      is_anchored ? decide_around_anchor(other_refinements, placed, anchor_radius_m, parameters, tally.best_inlier_ratio, result)
                       : decide(placed_refinements, other_refinements, placed, parameters, tally.best_inlier_ratio, result);
   return finish(decided, decided.outcome, "");
 }
