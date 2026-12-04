@@ -99,6 +99,8 @@ StateMachineParameters state_parameters_for(const LocalizerParameters& parameter
     state_parameters.odom_only_max_distance_m = std::numeric_limits<double>::infinity();
     state_parameters.odom_only_max_s = std::numeric_limits<double>::infinity();
     state_parameters.lost_position_std_m = std::numeric_limits<double>::infinity();
+    // mapping ではスキャンが無い間に ODOM_ONLY で進めない（Issue #146 は localization だけの決定）。
+    state_parameters.is_odom_only_on_scan_loss = false;
   }
   return state_parameters;
 }
@@ -159,6 +161,11 @@ struct Localizer::Implementation {
   Eigen::Isometry3d last_wheel_pose = Eigen::Isometry3d::Identity();
   double position_std_m = 0.0;
   bool is_recovering_from_lost = false;  // LOST was entered and neither output state has followed yet
+  // 車輪かスキャンが時間切れで途切れ、そのあとに地図照合がまだ 1 回も受理されていない（Issue #146）。
+  // 途切れている間は odom だけで進んだ位置が正しい前提なので、戻った直後の照合は受け入れ幅を広げずに行う。
+  // LOST の is_recovering_from_lost と違い、ODOM_ONLY は出力を続けるので、出力が戻っても消さない。
+  // 消すのは地図照合が受理されたときだけ（initialize() は Implementation ごと作り直すので初期値に戻る）。
+  bool is_recovering_from_input_loss = false;
 
   Eigen::Isometry3d last_scan_odom_for_gate = Eigen::Isometry3d::Identity();
   double last_keyframe_sec = 0.0;  // all graph nodes are scan keyframes
@@ -392,8 +399,10 @@ struct Localizer::Implementation {
     // Without a map match or GPS the estimate is less certain, so the gate widens with it. Not while LOST
     // (Issue #138 review): sigma keeps growing there, and one accepted match is enough to leave LOST, so a
     // widened gate would bring TRACKING back at a place as far off as the gate. The base gate bounds that.
+    // 入力が途切れたあとの照合も同じ（Issue #146）: odom で進めた位置を信じ、元の幅を超える補正は受け入れない。
+    // 照合の失敗が続いただけの長い ODOM_ONLY は入力の途切れではないので、今までどおり広げる。
     const bool is_tracking = stamp - last_map_sec <= parameters.state.tracking_window_s;
-    const bool is_widening_allowed = !is_tracking && !is_recovering_from_lost;
+    const bool is_widening_allowed = !is_tracking && !is_recovering_from_lost && !is_recovering_from_input_loss;
     const double gate_scale = is_widening_allowed ? std::max(1.0, 3.0 * position_std_m) : 1.0;
     map_match_statistics.last_gate_scale = gate_scale;
     const Eigen::Isometry3d difference = invert_isometry(estimate) * result.target_to_source;
@@ -408,6 +417,7 @@ struct Localizer::Implementation {
       return;
     }
     ++map_match_statistics.accepted_total;
+    is_recovering_from_input_loss = false;
     graph->add_map_factor(node_index, result.target_to_source,
                           information_from_hessian(result.information, parameters.map_information));
     last_map_sec = stamp;
@@ -464,6 +474,9 @@ struct Localizer::Implementation {
         statistics.maximum_ms = std::max(statistics.maximum_ms, duration_ms);
       }
     } timer{*this, start};
+    // 前のスキャンから scan_timeout_s を超えて空いていたら、戻ったばかりとして覚える。車輪のサンプルが
+    // 間引かれていて update_state がその間に呼ばれなかった場合でも、この照合の前に覚えられる。
+    if (machine.is_scan_stale(make_state_inputs(pending.stamp))) is_recovering_from_input_loss = true;
     const auto deskewed = deskew_scan(pending.scan, pending.stamp, buffer, parameters.lidar_to_base);
     const auto odom_now = buffer.interpolate(pending.stamp);
     if (!deskewed || !odom_now) return;
@@ -667,9 +680,13 @@ struct Localizer::Implementation {
 
   // INPUT_STALE in the middle of LOST does not count as having left it, so the gate stays at its base.
   LocalizationState update_state(double now_sec) {
-    const LocalizationState state = machine.update(make_state_inputs(now_sec));
+    const StateInputs inputs = make_state_inputs(now_sec);
+    const LocalizationState state = machine.update(inputs);
     if (state == LocalizationState::kLost) is_recovering_from_lost = true;
     if (machine.should_publish_odom()) is_recovering_from_lost = false;
+    if (state == LocalizationState::kInputStale || machine.is_scan_stale(inputs)) {
+      is_recovering_from_input_loss = true;
+    }
     return state;
   }
 
@@ -967,6 +984,11 @@ std::optional<LocalizerOutput> Localizer::on_wheel_odom(double stamp_sec,
   }
   const double elapsed_sec = self.last_wheel_sec > kNeverSec ? stamp_sec - self.last_wheel_sec : 0.0;
   const double sample_interval_sec = elapsed_sec;
+  // 車輪が wheel_timeout_s を超えて空いたあとの最初のサンプル。poll_state が呼ばれていなくても、スキャンの照合の前に
+  // 覚える。（last_wheel_sec を更新する前に見る。開始前は何もしない。）
+  if (self.is_started && self.machine.is_wheel_stale(self.make_state_inputs(stamp_sec))) {
+    self.is_recovering_from_input_loss = true;
+  }
   if (!self.is_started) {
     self.internal_odom = odom_to_base;
     self.raw_wheel_pose = odom_to_base;

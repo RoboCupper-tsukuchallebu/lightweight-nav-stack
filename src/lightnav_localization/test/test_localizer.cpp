@@ -126,6 +126,18 @@ struct Scenario {
   double wheel_gap_begin_sec = -1.0;
   double wheel_gap_end_sec = -1.0;
   bool reinitialize_after_gap = false;  // set_initial_pose with the truth when the input resumes
+  // Issue #146: スキャンだけが届かない区間（begin, end）。車輪と GPS は続く（wheel_gap は全部止まる）。
+  double scan_gap_begin_sec = -1.0;
+  double scan_gap_end_sec = -1.0;
+  // Issue #146: この時刻より後の地図照合は、真値の左へ match_shift_m だけずれた位置に収束する。
+  double match_shift_begin_sec = -1.0;
+  double match_shift_m = 0.0;
+  // この時刻以降の地図照合の統計（受け入れ幅の最大値・受理数・並進ゲートの棄却数・TRACKING になったか）を Report に取る。
+  double observe_matches_from_sec = -1.0;
+  double odom_only_max_s = StateMachineParameters{}.odom_only_max_s;
+  // この時刻以降は LiDAR オドメトリの照合を受け入れない。戻ったあと keyframe 間が車輪の因子だけになり、グラフの σ が
+  // 途切れていた間の走行分だけ大きくなる（受け入れ幅を広げる量がこの σ で決まる）。
+  double lidar_odometry_rejected_from_sec = std::numeric_limits<double>::infinity();
   double correction_slew_rps = CorrectorParameters{}.slew_rps;
   double slip_gate_yaw_rad = LidarOdometryParameters{}.slip_gate_yaw_rad;
   double wheel_yaw_slip_threshold_rad = PoseGraphParameters{}.wheel_yaw_slip_threshold_rad;
@@ -165,6 +177,15 @@ struct Report {
   bool saw_tracking_after_lost = false;  // without initialize() in between
   // Largest map-match gate scale from LOST until TRACKING comes back, the match that ends LOST included.
   double max_gate_scale_while_lost = 0.0;
+  // Issue #146: スキャンが途切れている間（scan_gap）の出力。
+  int outputs_in_scan_gap = 0;
+  int odom_only_outputs_in_scan_gap = 0;
+  int withheld_samples_in_scan_gap = 0;
+  // observe_matches_from_sec 以降の地図照合（入力が戻ってからの受け入れ幅と、受理・棄却の数）。
+  double max_gate_scale_while_observed = 0.0;
+  bool saw_tracking_while_observed = false;
+  std::size_t accepted_matches_while_observed = 0;
+  std::size_t translation_gate_rejections_while_observed = 0;
   bool is_tracking_at_end = false;
   double wheel_only_end_error_m = 0.0;
   bool published_after_reinitialize = false;
@@ -218,6 +239,7 @@ Report run(const Scenario& scenario) {
   parameters.graph.wheel_yaw_slip_threshold_rad = scenario.wheel_yaw_slip_threshold_rad;
   parameters.map_information.degeneracy_ratio = scenario.degeneracy_ratio;
   parameters.state.odom_only_max_distance_m = scenario.odom_only_max_distance_m;
+  parameters.state.odom_only_max_s = scenario.odom_only_max_s;
   parameters.state.lost_recovery_enabled = scenario.lost_recovery_enabled;
   parameters.map_submap_rebuild_distance_m = scenario.map_rebuild_distance_m;
   parameters.corrector.large_correction_threshold_m = scenario.large_correction_threshold_m;
@@ -245,7 +267,8 @@ Report run(const Scenario& scenario) {
   int match_counter = 0;
   double current_time_sec = 0.0;
   int gps_counter = 0;
-  if (scenario.false_convergence_every > 0 || (scenario.map_hole_end_sec > 0.0 && !scenario.has_real_map_hole)) {
+  if (scenario.false_convergence_every > 0 || scenario.match_shift_m != 0.0 ||
+      (scenario.map_hole_end_sec > 0.0 && !scenario.has_real_map_hole)) {
     localizer.set_map_match_hook([&](MatchResult& result) {
       // Map hole: the matcher finds nothing to match against.
       if (current_time_sec >= scenario.map_hole_begin_sec && current_time_sec <= scenario.map_hole_end_sec) {
@@ -257,6 +280,10 @@ Report run(const Scenario& scenario) {
         const Eigen::Vector3d left = course.truth_at(current_time_sec).rotation().col(1);
         result.target_to_source.translation() += scenario.after_hole_lateral_shift_m * left;
       }
+      if (scenario.match_shift_m != 0.0 && current_time_sec > scenario.match_shift_begin_sec) {
+        const Eigen::Vector3d left = course.truth_at(current_time_sec).rotation().col(1);
+        result.target_to_source.translation() += scenario.match_shift_m * left;
+      }
       if (scenario.false_convergence_every == 0) return;
       if (++match_counter % scenario.false_convergence_every != 0) return;
       // Walk the result along the corridor and claim a clean match (inlier ratio 0.9).
@@ -265,6 +292,11 @@ Report run(const Scenario& scenario) {
       result.target_to_source.translation() += scenario.false_shift_m * heading;
       result.inlier_ratio = 0.9;
       result.converged = true;
+    });
+  }
+  if (std::isfinite(scenario.lidar_odometry_rejected_from_sec)) {
+    localizer.set_lidar_match_hook_for_test([&](MatchResult& result) {
+      if (current_time_sec >= scenario.lidar_odometry_rejected_from_sec) result.is_accepted = false;
     });
   }
   Eigen::Isometry3d initial_pose = truth_at(0.0);
@@ -284,6 +316,7 @@ Report run(const Scenario& scenario) {
     report.pitch_step_recovery_sec = std::numeric_limits<double>::infinity();
   }
   bool has_reinitialized = false;
+  std::optional<MapMatchStatistics> matches_at_observation_start;
   double previous_accepted_gps_stamp_sec = -1.0;
   const int step_count = static_cast<int>(course.total_sec() / kDt);
   for (int step = 0; step <= step_count; ++step) {
@@ -317,8 +350,10 @@ Report run(const Scenario& scenario) {
       wheel_only = wheel_only * drifted;
     }
     if (time_sec > scenario.wheel_gap_begin_sec && time_sec < scenario.wheel_gap_end_sec) continue;
+    const bool is_scan_gap = time_sec > scenario.scan_gap_begin_sec && time_sec < scenario.scan_gap_end_sec;
     // Scans are fed BEFORE the wheel sample of the same stamp so that the queue has to wait.
-    if (step > 0 && step % static_cast<int>(scenario.scan_period_sec / kDt) == 0 && time_sec >= kScanDuration) {
+    if (!is_scan_gap && step > 0 && step % static_cast<int>(scenario.scan_period_sec / kDt) == 0 &&
+        time_sec >= kScanDuration) {
       localizer.on_scan(time_sec, world.synthesize_scan(truth_at, time_sec - kScanDuration, kScanDuration, true, 360, 8));
     }
     const bool is_gps_time = step % static_cast<int>(1.0 / kDt) == 13;  // not aligned with scans
@@ -352,6 +387,21 @@ Report run(const Scenario& scenario) {
     }
     const auto output = scenario.gives_gyro_increments ? localizer.on_wheel_odom(time_sec, odom, gyro_increment)
                                                        : localizer.on_wheel_odom(time_sec, odom);
+    if (is_scan_gap) {
+      if (!output) ++report.withheld_samples_in_scan_gap;
+      if (output) ++report.outputs_in_scan_gap;
+      if (output && output->state == LocalizationState::kOdomOnly) ++report.odom_only_outputs_in_scan_gap;
+    }
+    const bool is_observing_matches = scenario.observe_matches_from_sec >= 0.0 && time_sec >= scenario.observe_matches_from_sec;
+    if (is_observing_matches) {
+      const MapMatchStatistics statistics = localizer.map_match_statistics();
+      if (!matches_at_observation_start) matches_at_observation_start = statistics;
+      report.max_gate_scale_while_observed = std::max(report.max_gate_scale_while_observed, statistics.last_gate_scale);
+      report.accepted_matches_while_observed = statistics.accepted_total - matches_at_observation_start->accepted_total;
+      report.translation_gate_rejections_while_observed =
+          statistics.rejected_translation_gate_total - matches_at_observation_start->rejected_translation_gate_total;
+      if (output && output->state == LocalizationState::kTracking) report.saw_tracking_while_observed = true;
+    }
     const double accepted_gps_stamp_sec = localizer.last_accepted_gps_stamp_sec();
     if (accepted_gps_stamp_sec >= 0.0 && accepted_gps_stamp_sec != previous_accepted_gps_stamp_sec) {
       ++report.gps_accepted_by_interval[accepted_gps_stamp_sec < 10.0 ? 0 : (accepted_gps_stamp_sec < 20.0 ? 1 : 2)];
@@ -689,6 +739,112 @@ TEST(Localizer, ReturnsToTrackingAfterWheelGapAndInitialPose) {
   EXPECT_TRUE(report.is_tracking_at_end);
   EXPECT_LT(report.final_position_error_m, 0.5);
   EXPECT_TRUE(report.last_error.empty()) << report.last_error;
+}
+
+// Issue #146: 入力が途切れたあと、戻った直後の地図照合は受け入れ幅を広げない。
+// 幅を広げる量はグラフの σ で決まる。σ は新しい keyframe が足されるまで増えないので、途切れている間に走った分の
+// 車輪の不確かさ（wheel_sigma_translation_per_m）を大きめにして、戻ったあとの 3σ が元の幅 1.0 m を超える状況にする。
+// 照合は戻った後ずっと真値の左 1.5 m に収束する（元の幅の外、広げた幅の内）。
+Scenario input_loss_scenario() {
+  Scenario scenario;
+  scenario.is_gps_enabled = false;
+  scenario.wheel_scale = 1.0;
+  scenario.wheel_sigma_translation_per_m = 0.05;
+  scenario.match_shift_begin_sec = 20.0;  // 途切れている間（8〜30 s）は照合が走らないので、戻った最初の照合からずれる
+  scenario.match_shift_m = 1.5;
+  scenario.lidar_odometry_rejected_from_sec = 8.0;
+  scenario.stop_sec = 45.0;
+  return scenario;
+}
+
+Scenario scan_loss_scenario() {
+  Scenario scenario = input_loss_scenario();
+  scenario.scan_gap_begin_sec = 8.0;
+  scenario.scan_gap_end_sec = 30.0;
+  scenario.observe_matches_from_sec = 30.0;
+  return scenario;
+}
+
+TEST(Localizer, KeepsPublishingAsOdomOnlyWhileOnlyTheScansAreMissing) {
+  Scenario scenario = scan_loss_scenario();
+  scenario.match_shift_m = 0.0;
+  const Report report = run(scenario);
+  EXPECT_GT(report.odom_only_outputs_in_scan_gap, 0);
+  EXPECT_EQ(report.withheld_samples_in_scan_gap, 0);
+  EXPECT_GT(report.outputs_in_scan_gap, 1000);  // 22 s の 50 Hz
+  EXPECT_LT(report.max_position_error_m, 0.5);  // odom は精度が良いので、そのまま出し続けられる
+}
+
+TEST(Localizer, DoesNotWidenTheGateRightAfterTheScansComeBack) {
+  const Report report = run(scan_loss_scenario());
+  std::printf("scan gap: max gate scale after %.3f, accepted %zu, translation gate rejections %zu, tracking %d\n",
+              report.max_gate_scale_while_observed, report.accepted_matches_while_observed,
+              report.translation_gate_rejections_while_observed, report.saw_tracking_while_observed);
+  EXPECT_DOUBLE_EQ(report.max_gate_scale_while_observed, 1.0);
+  EXPECT_EQ(report.accepted_matches_while_observed, 0u);
+  EXPECT_GT(report.translation_gate_rejections_while_observed, 0u);
+  EXPECT_FALSE(report.saw_tracking_while_observed);
+  EXPECT_LT(report.final_position_error_m, 0.5);  // 1.5 m の補正で位置を動かさない
+}
+
+TEST(Localizer, DoesNotWidenTheGateRightAfterTheWheelOdometryComesBack) {
+  Scenario scenario = input_loss_scenario();
+  scenario.wheel_gap_begin_sec = 8.0;
+  scenario.wheel_gap_end_sec = 30.0;  // 車輪・スキャン・GPS が全部止まる
+  scenario.observe_matches_from_sec = 30.0;
+  const Report report = run(scenario);
+  std::printf("wheel gap: max gate scale after %.3f, accepted %zu, translation gate rejections %zu, tracking %d\n",
+              report.max_gate_scale_while_observed, report.accepted_matches_while_observed,
+              report.translation_gate_rejections_while_observed, report.saw_tracking_while_observed);
+  EXPECT_DOUBLE_EQ(report.max_gate_scale_while_observed, 1.0);
+  EXPECT_EQ(report.accepted_matches_while_observed, 0u);
+  EXPECT_FALSE(report.saw_tracking_while_observed);
+}
+
+// 対照: 入力は途切れず、照合だけが長く失敗していた ODOM_ONLY は、今までどおり幅を広げる（#146 の守りは入力が
+// 途切れたときだけ）。幅は 3σ で、σ が 0.33 m を超えるには照合の無い走行が 60 s 以上要る（スペックのコースの直線）。
+TEST(Localizer, StillWidensTheGateAfterALongOdomOnlyWithoutAnInputLoss) {
+  Scenario scenario;
+  scenario.is_gps_enabled = false;
+  scenario.use_spec_course = true;
+  scenario.odom_only_max_distance_m = 200.0;
+  scenario.odom_only_max_s = 200.0;
+  scenario.map_hole_begin_sec = 8.0;
+  scenario.map_hole_end_sec = 85.0;
+  scenario.observe_matches_from_sec = 85.0;
+  scenario.stop_sec = 100.0;
+  const Report report = run(scenario);
+  std::printf("map hole: max gate scale after %.3f, accepted %zu, tracking %d\n",
+              report.max_gate_scale_while_observed, report.accepted_matches_while_observed,
+              report.saw_tracking_while_observed);
+  EXPECT_GT(report.max_gate_scale_while_observed, 1.5);
+  EXPECT_GT(report.accepted_matches_while_observed, 0u);
+}
+
+// スキャンが戻って 1 回照合が受理されれば守りは終わる。元の幅の中の補正は戻った直後でも受け入れる。
+TEST(Localizer, AcceptsACorrectionWithinTheBaseGateRightAfterTheScansComeBack) {
+  Scenario scenario = scan_loss_scenario();
+  scenario.match_shift_m = 0.5;
+  const Report report = run(scenario);
+  EXPECT_GT(report.accepted_matches_while_observed, 0u);
+  EXPECT_TRUE(report.saw_tracking_while_observed);
+}
+
+// スキャンが 1 つも来なくても車輪が来ている間は ODOM_ONLY で出力を続け、車輪が wheel_timeout_s 止まると INPUT_STALE。
+TEST(Localizer, ScanTimeoutAloneIsOdomOnlyAndWheelTimeoutIsInputStale) {
+  Localizer localizer(LocalizerParameters{}, PointList{}, std::nullopt);
+  localizer.initialize(Eigen::Isometry3d::Identity());
+  constexpr double kFirstWheelSec = 1.0;
+  constexpr int kWheelSampleCount = 100;  // 2 s: scan_timeout_s の 0.5 s をとうに超える
+  std::optional<LocalizerOutput> output;
+  for (int step = 0; step <= kWheelSampleCount; ++step) {
+    output = localizer.on_wheel_odom(kFirstWheelSec + step * kDt, Eigen::Isometry3d::Identity());
+  }
+  const double last_wheel_sec = kFirstWheelSec + kWheelSampleCount * kDt;
+  ASSERT_TRUE(output.has_value());
+  EXPECT_EQ(output->state, LocalizationState::kOdomOnly);
+  EXPECT_EQ(localizer.poll_state(last_wheel_sec + 0.1), LocalizationState::kOdomOnly);
+  EXPECT_EQ(localizer.poll_state(last_wheel_sec + 0.3), LocalizationState::kInputStale);
 }
 
 // Review high 4: initialize() is the way out of LOST.
