@@ -409,6 +409,8 @@ void LocalizationNode::declare_parameters() {
   declare_parameter<double>("lost_position_std_m", 2.0);
   declare_parameter<double>("odom_only_max_distance_m", 50.0);
   declare_parameter<double>("odom_only_max_s", 60.0);
+  declare_parameter<bool>("lost_recovery_enabled", true);
+  declare_parameter<bool>("set_initial_pose_keeps_position", true);
   declare_parameter<double>("drift_rate", 0.02);
 }
 
@@ -649,6 +651,8 @@ bool LocalizationNode::read_parameters(std::string& error) {
   localizer_parameters_.state.odom_only_max_distance_m =
       get_parameter("odom_only_max_distance_m").as_double();
   localizer_parameters_.state.odom_only_max_s = get_parameter("odom_only_max_s").as_double();
+  localizer_parameters_.state.lost_recovery_enabled = get_parameter("lost_recovery_enabled").as_bool();
+  set_initial_pose_keeps_position_ = get_parameter("set_initial_pose_keeps_position").as_bool();
 
   localizer_parameters_.gps.std_fix_m = gps_std_by_status[0];
   localizer_parameters_.gps.std_sbas_m = gps_std_by_status[1];
@@ -815,6 +819,7 @@ void LocalizationNode::reset_runtime_state() {
   initial_position_.reset();
   initial_yaw_.reset();
   initial_position_from_gps_ = false;
+  initial_position_from_service_ = false;
   alignment_scans_.clear();
   alignment_target_.reset();
   alignment_target_center_ = Eigen::Vector3d::Zero();
@@ -1397,8 +1402,11 @@ void LocalizationNode::maybe_align_initial_yaw() {
     return;
   }
   // The fine match returns the base pose, so use its translation too (a GPS reference is the
-  // antenna position and its 3D error is larger than the map-match gate).
-  initial_position_ = result.map_to_base.translation();
+  // antenna position and its 3D error is larger than the map-match gate). A position placed with
+  // ~/set_initial_pose stays where it was placed (Issue #138): only the yaw is taken from the search, and
+  // the Localizer's gated map match refines the pose locally from there.
+  const bool keeps_placed_position = initial_position_from_service_ && set_initial_pose_keeps_position_;
+  if (!keeps_placed_position) initial_position_ = result.map_to_base.translation();
   initial_position_from_gps_ = false;
   initial_yaw_ = result.yaw_rad;
   alignment_target_.reset();
@@ -1559,6 +1567,7 @@ void LocalizationNode::handle_nav_sat_fix(
     if (!initial_position_ && accepts_reported_std_for_start(fix) && is_usable_initial_fix(fix)) {
       initial_position_ = gps_converter_->to_enu(fix);
       initial_position_from_gps_ = true;
+      initial_position_from_service_ = false;
       alignment_target_.reset();
       node_error_.clear();
       maybe_align_initial_yaw();
@@ -1639,6 +1648,8 @@ bool LocalizationNode::try_start_initialization() {
   }
   localizer_->initialize(map_to_base);
   is_localizer_initialized_ = true;
+  // A new initial pose is not a recovery from LOST.
+  is_lost_since_initialization_ = false;
   has_localizer_wheel_ = false;
   alignment_scans_.clear();
   alignment_target_.reset();
@@ -1734,6 +1745,7 @@ void LocalizationNode::handle_set_initial_pose(
 
   initial_position_ = requested.translation();
   initial_position_from_gps_ = false;
+  initial_position_from_service_ = true;
   alignment_target_.reset();
   if (has_yaw) {
     initial_yaw_ = yaw_of(requested);
@@ -1788,6 +1800,7 @@ bool LocalizationNode::reload_map_from_disk(std::string& message) {
   initial_position_.reset();
   initial_yaw_.reset();
   initial_position_from_gps_ = false;
+  initial_position_from_service_ = false;
   alignment_scans_.clear();
   last_output_.reset();
   last_output_map_to_base_.reset();
@@ -2186,6 +2199,7 @@ DiagnosticStatus LocalizationNode::build_state_status(const rclcpp::Time& now, b
   add_diagnostic_value(state_status, "odom_only_distance_m",
                        std::to_string(has_localizer ? localizer_->odom_only_distance_m() : 0.0));
   add_diagnostic_value(state_status, "odom_only_duration_s", std::to_string(odom_duration));
+  add_diagnostic_value(state_status, "lost_recoveries_total", std::to_string(lost_recoveries_total_));
   add_diagnostic_value(state_status, "is_large_correction",
                        last_output_ && last_output_->is_large_correction ? "true" : "false");
   add_diagnostic_value(state_status, "pending_correction_m",
@@ -2404,6 +2418,28 @@ std::string LocalizationNode::composed_last_error() const {
   return error_message;
 }
 
+void LocalizationNode::log_lost_transition(LocalizationState previous, LocalizationState current) {
+  if (previous == current) return;
+  if (current == LocalizationState::kLost) {
+    is_lost_since_initialization_ = true;
+    RCLCPP_WARN(get_logger(), "localization LOST (was %s); odom is withheld until %s",
+                localization_state_name(previous).c_str(),
+                localizer_parameters_.state.lost_recovery_enabled ? "a map match or GPS fix is accepted"
+                                                                  : "a new initial pose");
+    return;
+  }
+  // INPUT_STALE may come in between; the recovery is when odom is published again.
+  const bool publishes_odom = current == LocalizationState::kTracking || current == LocalizationState::kGpsOnly ||
+                              current == LocalizationState::kOdomOnly;
+  if (!is_lost_since_initialization_ || !publishes_odom) return;
+  is_lost_since_initialization_ = false;
+  ++lost_recoveries_total_;
+  const double odom_only_distance_m = localizer_ ? localizer_->odom_only_distance_m() : 0.0;
+  RCLCPP_INFO(get_logger(),
+              "left LOST for %s without a new initial pose (recovery %zu, %.1f m since the last absolute observation)",
+              localization_state_name(current).c_str(), lost_recoveries_total_, odom_only_distance_m);
+}
+
 void LocalizationNode::publish_status() {
   using Status = lightnav_msgs::msg::LocalizationStatus;
   if (!status_publisher_ || !status_publisher_->is_activated()) return;
@@ -2423,6 +2459,7 @@ void LocalizationNode::publish_status() {
   if (localizer_ && is_localizer_initialized_) {
     const LocalizationState state = localizer_->poll_state(now.seconds());
     status.state = state_to_message(state);
+    log_lost_transition(last_status_state_, state);
     last_status_state_ = state;
     if (is_mapping() && state == LocalizationState::kLost && !mapping_interrupted_) {
       mapping_interrupted_ = true;

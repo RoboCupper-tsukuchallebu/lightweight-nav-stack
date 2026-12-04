@@ -102,6 +102,7 @@ struct Scenario {
   double gps_off_begin_sec = -1.0;
   double gps_off_end_sec = -1.0;
   double odom_only_max_distance_m = 50.0;
+  bool lost_recovery_enabled = StateMachineParameters{}.lost_recovery_enabled;
   bool use_spec_course = false;
   bool has_real_map_hole = false;  // remove map points inside the hole instead of faking a failed match
   double wheel_scale = 1.05;
@@ -118,6 +119,8 @@ struct Scenario {
   bool reinitialize_after_lost = false;
   int false_convergence_every = 0;
   double false_shift_m = 0.0;
+  // Every map match after the map hole lands this far to the left of truth (a match at the wrong place).
+  double after_hole_lateral_shift_m = 0.0;
   // No wheel, scan or GPS input in (begin, end): the odometry keeps integrating, as it does while
   // a bag has a hole in it (Issue #45).
   double wheel_gap_begin_sec = -1.0;
@@ -159,6 +162,9 @@ struct Report {
   bool saw_conflict = false;
   bool saw_lost = false;
   bool published_after_lost = false;
+  bool saw_tracking_after_lost = false;  // without initialize() in between
+  // Largest map-match gate scale from LOST until TRACKING comes back, the match that ends LOST included.
+  double max_gate_scale_while_lost = 0.0;
   bool is_tracking_at_end = false;
   double wheel_only_end_error_m = 0.0;
   bool published_after_reinitialize = false;
@@ -212,6 +218,7 @@ Report run(const Scenario& scenario) {
   parameters.graph.wheel_yaw_slip_threshold_rad = scenario.wheel_yaw_slip_threshold_rad;
   parameters.map_information.degeneracy_ratio = scenario.degeneracy_ratio;
   parameters.state.odom_only_max_distance_m = scenario.odom_only_max_distance_m;
+  parameters.state.lost_recovery_enabled = scenario.lost_recovery_enabled;
   parameters.map_submap_rebuild_distance_m = scenario.map_rebuild_distance_m;
   parameters.corrector.large_correction_threshold_m = scenario.large_correction_threshold_m;
   parameters.corrector.slew_rps = scenario.correction_slew_rps;
@@ -245,6 +252,10 @@ Report run(const Scenario& scenario) {
         result.converged = false;
         result.inlier_ratio = 0.0;
         return;
+      }
+      if (scenario.after_hole_lateral_shift_m != 0.0 && current_time_sec > scenario.map_hole_end_sec) {
+        const Eigen::Vector3d left = course.truth_at(current_time_sec).rotation().col(1);
+        result.target_to_source.translation() += scenario.after_hole_lateral_shift_m * left;
       }
       if (scenario.false_convergence_every == 0) return;
       if (++match_counter % scenario.false_convergence_every != 0) return;
@@ -352,6 +363,10 @@ Report run(const Scenario& scenario) {
     report.rebuild_ms_max = std::max(report.rebuild_ms_max, localizer.last_submap_rebuild_time_ms());
     const bool is_hole = time_sec >= scenario.map_hole_begin_sec && time_sec <= scenario.map_hole_end_sec;
     if (report.saw_lost && output && !has_reinitialized) report.published_after_lost = true;
+    if (report.saw_lost && !has_reinitialized && !report.saw_tracking_after_lost) {
+      report.max_gate_scale_while_lost =
+          std::max(report.max_gate_scale_while_lost, localizer.map_match_statistics().last_gate_scale);
+    }
     if (!output) {
       if (output.has_value() == false && time_sec > 3.0 && report.saw_odom_only) report.saw_lost = true;
       continue;
@@ -409,6 +424,9 @@ Report run(const Scenario& scenario) {
     report.saw_conflict |= output->is_gps_conflict;
     if (time_sec > scenario.map_hole_end_sec && output->state == LocalizationState::kTracking) report.saw_tracking_after_hole = true;
     report.is_tracking_at_end = output->state == LocalizationState::kTracking;
+    if (report.saw_lost && !has_reinitialized && output->state == LocalizationState::kTracking) {
+      report.saw_tracking_after_lost = true;
+    }
   }
   report.gps_time_gap_rejection_count = localizer.gps_time_gap_rejection_count();
   const int gps_accepted_count = report.gps_accepted_by_interval[0] +
@@ -526,6 +544,82 @@ TEST(Localizer, OdomOnlyBecomesLostAndStopsPublishing) {
   scenario.odom_only_max_distance_m = 8.0;
   const Report report = run(scenario);
   EXPECT_TRUE(report.saw_odom_only);
+  EXPECT_TRUE(report.saw_lost);
+  EXPECT_FALSE(report.published_after_lost);
+}
+
+// Issue #138: the map match keeps running while LOST, around the estimate the wheel odometry carried on.
+// The matcher finds nothing from 3 s to 20 s (about 10 m), which is beyond the 4 m ODOM_ONLY limit.
+Scenario lost_in_a_map_hole_scenario() {
+  Scenario scenario;
+  scenario.is_gps_enabled = false;
+  scenario.odom_only_max_distance_m = 4.0;
+  scenario.map_hole_begin_sec = 3.0;
+  scenario.map_hole_end_sec = 20.0;
+  scenario.stop_sec = 30.0;
+  return scenario;
+}
+
+TEST(Localizer, LeavesLostWhenTheMapMatchesAgain) {
+  const Report report = run(lost_in_a_map_hole_scenario());
+  EXPECT_TRUE(report.saw_lost);
+  EXPECT_TRUE(report.published_after_lost);
+  EXPECT_TRUE(report.saw_tracking_after_lost);
+  EXPECT_TRUE(report.is_tracking_at_end);
+  EXPECT_LT(report.final_position_error_m, 0.3);
+}
+
+TEST(Localizer, StaysLostWhileTheMapMatchKeepsFailing) {
+  Scenario scenario = lost_in_a_map_hole_scenario();
+  scenario.map_hole_end_sec = 1e9;
+  const Report report = run(scenario);
+  EXPECT_TRUE(report.saw_lost);
+  EXPECT_FALSE(report.published_after_lost);
+}
+
+// Issue #138 review: the gate does not widen with sigma while LOST, so a match far from the carried-on
+// estimate cannot bring TRACKING back at the wrong place; a match within the base gate (1.0 m) still can.
+TEST(Localizer, LeavesLostOnlyForAMatchWithinTheBaseGate) {
+  for (const double shift_m : {4.0, 1.5, 0.5}) {
+    Scenario scenario = lost_in_a_map_hole_scenario();
+    scenario.after_hole_lateral_shift_m = shift_m;
+    const Report report = run(scenario);
+    std::printf("LOST: shift %.1f m -> tracking after lost %d, final err %.3f m\n", shift_m,
+                report.saw_tracking_after_lost, report.final_position_error_m);
+    EXPECT_TRUE(report.saw_lost);
+    if (shift_m > 1.0) {
+      EXPECT_FALSE(report.saw_tracking_after_lost);
+      EXPECT_FALSE(report.published_after_lost);
+    } else {
+      EXPECT_TRUE(report.saw_tracking_after_lost);
+      EXPECT_LT(report.final_position_error_m, shift_m + 0.3);
+    }
+  }
+}
+
+// Issue #138 review: in a 20 s hole sigma stays near 0.2 m, so 3 sigma never exceeded 1 even before the fix.
+// After 60 s of wheel odometry it does (1.18 at 60 s, 1.74 at 70 s without the fix), so this is the case where
+// the gate would widen; it must stay at its base for every match from LOST until TRACKING comes back.
+TEST(Localizer, KeepsTheBaseGateWhileLostAfterALongMapHole) {
+  for (const double shift_m : {4.0, 1.5}) {
+    Scenario scenario = lost_in_a_map_hole_scenario();
+    scenario.map_hole_end_sec = 60.0;
+    scenario.stop_sec = 70.0;
+    scenario.after_hole_lateral_shift_m = shift_m;
+    const Report report = run(scenario);
+    std::printf("LOST 60 s: shift %.1f m -> max gate scale %.3f, tracking after lost %d\n", shift_m,
+                report.max_gate_scale_while_lost, report.saw_tracking_after_lost);
+    EXPECT_TRUE(report.saw_lost);
+    EXPECT_DOUBLE_EQ(report.max_gate_scale_while_lost, 1.0);
+    EXPECT_FALSE(report.saw_tracking_after_lost);
+    EXPECT_FALSE(report.published_after_lost);
+  }
+}
+
+TEST(Localizer, StaysLostAfterTheMapMatchesAgainWhenRecoveryIsDisabled) {
+  Scenario scenario = lost_in_a_map_hole_scenario();
+  scenario.lost_recovery_enabled = false;
+  const Report report = run(scenario);
   EXPECT_TRUE(report.saw_lost);
   EXPECT_FALSE(report.published_after_lost);
 }

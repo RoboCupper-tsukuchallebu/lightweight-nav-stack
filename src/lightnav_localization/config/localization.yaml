@@ -44,6 +44,7 @@ localization_node:
     init_coarse_corr_m: 2.0
     init_fine_corr_m: 0.5
     init_inlier_ratio_min: 0.6
+    set_initial_pose_keeps_position: true
 
     # Mapping mode (Issue #2 sections 8-9).
     # The active map directory: localization reads its map there, and only ~/save_map_with_options with
@@ -66,6 +67,7 @@ localization_node:
     lost_position_std_m: 2.0
     odom_only_max_distance_m: 50.0
     odom_only_max_s: 60.0
+    lost_recovery_enabled: true
     drift_rate: 0.02
 
     # LiDAR odometry.

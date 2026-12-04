@@ -12,10 +12,16 @@ StateInputs fresh_inputs(double now_sec) {
   inputs.last_scan_sec = now_sec;
   return inputs;
 }
+
+StateMachineParameters latching_parameters() {
+  StateMachineParameters parameters;
+  parameters.lost_recovery_enabled = false;
+  return parameters;
+}
 }  // namespace
 
-TEST(StateMachine, FallsFromTrackingToLostAndStaysLost) {
-  StateMachine machine(StateMachineParameters{});
+TEST(StateMachine, FallsFromTrackingToLostAndStaysLostWhenRecoveryIsDisabled) {
+  StateMachine machine(latching_parameters());
   EXPECT_EQ(machine.update(fresh_inputs(0.0)), LocalizationState::kInitializing);
   machine.start_tracking();
 
@@ -83,5 +89,82 @@ TEST(StateMachine, LocalizerMayTrackUncertainMapUntilTheMatchExpires) {
   inputs.position_std_m = 3.0;
   EXPECT_EQ(machine.update(inputs), LocalizationState::kTracking);
   inputs.now_sec = inputs.last_wheel_sec = inputs.last_scan_sec = 11.0;
+  EXPECT_EQ(machine.update(inputs), LocalizationState::kLost);
+}
+
+// Issue #138: LOST is no longer latched by default.
+namespace {
+StateInputs lost_by_odom_only_distance(double now_sec) {
+  StateInputs inputs = fresh_inputs(now_sec);
+  inputs.last_map_match_sec = now_sec - 20.0;
+  inputs.odom_only_distance_m = 50.1;
+  return inputs;
+}
+}  // namespace
+
+TEST(StateMachine, RecoveryIsEnabledByDefault) {
+  EXPECT_TRUE(StateMachineParameters{}.lost_recovery_enabled);
+}
+
+TEST(StateMachine, LeavesLostForTrackingWhenTheMapMatchesAgain) {
+  StateMachine machine(StateMachineParameters{});
+  machine.start_tracking();
+  StateInputs inputs = lost_by_odom_only_distance(30.0);
+  ASSERT_EQ(machine.update(inputs), LocalizationState::kLost);
+  ASSERT_FALSE(machine.should_publish_odom());
+
+  inputs = lost_by_odom_only_distance(31.0);
+  inputs.last_map_match_sec = 31.0;  // a match accepted after the robot was lost
+  EXPECT_EQ(machine.update(inputs), LocalizationState::kTracking);
+  EXPECT_TRUE(machine.should_publish_odom());
+}
+
+TEST(StateMachine, StaysLostWhileNoMapMatchOrGpsIsAccepted) {
+  StateMachine machine(StateMachineParameters{});
+  machine.start_tracking();
+  ASSERT_EQ(machine.update(lost_by_odom_only_distance(30.0)), LocalizationState::kLost);
+  for (const double now_sec : {31.0, 40.0, 100.0}) {
+    EXPECT_EQ(machine.update(lost_by_odom_only_distance(now_sec)), LocalizationState::kLost);
+    EXPECT_FALSE(machine.should_publish_odom());
+  }
+}
+
+TEST(StateMachine, LeavesLostForGpsOnlyOnceAGpsFixResetsTheDistance) {
+  StateMachine machine(StateMachineParameters{});
+  machine.start_tracking();
+  ASSERT_EQ(machine.update(lost_by_odom_only_distance(30.0)), LocalizationState::kLost);
+
+  StateInputs inputs = lost_by_odom_only_distance(31.0);
+  inputs.last_gps_sec = 31.0;
+  inputs.position_std_m = 2.5;  // the GPS factor has not brought the uncertainty down yet
+  EXPECT_EQ(machine.update(inputs), LocalizationState::kLost);
+
+  inputs.position_std_m = 0.5;
+  inputs.odom_only_distance_m = 0.0;  // an accepted fix is an absolute observation
+  EXPECT_EQ(machine.update(inputs), LocalizationState::kGpsOnly);
+  EXPECT_TRUE(machine.should_publish_odom());
+}
+
+TEST(StateMachine, LeavesLostAfterALargePositionStdWhenTheMapMatches) {
+  StateMachine machine(StateMachineParameters{});
+  machine.start_tracking();
+  StateInputs inputs = fresh_inputs(5.0);
+  inputs.allow_uncertain_map_tracking = true;
+  inputs.position_std_m = 3.0;
+  ASSERT_EQ(machine.update(inputs), LocalizationState::kLost);
+  inputs = fresh_inputs(6.0);
+  inputs.allow_uncertain_map_tracking = true;
+  inputs.position_std_m = 3.0;
+  inputs.last_map_match_sec = 6.0;
+  EXPECT_EQ(machine.update(inputs), LocalizationState::kTracking);
+}
+
+TEST(StateMachine, StaysLostAfterAMapMatchWhenRecoveryIsDisabled) {
+  StateMachine machine(latching_parameters());
+  machine.start_tracking();
+  ASSERT_EQ(machine.update(lost_by_odom_only_distance(30.0)), LocalizationState::kLost);
+  StateInputs inputs = lost_by_odom_only_distance(31.0);
+  inputs.last_map_match_sec = 31.0;
+  inputs.odom_only_distance_m = 0.0;
   EXPECT_EQ(machine.update(inputs), LocalizationState::kLost);
 }

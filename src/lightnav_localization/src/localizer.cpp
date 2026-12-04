@@ -158,6 +158,7 @@ struct Localizer::Implementation {
   double distance_since_absolute_m = 0.0;
   Eigen::Isometry3d last_wheel_pose = Eigen::Isometry3d::Identity();
   double position_std_m = 0.0;
+  bool is_recovering_from_lost = false;  // LOST was entered and neither output state has followed yet
 
   Eigen::Isometry3d last_scan_odom_for_gate = Eigen::Isometry3d::Identity();
   double last_keyframe_sec = 0.0;  // all graph nodes are scan keyframes
@@ -388,9 +389,12 @@ struct Localizer::Implementation {
         match_weakest_axis = solver.eigenvectors().col(0);
       }
     }
-    // Without a map match or GPS the estimate is less certain, so the gate widens with it.
+    // Without a map match or GPS the estimate is less certain, so the gate widens with it. Not while LOST
+    // (Issue #138 review): sigma keeps growing there, and one accepted match is enough to leave LOST, so a
+    // widened gate would bring TRACKING back at a place as far off as the gate. The base gate bounds that.
     const bool is_tracking = stamp - last_map_sec <= parameters.state.tracking_window_s;
-    const double gate_scale = is_tracking ? 1.0 : std::max(1.0, 3.0 * position_std_m);
+    const bool is_widening_allowed = !is_tracking && !is_recovering_from_lost;
+    const double gate_scale = is_widening_allowed ? std::max(1.0, 3.0 * position_std_m) : 1.0;
     map_match_statistics.last_gate_scale = gate_scale;
     const Eigen::Isometry3d difference = invert_isometry(estimate) * result.target_to_source;
     const bool is_accepted = result.converged && result.inlier_ratio >= parameters.map_matcher.inlier_ratio_min &&
@@ -661,6 +665,14 @@ struct Localizer::Implementation {
     }
   }
 
+  // INPUT_STALE in the middle of LOST does not count as having left it, so the gate stays at its base.
+  LocalizationState update_state(double now_sec) {
+    const LocalizationState state = machine.update(make_state_inputs(now_sec));
+    if (state == LocalizationState::kLost) is_recovering_from_lost = true;
+    if (machine.should_publish_odom()) is_recovering_from_lost = false;
+    return state;
+  }
+
   StateInputs make_state_inputs(double now_sec) const {
     StateInputs inputs;
     inputs.allow_uncertain_map_tracking = true;
@@ -704,7 +716,7 @@ Localizer::Localizer(const LocalizerParameters& parameters, const PointList& map
 Localizer::~Localizer() = default;
 
 void Localizer::initialize(const Eigen::Isometry3d& map_to_base) {
-  // Full reset (also the way out of LOST): graph, queues, sub-map, state machine and slew.
+  // Full reset (a way out of LOST besides a map match or GPS fix, Issue #138): graph, queues, sub-map, state machine and slew.
   auto fresh = std::make_unique<Implementation>(implementation_->parameters, implementation_->map_points,
                                                 implementation_->gps_origin);
   fresh->map_match_hook = implementation_->map_match_hook;
@@ -772,7 +784,7 @@ LocalizationState Localizer::poll_state(double now_sec) {
     self.update_error();
   }
   if (!self.is_started) return LocalizationState::kInitializing;
-  return self.machine.update(self.make_state_inputs(now_sec));
+  return self.update_state(now_sec);
 }
 
 std::size_t Localizer::pending_scan_count() const { return implementation_->pending_scans.size(); }
@@ -992,7 +1004,7 @@ std::optional<LocalizerOutput> Localizer::on_wheel_odom(double stamp_sec,
 
   const Eigen::Isometry3d map_to_odom = self.corrector.step(elapsed_sec, odom);
   const StateInputs inputs = self.make_state_inputs(stamp_sec);
-  const LocalizationState state = self.machine.update(inputs);
+  const LocalizationState state = self.update_state(stamp_sec);
   if (!self.machine.should_publish_odom()) return std::nullopt;
 
   LocalizerOutput output;
