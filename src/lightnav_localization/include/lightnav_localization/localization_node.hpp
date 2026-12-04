@@ -133,7 +133,8 @@ class LocalizationNode : public rclcpp_lifecycle::LifecycleNode {
                                     const std::shared_ptr<EvaluatePose::Request> request);
   // Refusal reason for a new evaluation, empty when one may start.
   std::string pose_evaluation_refusal(const EvaluatePose::Request& request) const;
-  void send_pose_evaluation_response(const rmw_request_id_t& request_header, const EvaluatePose::Response& response);
+  // By value: rclcpp's send_response takes non-const references.
+  void send_pose_evaluation_response(rmw_request_id_t request_header, EvaluatePose::Response response);
   // Sends the answer of a finished evaluation (no-op while it runs or when none runs).
   void poll_pose_evaluation();
   // Waits for a running evaluation and answers it with success = false (deactivate / cleanup / shutdown).

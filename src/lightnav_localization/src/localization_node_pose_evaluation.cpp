@@ -101,8 +101,8 @@ void LocalizationNode::handle_evaluate_initial_pose(const std::shared_ptr<rmw_re
   pose_evaluation_map_generation_ = map_generation_;
 }
 
-void LocalizationNode::send_pose_evaluation_response(const rmw_request_id_t& request_header,
-                                                     const EvaluatePose::Response& response) {
+void LocalizationNode::send_pose_evaluation_response(rmw_request_id_t request_header,
+                                                     EvaluatePose::Response response) {
   if (!evaluate_initial_pose_service_) return;
   try {
     evaluate_initial_pose_service_->send_response(request_header, response);
