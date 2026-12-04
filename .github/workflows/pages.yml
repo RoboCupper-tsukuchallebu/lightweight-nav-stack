@@ -1,0 +1,44 @@
+name: pages
+
+# docs/ を GitHub Pages に出す（Jekyll）。develop への push（docs/ か このファイルが変わったとき）と、手で動かしたときだけ動く。
+# Pages の有効化（Settings の Build and deployment を GitHub Actions にする）はリポジトリの設定なので、このファイルでは行わない。
+# 有効になっていないと configure-pages の段で失敗する。
+on:
+  push:
+    branches: [develop]
+    paths:
+      - 'docs/**'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# 出し直しの途中で新しい push が来ても、動いている出し直しは止めず、順番に待たせる。
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
+      - uses: actions/jekyll-build-pages@v1
+        with:
+          source: ./docs
+          destination: ./_site
+      - uses: actions/upload-pages-artifact@v3
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
