@@ -371,7 +371,8 @@ class LocalizationNodeTest : public ::testing::Test {
     sensor_msgs::msg::NavSatFix message;
     message.header.stamp = stamp;
     message.header.frame_id = "gnss";
-    message.status.status = sensor_msgs::msg::NavSatStatus::STATUS_FIX;
+    // Issue #141: 初期位置を GNSS が決めるのは RTK の Fix・Float だけ（単独測位では決めない）。
+    message.status.status = sensor_msgs::msg::NavSatStatus::STATUS_GBAS_FIX;
     message.latitude =
         kOrigin.latitude_deg + north / kMetersPerDegreeLatitude;
     message.longitude = kOrigin.longitude_deg +

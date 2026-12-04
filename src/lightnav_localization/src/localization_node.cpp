@@ -422,6 +422,13 @@ void LocalizationNode::declare_parameters() {
   declare_parameter<double>("initial_pose_search_inlier_ratio_min", 0.0);
   declare_parameter<double>("initial_pose_search_move_margin", InitialPoseSearchParameters{}.move_fit_margin);
   declare_parameter<double>("initial_pose_search_time_limit_s", 8.0);
+  // Issue #141: GNSS の fix から初期位置を自動で決める（RTK の Fix・Float だけ。置いた姿勢のまわりの探索を使う）。
+  declare_parameter<bool>("gnss_auto_init_enabled", true);
+  declare_parameter<int>("gnss_auto_init_min_status", 1);
+  declare_parameter<double>("gnss_auto_init_retry_interval_s", 10.0);
+  // Issue #141 (a'): 探索で「置いた姿勢と同じ」とみなす、fix の位置からの半径。Fix はレバーアームにこの余裕を足し、Float は固定。
+  declare_parameter<double>("gnss_auto_init_fix_anchor_margin_m", 0.5);
+  declare_parameter<double>("gnss_auto_init_float_anchor_radius_m", 2.0);
   declare_parameter<double>("drift_rate", 0.02);
 }
 
@@ -689,6 +696,21 @@ bool LocalizationNode::read_parameters(std::string& error) {
         "degrees, 1 to 1000 refined poses with 1 to 1000 iterations, an inlier ratio and a move margin in [0, 1], a positive time limit)";
     return false;
   }
+  is_gnss_auto_init_enabled_ = get_parameter("gnss_auto_init_enabled").as_bool();
+  const int64_t gnss_auto_init_min_status = get_parameter("gnss_auto_init_min_status").as_int();
+  gnss_auto_init_retry_interval_sec_ = get_parameter("gnss_auto_init_retry_interval_s").as_double();
+  gnss_auto_init_fix_anchor_margin_m_ = get_parameter("gnss_auto_init_fix_anchor_margin_m").as_double();
+  gnss_auto_init_float_anchor_radius_m_ = get_parameter("gnss_auto_init_float_anchor_radius_m").as_double();
+  const auto is_positive_finite = [](double value) { return std::isfinite(value) && value > 0.0; };
+  if (gnss_auto_init_min_status < 1 || gnss_auto_init_min_status > 2 || !is_positive_finite(gnss_auto_init_retry_interval_sec_) ||
+      !is_positive_finite(gnss_auto_init_fix_anchor_margin_m_) || !is_positive_finite(gnss_auto_init_float_anchor_radius_m_)) {
+    error =
+        "invalid gnss_auto_init_* parameters (gnss_auto_init_min_status must be 1 (Float) or 2 (Fix): the single-point solution "
+        "never decides the initial pose; gnss_auto_init_retry_interval_s, gnss_auto_init_fix_anchor_margin_m and "
+        "gnss_auto_init_float_anchor_radius_m must be positive and finite)";
+    return false;
+  }
+  gnss_auto_init_min_status_ = static_cast<int>(gnss_auto_init_min_status);
   initial_pose_search_parameters_.refinement_count = static_cast<std::size_t>(refinement_count);
   initial_pose_search_parameters_.refinement_max_iterations = static_cast<int>(refinement_max_iterations);
 
@@ -864,6 +886,7 @@ void LocalizationNode::reset_runtime_state() {
   initial_position_from_service_ = false;
   cancel_initial_pose_search();
   initial_pose_search_note_.clear();
+  reset_gnss_auto_initialization();
   last_initial_pose_search_result_.reset();
   alignment_scans_.clear();
   alignment_target_.reset();
@@ -1453,11 +1476,9 @@ void LocalizationNode::maybe_align_initial_yaw() {
     alignment_target_center_ = *initial_position_;
   }
 
-  const Eigen::Vector3d lever_arm_in_base =
-      initial_position_from_gps_ ? gps_antenna_in_base_ : Eigen::Vector3d::Zero();
+  // localization モードの位置は、ビューアで置いた位置だけ（GNSS は探索が決める。Issue #141）。アンテナの腕は使わない。
   const InitialAlignmentResult result =
-      align_initial_yaw(*alignment_target_, downsampled, *initial_position_,
-                        alignment_parameters_, lever_arm_in_base);
+      align_initial_yaw(*alignment_target_, downsampled, *initial_position_, alignment_parameters_);
   if (!result.accepted) {
     node_error_ = "initial yaw alignment failed: " + result.error +
                   " (inlier ratio " + std::to_string(result.inlier_ratio) + ")";
@@ -1470,7 +1491,6 @@ void LocalizationNode::maybe_align_initial_yaw() {
   // the Localizer's gated map match refines the pose locally from there.
   const bool keeps_placed_position = initial_position_from_service_ && set_initial_pose_keeps_position_;
   if (!keeps_placed_position) initial_position_ = result.map_to_base.translation();
-  initial_position_from_gps_ = false;
   initial_yaw_ = result.yaw_rad;
   alignment_target_.reset();
   node_error_.clear();
@@ -1633,14 +1653,8 @@ void LocalizationNode::handle_nav_sat_fix(
   }
 
   if (!is_localizer_initialized_) {
-    if (!initial_position_ && accepts_reported_std_for_start(fix) && is_usable_initial_fix(fix)) {
-      initial_position_ = gps_converter_->to_enu(fix);
-      initial_position_from_gps_ = true;
-      initial_position_from_service_ = false;
-      alignment_target_.reset();
-      node_error_.clear();
-      maybe_align_initial_yaw();
-    }
+    // Issue #141: 初期位置は、RTK の fix が決めた探索の答え（別スレッド）か、ビューアで置いた姿勢から始まる。
+    maybe_start_gnss_auto_initialization(fix);
     try_start_initialization();
     return;
   }
@@ -1830,6 +1844,9 @@ void LocalizationNode::handle_set_initial_pose(
   // Issue #141: the placed pose is held while the search around it runs; a new pose replaces any earlier search.
   cancel_initial_pose_search();
   initial_pose_search_note_.clear();
+  // ビューアで置いた姿勢が先: GNSS の探索は取り消され（上の cancel）、その記録も消える。
+  reset_gnss_auto_initialization();
+  initial_pose_source_ = "service";
   if (is_initial_pose_search_enabled_) begin_initial_pose_search();
 
   const bool is_started = try_start_initialization();
@@ -1879,6 +1896,7 @@ bool LocalizationNode::reload_map_from_disk(std::string& message) {
   initial_position_from_service_ = false;
   cancel_initial_pose_search();
   initial_pose_search_note_.clear();
+  reset_gnss_auto_initialization();
   alignment_scans_.clear();
   last_output_.reset();
   last_output_map_to_base_.reset();
@@ -2269,6 +2287,7 @@ DiagnosticStatus LocalizationNode::build_state_status(const rclcpp::Time& now, b
   add_diagnostic_value(state_status, "state", state_name);
   add_diagnostic_value(state_status, "mode", is_mapping() ? "mapping" : "localization");
   add_initial_pose_search_status_values(state_status);
+  add_gnss_auto_init_status_values(state_status);
   double position_std = last_output_ ? last_output_->position_std_m : 0.0;
   if (has_localizer) {
     const auto deviations = localizer_->latest_position_and_yaw_std();
@@ -2497,6 +2516,7 @@ std::string LocalizationNode::composed_last_error() const {
   append(mapping_recording_stopped_note_);
   if (localizer_) append(localizer_->last_error());
   if (std::chrono::steady_clock::now() < initial_pose_search_note_until_) append(initial_pose_search_note_);
+  if (std::chrono::steady_clock::now() < gnss_auto_init_note_until_) append(gnss_auto_init_note_);
   return error_message;
 }
 

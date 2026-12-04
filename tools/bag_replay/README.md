@@ -144,7 +144,7 @@ pixi run -e eval bash -c '
 - どの回も `--record-gnss-topic /fix_all` を付ける（比べる相手の `develop` の版の回は除く）。
 - 各条件を **2 回**行い、2 回とも基準を満たすこと。入力が遅れた割合（`evaluate_replay.py` の `input_stale_fraction`）が 8 % を超えた回は数えずにやり直す。数えなかった回も、値と出力を残す。
 - mapping の回: `--mode mapping --start-offset 295 --save-map-service`（呼ばずに止める回は `--save-map-service` を付けない）。そのあと `evaluate_replay.py <out>`。
-- localization の回: 地図は mapping の 1 回目。`--mode localization --map-file <map.pcd> --map-yaml <map.yaml>` に、初期化は GNSS（付けない）、`--initial-pose 0,0,0`、`--initial-pose-from-trajectory <trajectory.csv>` のどれか。そのあと `evaluate_replay.py <out> --map-directory <地図の directory>`。
+- localization の回: 地図は mapping の 1 回目。`--mode localization --map-file <map.pcd> --map-yaml <map.yaml>` に、初期化は GNSS（付けない。RTK の Fix・Float があるときだけ自動で決まる。単独測位だけの bag では決まらないので、`--initial-pose` などを付ける。#141）、`--initial-pose 0,0,0`、`--initial-pose-from-trajectory <trajectory.csv>` のどれか。そのあと `evaluate_replay.py <out> --map-directory <地図の directory>`。
 - 表の条件（記号・設定・始める位置）は Issue #93 の §5.3 を見る。
 
 `scans_without_aligned_scan_upper_bound` は「記録側が受け取ったスキャン数 − ノードが処理したスキャン数」で、起動直後に使われないスキャンも含む

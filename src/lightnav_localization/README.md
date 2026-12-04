@@ -167,10 +167,12 @@ while reader.has_next():
 
 ## 初期位置合わせ（localization モード）
 
-1. 位置: `~/set_initial_pose` があればその位置。無ければ GPS fix（`init_gps_max_std_m`
-   以下の標準偏差）の ENU。
-2. 向き: service に yaw があればそれ。無ければ静止スキャンを `init_scan_count` 個ため、
-   `init_yaw_step_deg` 刻みの粗照合 → 精照合を行い、`init_inlier_ratio_min` 以上で採用する。
+1. 位置: `~/set_initial_pose` があればその位置（ビューアで置いた姿勢が先）。無ければ、GNSS が RTK の Fix・Float（`NavSatStatus` 2・1）の
+   fix を出したときに、その位置（アンテナ）のまわりの探索が決める（Issue #141。後述の「GNSS からの自動の初期化」）。単独測位（0）では決めず、
+   初期位置を待つ。
+2. 向き: service に yaw があればそれ。無ければ（位置だけ置いたとき）静止スキャンを `init_scan_count` 個ため、
+   `init_yaw_step_deg` 刻みの粗照合 → 精照合を行い、`init_inlier_ratio_min` 以上で採用する。GNSS が決めるときは、探索が位置と向きを一度に決める
+   （この yaw の粗照合は使わない）。
 3. 失敗・TF 待ち・GPS 待ちの間は `INITIALIZING` のまま `last_error` を出す。odom は出さない。
 4. `~/set_initial_pose` で置いた姿勢は、地図との探索でずらさない（Issue #138）。ただし `initial_pose_search_enabled: true`
    （既定）では、まず 5 の探索（Issue #141）をかける（正しく置いた姿勢は別の場所へ動かさず、外れて置いたときだけ動かす）。
@@ -179,9 +181,62 @@ while reader.has_next():
      （`map_gate_translation_m` / `map_gate_rotation_rad`）が局所で微調整する。照合が基準を満たさなければ、置いた姿勢のまま `ODOM_ONLY` で進む。
    - yaw 未指定: 向きが無いので 2 の探索で yaw を決める。`set_initial_pose_keeps_position: true`（既定）では
      **探索の yaw だけを使い、位置は置いた位置のまま**にする。false にすると、従来どおり探索の精照合で動いた位置も使う。
-   - GNSS からの自動の初期化は従来どおり、探索の位置と yaw を使う。
-5. 置いた姿勢のまわりの探索（Issue #141、`~/set_initial_pose` だけ。GNSS からの初期化には使わない）。後述の
-   「置いた初期位置のまわりの探索」。
+5. 置いた姿勢のまわりの探索（Issue #141、`~/set_initial_pose`）。後述の「置いた初期位置のまわりの探索」。
+6. GNSS からの自動の初期化（Issue #141）は 5 と同じ探索を使う。後述の「GNSS からの自動の初期化」。以前の、GNSS の位置から yaw の粗照合をする方式は、
+   localization モードでは使わない（失敗すると 2〜3 秒ごとにやり直して executor を止めていた）。
+
+## GNSS からの自動の初期化（Issue #141）
+
+`gnss_auto_init_enabled: true`（既定）のとき、初期位置を置かなくても、GNSS が RTK の Fix か Float を出していれば自動で決まる。
+
+1. **対象は RTK の Fix・Float だけ**: `NavSatFix.status` が 2（`GBAS_FIX`、Fix）か 1（`SBAS_FIX`、Float）で、`gnss_auto_init_min_status`（既定 1）以上のとき。
+   **単独測位（0）では決めない**（初期位置を待つ。下限は 1 か 2 しか設定できず、0 は configure で拒む）。X13 の `gps_topic` は `/gnss/merged`
+   で、`gnss_merge_relay.py` が `/rtk/fix_all`（status 1 以上だけ）と `/fix_all`（単独測位。`datagnss_ma10p` の `fix_all` は 4・5 の CLAS 以外は `STATUS_FIX`=0）を
+   まとめ、**status は元のまま**流す（`blend_seconds` > 0 の切り替えの間だけ 0 にする。compose は 0）ので、そのまま使える。
+2. fix の位置（アンテナ）を「置いた位置」、yaw 無しとして、置いた初期位置のまわりの探索（半径 `initial_pose_search_radius_m`・向きは全周）を別スレッドで走らせる。
+   使える fix（`init_gps_max_std_m` 以下、`init_gps_reported_std_max_m` の判定も従来どおり）と、新しいスキャン（deskew 済み、1 s 以内）が揃ってから始める
+   （スキャンを待つだけで試しの回数と上限を使わない）。アンテナと base の差（レバーアーム）は半径の中に収まるので、探索が base の姿勢を直接決める。
+   **fix の位置は「置いた姿勢」として扱う**（決定 (a')。PR #148 のレビュー H1）。RTK の fix は cm 級なので、数 m 動いた答えはほぼ誤りになる。
+   似た場所が並ぶ地図（fit が 1 付近で飽和し、差が 0.01 以下の揺れに収まる）で、fit の最大だけで選ぶと、fix から離れた別の場所へ動いて始めてしまう。
+   - **アンカー半径**（base の位置の fix からの距離）を status ごとに決める。**Fix: レバーアームの水平の長さ + `gnss_auto_init_fix_anchor_margin_m`（既定 0.5 m）**、
+     **Float: `gnss_auto_init_float_anchor_radius_m`（既定 2.0 m、固定）**。どちらも仮の値で、実データで見直す。
+   - 当たり（収束し、`inlier_ratio` が基準以上で、探索の半径の中）のうち、**アンカー半径の内側のものは「置いた姿勢と同じ」**。その中では fit が最大の姿勢を採る
+     （yaw は未知なので、半径は「どこか」を決め、「どちら向きか」は fit で決まる）。
+   - **アンカー半径の外側の当たりは、内側の最良の fit を `initial_pose_search_move_margin`（既定 0.10）を超えて上回ったときだけ**採る。
+     内側に当たりが無いときは、外側の最良の当たりを採る（余裕なし）。
+   - 精密化（GICP）は、半径の内側の姿勢と外側の姿勢を**別々に** `initial_pose_search_refinement_count`（既定 6）個ずつ取る（最大 12 個）。粗い fit が少し高い似た場所が枠を使い切って、
+     fix の近くを一つも詰めない、ということが起きない。GICP が増える分の時間は X13 の `/diagnostics` の `initial_pose_search_seconds` で確かめる（Mac で 0.3〜0.5 s）。
+3. **決まったら** その姿勢（スキャンの時刻から今までの車輪 odom の進みを掛けたもの）で始める。status の `last_error`・`/diagnostics`・ログに出る（下記）。
+4. **決まらなかったら**（当たり無し・上限 `initial_pose_search_time_limit_s`・地図の外）**何も置かず**（置いた姿勢のまま始めない。yaw の粗照合にも落とさない）、
+   `gnss_auto_init_retry_interval_s`（既定 10 s）を空けたあとの、次の RTK の fix で試す。時間の上限を超えたときは、「置いた位置で始める」のではなく、決まらなかった扱いで次を待つ
+   （置いた位置が無いため）。探索は worker スレッドで走るので node は止まらない。
+5. **ビューアで置いた姿勢（`~/set_initial_pose`）が先**: 置かれている間（探索中・始まるのを待っている間）は始めない。GNSS の探索が走っている間に置かれたら、その探索は取り消され、
+   答えは捨てられる。`~/reload_map` / `~/use_map` でやり直しになる。始まったあと（TRACKING 以降）に GNSS が初期化し直すことはない。
+6. `gnss_auto_init_enabled: false` のときは GNSS では決めず、ビューアで置くのを待つ。`initial_pose_search_enabled`（`~/set_initial_pose` の探索）とは別のスイッチで、
+   どちらも同じ `initial_pose_search_*` の値（半径・刻み・基準・上限）を使う。
+
+- **どこに出るか**（メッセージの型は変えない。`LocalizationStatus` に欄を足さず、`last_error` の文字列）:
+  - `status.last_error`（30 秒）: 決まったとき `GNSS auto initial pose: decided from the RTK Fix fix; hit (inlier ratio 0.93, criterion 0.50, fit 0.981); moved 0.3 m from the antenna position, within the anchor radius 0.70 m (the fix was right)`
+    （Fix は Float のことも。アンカー半径の外へ動いたときは `, outside the anchor radius 0.70 m (<理由>; best fit within the radius ..., margin 0.10)`）。決まらなかったとき `GNSS auto initial pose: not decided from the RTK Fix fix (<理由>); trying again at the first RTK fix after 10 s`。
+    決まったことはエラーではないが、ビューアが表示できるよう、置いたまわりの探索の失敗と同じ `last_error` に出す（`errors` の diagnostics のレベルは変えない）。
+  - `/diagnostics` の `localization_node: state`: `gnss_auto_init_enabled` / `gnss_auto_init_state`（`disabled`・`waiting_for_rtk_fix`・`searching`・`decided`・`retry_wait`・`not_needed`＝ビューアが置いた姿勢が先）/
+    `gnss_auto_init_attempts` / `gnss_auto_init_fix`（`Fix`・`Float`）/ `gnss_auto_init_anchor_radius_m`（その試しのアンカー半径）/ `gnss_auto_init_moved_m`（決まったとき、fix の位置から動いた距離）/
+    `gnss_auto_init_within_anchor`（決まったとき、答えがアンカー半径の内側＝fix が正しかったか）/ `gnss_auto_init_next_try_in_s`（決まらなかったとき）/
+    `initial_pose_source`（`gnss`・`service`）。探索の値（`initial_pose_search_*`）も同じところにある。
+  - ログ: INFO（始めた・決まった）と WARN（決まらなかった）。
+- 単独測位だけのときは `INITIALIZING` のまま待つ（`gnss_auto_init_state` は `waiting_for_rtk_fix`）。ビューアで置けば始まる。
+- 探索の途中で `deactivate` → `activate` したときは、GNSS が置いたアンテナの位置を捨てる（残すと、yaw の粗照合が勝手に走り、GNSS の試し直しも止まる。PR #148 のレビュー L1）。
+  ビューアで置いた位置は捨てない。
+- **X13 で切る（今夜）**: `docker/config/robot.yaml` は変えていない（既定で有効・Float 以上）。X13 のロボット PC の `~/lightnav/config/robot.local.yaml`
+  （`robot.yaml` のあとに読まれ、値が勝つ。`deploy.sh` は触らない。`docker/README.md` の「Site tuning」）に次を書き、`docker compose restart localization` で読み直す
+  （ビューアの書き込みの許可リストに `localization_node` は無いので、手で書く）。切ると GNSS では決めず、ビューアで置くのを待つ（`gnss_auto_init_state: disabled`）。
+  ```yaml
+  localization_node:
+    ros__parameters:
+      gnss_auto_init_enabled: false
+  ```
+  その場でパラメータを変えて試すなら、同じファイルに `gnss_auto_init_fix_anchor_margin_m` / `gnss_auto_init_float_anchor_radius_m` / `gnss_auto_init_min_status: 2`（Fix だけ）も書ける。
+  元に戻すときは、その行を消して `docker compose restart localization`。恒久にするなら `docker/config/robot.yaml`（と `localization_outdoor_nognss.yaml`）を PR で変える。
 
 ## 置いた初期位置のまわりの探索（Issue #141）
 
@@ -396,7 +451,7 @@ W-1 は既定で無効。スリップ判定の根拠は LiDAR の照合だけな
 | `imu_topic` ほか `imu_*` | `""`（無効）ほか | 外付け IMU。一覧は「IMU（外付けのジャイロ）」の節 |
 | `wheel_timeout_s` / `scan_timeout_s` / `gps_timeout_s` | 0.2 / 0.5 / 3.0 | 入力の鮮度 |
 | `init_gps_max_std_m` / `init_scan_count` / `init_yaw_step_deg` | 3.0 / 3 / 15 | 初期位置合わせ |
-| `init_gps_reported_std_max_m` | 0.0（判定しない） | 地図の原点と初期位置合わせに使う測位の、**受信機が申告する誤差**の上限。申告 ＝ 測位に付いている誤差の、東と北の大きい方の平方根（型が「不明」以外で、値が正で有限のとき）。超える間は原点・初期化を待ち、`last_error` に `waiting for a GPS fix with reported std <= <上限> m (latest <値> m)`（ログは WARN、2 秒に 1 回まで）を出す。使える測位が来たら消える。申告の無い測位は弾かない。走行中の姿勢グラフに入る標準偏差は変えない（状態ごとの表の値） |
+| `init_gps_reported_std_max_m` | 0.0（判定しない） | 地図の原点と初期位置合わせに使う測位の、**受信機が申告する誤差**の上限。申告 ＝ 測位に付いている誤差の、東と北の大きい方の平方根（型が「不明」以外で、値が正で有限のとき）。超える間は原点・初期化を待ち（localization では、自動で決める対象の RTK の fix だけがこの判定を受ける）、`last_error` に `waiting for a GPS fix with reported std <= <上限> m (latest <値> m)`（ログは WARN、2 秒に 1 回まで）を出す。使える測位が来たら消える。申告の無い測位は弾かない。走行中の姿勢グラフに入る標準偏差は変えない（状態ごとの表の値） |
 | `init_coarse_corr_m` / `init_fine_corr_m` / `init_inlier_ratio_min` | 2.0 / 0.5 / 0.6 | 初期 yaw 照合 |
 | `publish_tf` / `status_rate_hz` | true / 2.0 | |
 | `wheel_yaw_slip_threshold_rad` / `wheel_sigma_yaw_per_rad` / `wheel_sigma_yaw_per_m` | 0.0 / 0.1 / 0.01 | 既定では無効。閾値を正の値にすると、受理された LiDAR 照合と車輪のキーフレーム間の相対 yaw の差が閾値を超えた場合に限り、車輪 yaw の標準偏差をその差以上に広げる。それ以外は従来の式を使う |
@@ -422,7 +477,7 @@ W-1 は既定で無効。スリップ判定の根拠は LiDAR の照合だけな
 | `map_inlier_ratio_min` / `map_gate_translation_m` / `map_gate_rotation_rad` | 0.5 / 1.0 / 0.2 | 事前地図照合 |
 | `map_gate_widen_after_rejections` | 10 | 入力が戻った直後の守り（受け入れ幅を広げない）の中で、地図照合が続けてこの回数棄却されたら守りを解く（Issue #146）。1 以上 |
 | `gps_std_m_by_status` | `[2.0, 1.0, 0.3]` | GST 無しの FIX / SBAS / GBAS |
-| `gps_min_status` | -1 | この `NavSatStatus` 未満の fix は `Localizer` に渡さない（-1 = 全部受ける）。`docker/config/robot.yaml` は 1（Float 以上）。Single（status 0）は初期化・mapping の原点・因子のどれにも使わず、棄却数にも数えない |
+| `gps_min_status` | -1 | この `NavSatStatus` 未満の fix は `Localizer` に渡さない（-1 = 全部受ける）。`docker/config/robot.yaml` は 0（Single も因子・mapping の原点に使う。Issue #93 の決定）。この値が `gnss_auto_init_min_status`（初期位置を自動で決める下限）より大きければ、そちらが実質の下限になる |
 | `gps_min_interval_s` | 0.0 | 前回 `Localizer` に渡した fix の `header.stamp` からこの秒数未満の fix を捨てる（0 = 間引かない）。`robot.yaml` は 1.0（受信機の 5 Hz を 1 Hz に） |
 | `gps_gate_mahalanobis` / `gps_trusted_std_m` / `gps_absolute_gate_m` | 3.0 / 0.3 / 2.0 | GPS ゲート |
 | `correction_slew_mps` / `correction_slew_rps` / `large_correction_threshold_m` | 0.2 / 0.1 / 1.0 | 補正の平滑化 |
@@ -434,6 +489,11 @@ W-1 は既定で無効。スリップ判定の根拠は LiDAR の照合だけな
 | `initial_pose_search_refinement_count` / `initial_pose_search_max_iterations` | 6 / 100 | 粗い格子の上位から GICP で詰める候補の数と、その反復回数の上限（探索の重さはほぼ積に比例） |
 | `initial_pose_search_inlier_ratio_min` | 0.0 | 当たりに要る `inlier_ratio`。0 = `map_inlier_ratio_min`（TRACKING と同じ） |
 | `initial_pose_search_move_margin` | 0.10 | 置いた姿勢が当たり（詰めた姿勢が置いた姿勢の山に留まる）のとき、ほかの場所の当たりの fit（0〜1。スキャンの構造物の点が地図に載る割合）が、置いた姿勢の詰めの fit をこれより多く上回るときだけ、その場所へ動く |
+| `gnss_auto_init_enabled` | true | GNSS の RTK（Fix・Float）の fix から初期位置を自動で決める（「GNSS からの自動の初期化」）。false でビューアで置くのを待つ。`initial_pose_search_enabled` とは別 |
+| `gnss_auto_init_min_status` | 1 | 自動で決める `NavSatStatus` の下限。1 = Float 以上、2 = Fix のみ。0（単独測位）以下は configure で拒む |
+| `gnss_auto_init_retry_interval_s` | 10.0 | 決まらなかったとき、次を試すまでに空ける秒数（正で有限）。そのあとの次の RTK の fix で試す |
+| `gnss_auto_init_fix_anchor_margin_m` | 0.5 | RTK Fix のアンカー半径 = アンテナのレバーアームの水平の長さ + この余裕（正で有限）。半径の内側の当たりは「置いた姿勢と同じ」、外側は `initial_pose_search_move_margin` を超えて上回ったときだけ採る。仮の値 |
+| `gnss_auto_init_float_anchor_radius_m` | 2.0 | RTK Float のアンカー半径（m、固定。正で有限）。仮の値 |
 | `initial_pose_search_time_limit_s` | 8.0 | `~/set_initial_pose` から探索が終わるまでの上限（スキャン待ちを含む）。超えたら、それまでに当たりがあっても置いた姿勢で始める |
 | `odom_only_max_distance_m` / `odom_only_max_s` / `drift_rate` | 50 / 60 / 0.02 | ODOM_ONLY の上限。**`mode: mapping` では無効**（この 2 つで LOST にしない。D5） |
 
@@ -625,7 +685,10 @@ GNSS にならない、始点が原点・yaw 0・前進が +x・`has_gps_origin:
 yaw 無し、外れ値の点、候補の選び方（1 か所に 1 つ）、停止の条件を数える形での時間の上限・キャンセルが粗い格子の途中・詰めの途中・最後の詰めの後のどれでも置いた姿勢のまま、
 地図の外・点が少ない・不正なパラメータ）を、
 `test_localization_node_initial_pose_search` が node の動き（外して置くと動く・正しく置くと置いたまま、上限・地図の外では置いた姿勢のまま、探索中も応答する、
-新しい姿勢で置き換わる、スキャンから今までの車輪 odom の進みを掛ける、評価は `busy`、パラメータの範囲、既定の探索で TRACKING → LOST → `~/set_initial_pose` → 探索 → TRACKING）を確認する。`test_initial_alignment` / `test_point_cloud_extraction` が
+新しい姿勢で置き換わる、スキャンから今までの車輪 odom の進みを掛ける、評価は `busy`、パラメータの範囲、既定の探索で TRACKING → LOST → `~/set_initial_pose` → 探索 → TRACKING）を確認する。`test_localization_node_gnss_auto_init` が GNSS からの自動の初期化（RTK Fix・Float で決まる、下限を Fix にすると Float では決めない、単独測位では決めず探索も始めない、
+無効、決まらなかったら置かず間隔を空ける（当たり無し・時間の上限のどちらも）、worker が止まっている間も status を出す・間隔のあとに試し直す、ビューアで置いた姿勢が先で GNSS の探索は取り消される、探索の途中の deactivate → activate のあとに試し直す、アンカー半径（Fix・Float・パラメータ）、パラメータの既定と範囲）を確認する。
+`test_initial_pose_search` の `InitialPoseSearchAnchorTest` が、似た場所が並ぶ地図で「fix の近くを選び、僅差の遠い場所へ動かない」「margin を超えて上回れば動く」「アンカー半径が無いと、同じ fix で位置と向きの真値から始まらない（fit の最大だけでは、同じ場所で向きが反転した姿勢が選ばれた）」を単体で確認する。
+`test_initial_alignment` / `test_point_cloud_extraction` が
 純ロジックと非有限点の除去を単体で確認する。
 
 bag の再生で mapping するツールは [`tools/bag_replay`](../../tools/bag_replay/README.md)（`replay` Docker ターゲット）。

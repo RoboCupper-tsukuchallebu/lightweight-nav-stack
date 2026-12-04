@@ -69,6 +69,19 @@ localization_node:
     # From ~/set_initial_pose to the end of the search, waiting for a scan included. Over it, whatever the search has found,
     # the placed pose is used as it is.
     initial_pose_search_time_limit_s: 8.0
+    # Issue #141: GNSS の fix から初期位置を自動で決める。同じ探索（上の initial_pose_search_*。半径・全周）を、fix の位置
+    # （アンテナ）を中心に、yaw 無しで使う。対象は RTK の Fix（NavSatStatus 2）・Float（1）だけで、単独測位（0）では決めず、
+    # 初期位置（~/set_initial_pose）を待つ。下限は 1（Float 以上）か 2（Fix のみ）で、0 以下は設定できない。決まらなかったら
+    # 何も置かず、retry_interval_s を空けて、次の RTK の fix で試す。ビューアで置いた姿勢が先（置かれている間は始めない）。
+    # false: GNSS では決めない（ビューアで置くまで待つ）。
+    gnss_auto_init_enabled: true
+    gnss_auto_init_min_status: 1
+    gnss_auto_init_retry_interval_s: 10.0
+    # 決定 (a')（PR #148）: fix の位置（base の位置の fix からの距離）がこの半径の内側の当たりは「置いた姿勢と同じ」に扱い、外側の当たりは
+    # initial_pose_search_move_margin を超えて上回ったときだけ採る（似た場所へ数 m 動いて始めないため）。Fix は「レバーアームの水平の長さ
+    # + この余裕」（レバーアームは TF から自動で足す。値はこの余裕だけ）、Float は固定の半径。どちらも正で有限。仮の値で、実データで見直す。
+    gnss_auto_init_fix_anchor_margin_m: 0.5
+    gnss_auto_init_float_anchor_radius_m: 2.0
 
     # Mapping mode (Issue #2 sections 8-9).
     # The active map directory: localization reads its map there, and only ~/save_map_with_options with

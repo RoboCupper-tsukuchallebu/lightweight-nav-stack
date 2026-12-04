@@ -23,8 +23,8 @@ namespace lightnav_localization {
 //    position is the map's ground there minus the scan's ground below the base (as in ~/evaluate_initial_pose), so the
 //    score does not depend on how high the base is above the ground. This share is the `fit_score` of a pose.
 // 2. Fine: the placed pose itself is always refined by the GICP of evaluate_pose_candidate (to be evaluated, not to move), and so are the best coarse
-//    poses of other places (one per place first). Without a placed yaw there is no placed pose to refine: only the other
-//    places are refined, and the best hit among them is the answer.
+//    poses of other places (one per place first). Without a placed yaw there is no placed pose to refine: only coarse
+//    poses are refined (with an anchor radius, see below, those inside it and those outside it separately).
 // A refined pose is a hit when it would track (converged and an inlier ratio of at least
 // evaluation.matcher.inlier_ratio_min, the TRACKING criterion) and lies within `radius_m` of the placed position.
 // The inlier ratio of GICP (a correspondence distance of a meter) is close to 1 almost anywhere in a cluttered map, so a
@@ -40,6 +40,13 @@ namespace lightnav_localization {
 //  - The placed pose is not a hit (did not converge, does not reach the criterion, or slid away from its peak): the other
 //    place with the best fit_score among the hits is taken, with no margin.
 //  - No hit at all: the placed pose stays (kNotReached).
+//  - A placed position without a yaw and with an anchor radius (the GNSS fix, Issue #141 decision (a')): the position is
+//    right to that radius, so a hit whose refined pose lies within the anchor radius of the placed position counts as the
+//    placed pose (its yaw is not known, so the best fit_score among them is the one). A hit outside the radius is taken
+//    only when its fit_score is higher than the anchored one's by more than `move_fit_margin`; without an anchored hit the
+//    best hit outside is taken, with no margin. Both the poses inside and the poses outside the radius are refined
+//    (refinement_count each), so that a similar place a little better at the coarse score cannot use every slot.
+//    Without an anchor radius the best hit of all is the answer.
 //  - The time limit comes first, wherever it comes: the placed pose stays, whatever was found so far (kTimeLimit).
 
 struct InitialPoseSearchParameters {
@@ -74,8 +81,9 @@ struct InitialPoseSearchResult {
   double height_m = 0.0;                    // kFound, kKeptPlaced: the base height of the refined pose
   double inlier_ratio = 0.0;                // kFound, kKeptPlaced: of the refined pose; otherwise the best of the refined poses (0 without any)
   double fit_score = 0.0;                   // kFound, kKeptPlaced: the share of structure points on the map at the refined pose
-  bool is_placed_pose_hit = false;          // the refined placed pose reached the criterion and stayed at the peak of the placed pose
-  double placed_fit_score = 0.0;            // the fit_score of the refined placed pose (0 when it could not be refined)
+  bool is_placed_pose_hit = false;          // the refined placed pose reached the criterion and stayed at the peak of the placed pose (with an anchor radius: a hit lies within it)
+  double placed_fit_score = 0.0;            // the fit_score of the refined placed pose (0 when it could not be refined); with an anchor radius, the best one within it
+  bool is_answer_within_anchor = false;     // kFound with an anchor radius: the answer lies within it (the placed position was right); false: another place beat it
   double best_other_fit_score = 0.0;        // the best fit_score among the hits of other places (0 without one)
   double moved_m = 0.0;                     // kFound: how far `pose` is from the placed position (0 otherwise)
   double turned_rad = 0.0;                  // kFound with a placed yaw: how far the yaw turned (0 otherwise)
@@ -93,6 +101,9 @@ struct PlacedPose {
   double x = 0.0;
   double y = 0.0;
   std::optional<double> yaw_rad;
+  // Only used without a yaw: how far from (x, y) the true position can be, given what placed it (a GNSS fix). The poses
+  // within it count as "the placed pose" (see the decision above).
+  std::optional<double> anchor_radius_m = std::nullopt;
 };
 
 // A pose of the coarse grid and its fit_score.

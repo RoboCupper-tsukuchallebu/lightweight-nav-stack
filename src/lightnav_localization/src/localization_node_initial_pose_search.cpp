@@ -6,9 +6,7 @@
 #include <cmath>
 #include <exception>
 #include <future>
-#include <iomanip>
 #include <memory>
-#include <sstream>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -16,6 +14,7 @@
 #include <diagnostic_msgs/msg/key_value.hpp>
 
 #include "lightnav_localization/localization_node.hpp"
+#include "lightnav_localization/text_format.hpp"
 
 namespace lightnav_localization {
 namespace {
@@ -25,12 +24,6 @@ constexpr double kInitialPoseSearchScanMaxAgeSec = 1.0;
 // How long the last search stays in last_error. The diagnostics keep its values.
 constexpr double kInitialPoseSearchNoteHoldSec = 30.0;
 constexpr double kDegreesPerRadian = 57.29577951308232;
-
-std::string format_fixed(double value, int digits) {
-  std::ostringstream stream;
-  stream << std::fixed << std::setprecision(digits) << value;
-  return stream.str();
-}
 
 double yaw_of_pose(const Eigen::Isometry3d& pose) { return std::atan2(pose.linear()(1, 0), pose.linear()(0, 0)); }
 
@@ -59,6 +52,11 @@ double LocalizationNode::effective_initial_pose_search_inlier_ratio_min() const 
                                                      : localizer_parameters_.map_matcher.inlier_ratio_min;
 }
 
+bool LocalizationNode::has_fresh_evaluation_scan() const {
+  if (!latest_evaluation_scan_) return false;
+  return get_clock()->now().seconds() - latest_evaluation_scan_stamp_sec_ <= kInitialPoseSearchScanMaxAgeSec;
+}
+
 std::optional<Eigen::Isometry3d> LocalizationNode::odometry_at_stamp(double stamp_sec) const {
   return alignment_odom_buffer_.interpolate(stamp_sec);
 }
@@ -76,6 +74,7 @@ void LocalizationNode::begin_initial_pose_search() {
 
 void LocalizationNode::cancel_initial_pose_search() {
   is_initial_pose_search_pending_ = false;
+  is_initial_pose_search_from_gnss_ = false;  // 取り消された探索は失敗には数えない（ビューアが置き直したときなど）
   ++initial_pose_search_request_id_;
   if (initial_pose_search_cancel_flag_) initial_pose_search_cancel_flag_->store(true);
 }
@@ -90,12 +89,13 @@ void LocalizationNode::maybe_start_initial_pose_search() {
     finish_initial_pose_search(result);
     return;
   }
-  if (!latest_evaluation_scan_) return;
-  const double scan_age_sec = get_clock()->now().seconds() - latest_evaluation_scan_stamp_sec_;
-  if (scan_age_sec > kInitialPoseSearchScanMaxAgeSec) return;
+  if (!has_fresh_evaluation_scan()) return;
   if (std::chrono::steady_clock::now() >= initial_pose_search_deadline_) return;  // poll_initial_pose_search gives up
 
-  const PlacedPose placed{initial_position_->x(), initial_position_->y(), initial_yaw_};
+  // GNSS の fix が始めた探索は、アンカー半径も渡す（半径の内側の当たりを「置いた姿勢と同じ」に扱わせる）。
+  std::optional<double> anchor_radius_m;
+  if (is_initial_pose_search_from_gnss_) anchor_radius_m = gnss_auto_init_anchor_radius_m_;
+  const PlacedPose placed{initial_position_->x(), initial_position_->y(), initial_yaw_, anchor_radius_m};
   const Eigen::Vector2d placed_position(placed.x, placed.y);
   // The same rule as the evaluation: the target of the prior map is kept until the pose moves away from its centre.
   const bool can_reuse_target =
@@ -186,7 +186,9 @@ std::optional<Eigen::Isometry3d> LocalizationNode::motion_since_initial_pose_sea
 }
 
 void LocalizationNode::finish_initial_pose_search(const InitialPoseSearchResult& result) {
+  const bool is_from_gnss = is_initial_pose_search_from_gnss_;
   is_initial_pose_search_pending_ = false;
+  is_initial_pose_search_from_gnss_ = false;
   last_initial_pose_search_result_ = result;
   initial_pose_search_note_until_ = std::chrono::steady_clock::now() +
                                     std::chrono::duration_cast<std::chrono::steady_clock::duration>(
@@ -194,7 +196,10 @@ void LocalizationNode::finish_initial_pose_search(const InitialPoseSearchResult&
   const std::string effort = std::to_string(result.coarse_pose_count) + " coarse and " +
                              std::to_string(result.refined_pose_count) + " refined poses in " +
                              format_fixed(result.elapsed_sec, 2) + " s";
-  if (result.is_found() && initial_position_) {
+  if (is_from_gnss) {
+    // GNSS が始めた探索は、置いた姿勢が無い。当たったときだけ始め、それ以外は何も置かない（置いた姿勢のまま始めない）。
+    finish_gnss_auto_initialization(result);
+  } else if (result.is_found() && initial_position_) {
     apply_found_initial_pose(result, effort);
   } else if (result.outcome == InitialPoseSearchOutcome::kKeptPlaced && initial_position_ && initial_yaw_) {
     keep_placed_initial_pose(result, effort);
@@ -215,9 +220,8 @@ std::string LocalizationNode::describe_initial_pose_search_fit(const InitialPose
          format_fixed(effective_initial_pose_search_inlier_ratio_min(), 2) + ")";
 }
 
-// Starts from another place that fits the map better than the placed pose (or the placed pose did not reach the criterion).
-// A success is not an error: it goes to the log and the diagnostics, not to last_error.
-void LocalizationNode::apply_found_initial_pose(const InitialPoseSearchResult& result, const std::string& effort) {
+// 探索が見つけた姿勢を初期姿勢にする（スキャンの時刻から今までの車輪 odom の進みを掛けてから）。置いた姿勢の探索と GNSS の自動の初期化が使う。
+std::string LocalizationNode::adopt_found_initial_pose(const InitialPoseSearchResult& result) {
   Eigen::Isometry3d found = Eigen::Isometry3d::Identity();
   found.translation() = Eigen::Vector3d(result.pose.x, result.pose.y, result.height_m);
   found.linear() = Eigen::AngleAxisd(result.pose.yaw_rad, Eigen::Vector3d::UnitZ()).toRotationMatrix();
@@ -233,6 +237,13 @@ void LocalizationNode::apply_found_initial_pose(const InitialPoseSearchResult& r
   initial_position_ = found.translation();
   initial_yaw_ = yaw_of_pose(found);
   initial_position_from_gps_ = false;
+  return carried_text;
+}
+
+// Starts from another place that fits the map better than the placed pose (or the placed pose did not reach the criterion).
+// A success is not an error: it goes to the log and the diagnostics, not to last_error.
+void LocalizationNode::apply_found_initial_pose(const InitialPoseSearchResult& result, const std::string& effort) {
+  const std::string carried_text = adopt_found_initial_pose(result);
   // How far the search moved the placed pose is the search's own (at the time of the scan, before the robot's own motion
   // is added). Without a placed yaw there is no turn to report.
   const std::string turned_text =
@@ -266,22 +277,33 @@ void LocalizationNode::keep_placed_initial_pose(const InitialPoseSearchResult& r
               describe_initial_pose_search_fit(result).c_str(), effort.c_str());
 }
 
+std::string LocalizationNode::describe_initial_pose_search_failure(const InitialPoseSearchResult& result) const {
+  if (result.outcome == InitialPoseSearchOutcome::kNotReached) {
+    return "no pose reached the inlier ratio " + format_fixed(effective_initial_pose_search_inlier_ratio_min(), 2) + " (best " +
+           format_fixed(result.inlier_ratio, 2) + ")";
+  }
+  if (result.outcome == InitialPoseSearchOutcome::kTimeLimit) {
+    return result.message + " (limit " + format_fixed(initial_pose_search_time_limit_sec_, 1) + " s)";
+  }
+  return result.message;
+}
+
 // No hit, the time limit, no scan, outside the map: the placed pose stays. This is the case that someone should look at, so
 // it is in last_error for a while.
 void LocalizationNode::keep_placed_pose_after_failed_search(const InitialPoseSearchResult& result, const std::string& effort) {
-  const double criterion = effective_initial_pose_search_inlier_ratio_min();
-  std::string reason = result.message;
-  if (result.outcome == InitialPoseSearchOutcome::kNotReached) {
-    reason = "no pose reached the inlier ratio " + format_fixed(criterion, 2) + " (best " + format_fixed(result.inlier_ratio, 2) + ")";
-  } else if (result.outcome == InitialPoseSearchOutcome::kTimeLimit) {
-    reason = result.message + " (limit " + format_fixed(initial_pose_search_time_limit_sec_, 1) + " s)";
-  }
+  const std::string reason = describe_initial_pose_search_failure(result);
   initial_pose_search_note_ = "initial pose search: kept the placed pose (" + reason + ")";
   if (initial_yaw_) carry_placed_pose_to_present(*initial_yaw_);  // without a yaw the existing yaw alignment decides
   RCLCPP_WARN(get_logger(), "%s; %s", initial_pose_search_note_.c_str(), effort.c_str());
 }
 
 void LocalizationNode::abort_initial_pose_search() {
+  // GNSS が始めた探索の位置（アンテナ、yaw 無し）は置いた位置ではない。残すと、再び activate したときに yaw 合わせが
+  // 勝手に走り、GNSS の試し直しも「初期位置がある」で止まる。ビューアが置いた位置は消さない。
+  if (is_initial_pose_search_from_gnss_) {
+    initial_position_.reset();
+    initial_yaw_.reset();
+  }
   cancel_initial_pose_search();  // before the wait: the worker ends at its next check instead of at its deadline
   if (initial_pose_search_future_.valid()) {
     initial_pose_search_future_.wait();

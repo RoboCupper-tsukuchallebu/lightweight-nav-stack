@@ -415,6 +415,75 @@ InitialPoseSearchResult decide(const std::vector<RefinedPose>& placed_refinement
   return result;
 }
 
+// The decision for a placed position without a yaw but with an anchor radius (the GNSS fix; see the header). Every refined
+// pose is classified by where it ended: within the anchor radius of the placed position it stands for the placed pose,
+// outside it is another place.
+InitialPoseSearchResult decide_around_anchor(const std::vector<RefinedPose>& refined_poses, const PlacedPose& placed,
+                                             double anchor_radius_m, const InitialPoseSearchParameters& parameters,
+                                             double best_inlier_ratio, InitialPoseSearchResult result) {
+  const Eigen::Vector2d placed_position(placed.x, placed.y);
+  const auto is_within_anchor = [&](const RefinedPose& refined) {
+    return (Eigen::Vector2d(refined.pose.x, refined.pose.y) - placed_position).norm() <= anchor_radius_m;
+  };
+  const auto is_outside_anchor = [&](const RefinedPose& refined) { return !is_within_anchor(refined); };
+  const RefinedPose* anchored_hit = best_hit(refined_poses, placed_position, is_outside_anchor);
+  const RefinedPose* outside_hit = best_hit(refined_poses, placed_position, is_within_anchor);
+  // Without a hit within the radius, the best fit there still gives the placed fit_score (for the log).
+  double anchored_best_fit_score = 0.0;
+  for (const RefinedPose& refined : refined_poses) {
+    if (is_within_anchor(refined)) anchored_best_fit_score = std::max(anchored_best_fit_score, refined.fit_score);
+  }
+  result.is_placed_pose_hit = anchored_hit != nullptr;
+  result.placed_fit_score = anchored_hit ? anchored_hit->fit_score : anchored_best_fit_score;
+  result.best_other_fit_score = outside_hit ? outside_hit->fit_score : 0.0;
+
+  const bool does_outside_beat_anchored =
+      outside_hit != nullptr && (anchored_hit == nullptr || outside_hit->fit_score > anchored_hit->fit_score + parameters.move_fit_margin);
+  if (does_outside_beat_anchored) {
+    fill_answer(*outside_hit, placed, result);
+    result.outcome = InitialPoseSearchOutcome::kFound;
+    result.message = anchored_hit ? "a place outside the anchor radius fits the map better than the placed position by more than the margin"
+                                  : "no hit within the anchor radius of the placed position; a place outside it did";
+    return result;
+  }
+  if (anchored_hit != nullptr) {
+    fill_answer(*anchored_hit, placed, result);
+    result.is_answer_within_anchor = true;
+    result.outcome = InitialPoseSearchOutcome::kFound;
+    result.message = "a hit within the anchor radius of the placed position, and no place outside it beats it by the margin";
+    return result;
+  }
+  result.inlier_ratio = best_inlier_ratio;
+  result.outcome = InitialPoseSearchOutcome::kNotReached;
+  result.message = "no pose reached the TRACKING criterion";
+  return result;
+}
+
+// The coarse poses (best first, one per place) as the poses to start the refinement from.
+std::vector<PoseCandidate> pick_starts(std::vector<CoarsePose> poses, const Eigen::Vector2d& placed_position,
+                                       const InitialPoseSearchParameters& parameters) {
+  std::vector<PoseCandidate> starts;
+  for (const CoarsePose& pose : pick_refinement_candidates(std::move(poses), parameters.refinement_count, placed_position, parameters)) {
+    starts.push_back({pose.position.x(), pose.position.y(), pose.yaw_rad});
+  }
+  return starts;
+}
+
+// The poses to refine around an anchored position: refinement_count inside the anchor radius, then refinement_count outside
+// it (so that the anchored area is always looked at, however well a similar place outside it scores on the coarse grid).
+std::vector<PoseCandidate> pick_anchored_starts(const std::vector<CoarsePose>& poses, const Eigen::Vector2d& placed_position,
+                                                double anchor_radius_m, const InitialPoseSearchParameters& parameters) {
+  std::vector<CoarsePose> inside;
+  std::vector<CoarsePose> outside;
+  for (const CoarsePose& pose : poses) {
+    ((pose.position - placed_position).norm() <= anchor_radius_m ? inside : outside).push_back(pose);
+  }
+  std::vector<PoseCandidate> starts = pick_starts(std::move(inside), placed_position, parameters);
+  const std::vector<PoseCandidate> outside_starts = pick_starts(std::move(outside), placed_position, parameters);
+  starts.insert(starts.end(), outside_starts.begin(), outside_starts.end());
+  return starts;
+}
+
 }  // namespace
 
 std::vector<CoarsePose> pick_refinement_candidates(std::vector<CoarsePose> poses, std::size_t count,
@@ -470,6 +539,9 @@ InitialPoseSearchResult search_initial_pose(const PreparedTarget& target, const 
   if (!std::isfinite(placed.x) || !std::isfinite(placed.y) || (placed.yaw_rad && !std::isfinite(*placed.yaw_rad))) {
     return cannot_search("the placed pose is not finite");
   }
+  if (placed.anchor_radius_m && !(std::isfinite(*placed.anchor_radius_m) && *placed.anchor_radius_m > 0.0)) {
+    return cannot_search("the anchor radius is not a positive finite number");
+  }
   if (!target.is_valid()) return cannot_search("not enough map points near the placed position");
   InitialPoseSearchParameters search_parameters = parameters;
   search_parameters.evaluation.matcher.max_iterations = parameters.refinement_max_iterations;
@@ -495,15 +567,17 @@ InitialPoseSearchResult search_initial_pose(const PreparedTarget& target, const 
   if (coarse_stop != SearchStop::kContinue) return stopped(coarse_stop, "the coarse search");
   if (coarse_poses.empty()) return cannot_search("no pose of the search area has map points near it");
 
+  // The anchor radius only counts without a yaw (a placed yaw has its own placed pose to refine).
+  const bool is_anchored = !placed.yaw_rad && placed.anchor_radius_m.has_value();
+  const double anchor_radius_m = is_anchored ? *placed.anchor_radius_m : 0.0;
   RefinementTally tally;
   // The placed pose itself (there is none without a placed yaw).
   std::vector<PoseCandidate> placed_starts;
   if (placed.yaw_rad) placed_starts.push_back({placed.x, placed.y, *placed.yaw_rad});
   const std::vector<RefinedPose> placed_refinements = refine_starts(context, placed_starts, should_stop, tally);
-  std::vector<PoseCandidate> other_starts;
-  for (const CoarsePose& pose : pick_refinement_candidates(std::move(coarse_poses), parameters.refinement_count, center, parameters)) {
-    other_starts.push_back({pose.position.x(), pose.position.y(), pose.yaw_rad});
-  }
+  const std::vector<PoseCandidate> other_starts = is_anchored
+                                                      ? pick_anchored_starts(coarse_poses, center, anchor_radius_m, parameters)
+                                                      : pick_starts(std::move(coarse_poses), center, parameters);
   std::vector<RefinedPose> other_refinements;
   if (tally.stop == SearchStop::kContinue) other_refinements = refine_starts(context, other_starts, should_stop, tally);
   result.refined_pose_count = tally.refined_pose_count;
@@ -512,7 +586,9 @@ InitialPoseSearchResult search_initial_pose(const PreparedTarget& target, const 
   // GICP is not interrupted: a deadline that passed during the last one still counts as the time limit.
   if (const SearchStop stop = should_stop(); stop != SearchStop::kContinue) return stopped(stop, "the last refinement");
 
-  InitialPoseSearchResult decided = decide(placed_refinements, other_refinements, placed, parameters, tally.best_inlier_ratio, result);
+  InitialPoseSearchResult decided =
+      is_anchored ? decide_around_anchor(other_refinements, placed, anchor_radius_m, parameters, tally.best_inlier_ratio, result)
+                      : decide(placed_refinements, other_refinements, placed, parameters, tally.best_inlier_ratio, result);
   return finish(decided, decided.outcome, "");
 }
 

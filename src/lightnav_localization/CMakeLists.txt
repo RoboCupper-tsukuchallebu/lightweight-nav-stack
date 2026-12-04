@@ -64,7 +64,7 @@ target_link_libraries(lightnav_localization_core PUBLIC Eigen3::Eigen
 target_compile_options(lightnav_localization_core PRIVATE -Wall -Wextra -Werror)
 
 add_library(lightnav_localization_node_lib src/localization_node.cpp src/localization_node_pose_evaluation.cpp
-  src/localization_node_initial_pose_search.cpp)
+  src/localization_node_initial_pose_search.cpp src/localization_node_gnss_auto_init.cpp)
 target_include_directories(lightnav_localization_node_lib PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
@@ -168,6 +168,17 @@ if(BUILD_TESTING)
   ament_add_test(test_localization_node_initial_pose_search
     COMMAND $<TARGET_FILE:test_localization_node_initial_pose_search>
       --gtest_output=xml:${AMENT_TEST_RESULTS_DIR}/${PROJECT_NAME}/test_localization_node_initial_pose_search.gtest.xml
+    GENERATE_RESULT_FOR_RETURN_CODE_ZERO
+    TIMEOUT 240)
+
+  # Issue #141: GNSS の fix から初期位置を自動で決める。同じ理由で別の実行ファイル。
+  add_executable(test_localization_node_gnss_auto_init test/test_localization_node_gnss_auto_init.cpp)
+  target_link_libraries(test_localization_node_gnss_auto_init
+    lightnav_localization_node_lib GTest::gtest GTest::gtest_main)
+  target_compile_options(test_localization_node_gnss_auto_init PRIVATE -Wall -Wextra -Werror)
+  ament_add_test(test_localization_node_gnss_auto_init
+    COMMAND $<TARGET_FILE:test_localization_node_gnss_auto_init>
+      --gtest_output=xml:${AMENT_TEST_RESULTS_DIR}/${PROJECT_NAME}/test_localization_node_gnss_auto_init.gtest.xml
     GENERATE_RESULT_FOR_RETURN_CODE_ZERO
     TIMEOUT 240)
 
