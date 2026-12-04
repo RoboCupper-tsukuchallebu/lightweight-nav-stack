@@ -411,6 +411,15 @@ void LocalizationNode::declare_parameters() {
   declare_parameter<double>("odom_only_max_s", 60.0);
   declare_parameter<bool>("lost_recovery_enabled", true);
   declare_parameter<bool>("set_initial_pose_keeps_position", true);
+  // Issue #141: ~/set_initial_pose searches around the placed pose and moves to it only on a hit.
+  declare_parameter<bool>("initial_pose_search_enabled", true);
+  declare_parameter<double>("initial_pose_search_radius_m", 10.0);
+  declare_parameter<double>("initial_pose_search_position_step_m", 0.5);
+  declare_parameter<double>("initial_pose_search_yaw_step_deg", 5.0);
+  declare_parameter<int>("initial_pose_search_refinement_count", 6);
+  declare_parameter<int>("initial_pose_search_max_iterations", 100);
+  declare_parameter<double>("initial_pose_search_inlier_ratio_min", 0.0);
+  declare_parameter<double>("initial_pose_search_time_limit_s", 8.0);
   declare_parameter<double>("drift_rate", 0.02);
 }
 
@@ -653,6 +662,31 @@ bool LocalizationNode::read_parameters(std::string& error) {
   localizer_parameters_.state.odom_only_max_s = get_parameter("odom_only_max_s").as_double();
   localizer_parameters_.state.lost_recovery_enabled = get_parameter("lost_recovery_enabled").as_bool();
   set_initial_pose_keeps_position_ = get_parameter("set_initial_pose_keeps_position").as_bool();
+  is_initial_pose_search_enabled_ = get_parameter("initial_pose_search_enabled").as_bool();
+  initial_pose_search_parameters_ = InitialPoseSearchParameters{};
+  initial_pose_search_parameters_.radius_m = get_parameter("initial_pose_search_radius_m").as_double();
+  initial_pose_search_parameters_.position_step_m = get_parameter("initial_pose_search_position_step_m").as_double();
+  initial_pose_search_parameters_.yaw_step_rad =
+      get_parameter("initial_pose_search_yaw_step_deg").as_double() * M_PI / 180.0;
+  const int64_t refinement_count = get_parameter("initial_pose_search_refinement_count").as_int();
+  const int64_t refinement_max_iterations = get_parameter("initial_pose_search_max_iterations").as_int();
+  initial_pose_search_inlier_ratio_min_ = get_parameter("initial_pose_search_inlier_ratio_min").as_double();
+  initial_pose_search_time_limit_sec_ = get_parameter("initial_pose_search_time_limit_s").as_double();
+  const InitialPoseSearchParameters& search = initial_pose_search_parameters_;
+  if (!std::isfinite(search.radius_m) || search.radius_m <= 0.0 || !std::isfinite(search.position_step_m) ||
+      search.position_step_m <= 0.0 || search.position_step_m > search.radius_m || !std::isfinite(search.yaw_step_rad) ||
+      search.yaw_step_rad <= 0.0 || search.yaw_step_rad > M_PI || refinement_count < 1 || refinement_count > 1000 ||
+      refinement_max_iterations < 1 || refinement_max_iterations > 1000 ||
+      !std::isfinite(initial_pose_search_inlier_ratio_min_) || initial_pose_search_inlier_ratio_min_ < 0.0 ||
+      initial_pose_search_inlier_ratio_min_ > 1.0 || !std::isfinite(initial_pose_search_time_limit_sec_) ||
+      initial_pose_search_time_limit_sec_ <= 0.0) {
+    error =
+        "invalid initial_pose_search_* parameters (radius and steps positive, the step within the radius, the yaw step up to 180 "
+        "degrees, 1 to 1000 refined poses with 1 to 1000 iterations, an inlier ratio in [0, 1], a positive time limit)";
+    return false;
+  }
+  initial_pose_search_parameters_.refinement_count = static_cast<std::size_t>(refinement_count);
+  initial_pose_search_parameters_.refinement_max_iterations = static_cast<int>(refinement_max_iterations);
 
   localizer_parameters_.gps.std_fix_m = gps_std_by_status[0];
   localizer_parameters_.gps.std_sbas_m = gps_std_by_status[1];
@@ -821,6 +855,9 @@ void LocalizationNode::reset_runtime_state() {
   initial_yaw_.reset();
   initial_position_from_gps_ = false;
   initial_position_from_service_ = false;
+  cancel_initial_pose_search();
+  initial_pose_search_note_.clear();
+  last_initial_pose_search_result_.reset();
   alignment_scans_.clear();
   alignment_target_.reset();
   alignment_target_center_ = Eigen::Vector3d::Zero();
@@ -1032,6 +1069,7 @@ LocalizationNode::CallbackReturn LocalizationNode::on_deactivate(
   if (map_cloud_publisher_) map_cloud_publisher_->on_deactivate();
   if (path_publisher_) path_publisher_->on_deactivate();
   abort_pose_evaluation("localization node deactivated during the evaluation");
+  abort_initial_pose_search();
   save_mapping_outputs_on_stop("deactivate");
   has_status_publish_time_ = false;
   return CallbackReturn::SUCCESS;
@@ -1048,6 +1086,7 @@ LocalizationNode::CallbackReturn LocalizationNode::on_cleanup(
   gps_subscription_.reset();
   imu_subscription_.reset();
   abort_pose_evaluation("localization node cleaned up during the evaluation");
+  abort_initial_pose_search();
   evaluate_initial_pose_service_.reset();
   set_initial_pose_service_.reset();
   reload_map_service_.reset();
@@ -1094,6 +1133,7 @@ LocalizationNode::CallbackReturn LocalizationNode::on_shutdown(
   gps_subscription_.reset();
   imu_subscription_.reset();
   abort_pose_evaluation("localization node shut down during the evaluation");
+  abort_initial_pose_search();
   evaluate_initial_pose_service_.reset();
   set_initial_pose_service_.reset();
   reload_map_service_.reset();
@@ -1365,6 +1405,7 @@ void LocalizationNode::add_alignment_scan(const PointList& scan) {
 
 void LocalizationNode::maybe_align_initial_yaw() {
   if (is_localizer_initialized_ || !initial_position_ || initial_yaw_) return;
+  if (is_initial_pose_search_pending_) return;  // the search decides the yaw first (Issue #141)
   if (alignment_scans_.size() < static_cast<std::size_t>(
                                     std::max(1, alignment_parameters_.scan_count))) {
     return;
@@ -1479,6 +1520,7 @@ void LocalizationNode::handle_pending_scans() {
       // ~/evaluate_initial_pose matches the latest deskewed scan (Issue #140); the worker shares this copy.
       latest_evaluation_scan_ = std::make_shared<const PointList>(*deskewed);
       latest_evaluation_scan_stamp_sec_ = scan.stamp_sec;
+      maybe_start_initial_pose_search();
     }
 
     if (!is_localizer_initialized_) {
@@ -1619,6 +1661,7 @@ bool LocalizationNode::is_gps_due(double stamp_sec) {
 
 bool LocalizationNode::try_start_initialization() {
   if (is_localizer_initialized_) return true;
+  if (is_initial_pose_search_pending_) return false;  // the placed pose is held until the search ends (Issue #141)
   if (!initial_position_ || !initial_yaw_) return false;
   if (!has_lidar_to_base_) {
     node_error_ = "waiting for TF " + base_frame_ + " -> LiDAR frame before initializing";
@@ -1777,12 +1820,18 @@ void LocalizationNode::handle_set_initial_pose(
   last_output_.reset();
   last_output_map_to_base_.reset();
   node_error_.clear();
+  // Issue #141: the placed pose is held while the search around it runs; a new pose replaces any earlier search.
+  cancel_initial_pose_search();
+  initial_pose_search_note_.clear();
+  if (is_initial_pose_search_enabled_) begin_initial_pose_search();
 
   const bool is_started = try_start_initialization();
   if (!is_started && !has_yaw) maybe_align_initial_yaw();
   response->accepted = true;
   if (is_localizer_initialized_) {
     response->message = "initial pose applied";
+  } else if (is_initial_pose_search_pending_) {
+    response->message = "initial pose accepted; searching around it before starting";
   } else if (!has_yaw) {
     response->message = "initial position accepted; waiting for the initial yaw scan match";
   } else {
@@ -1821,6 +1870,8 @@ bool LocalizationNode::reload_map_from_disk(std::string& message) {
   initial_yaw_.reset();
   initial_position_from_gps_ = false;
   initial_position_from_service_ = false;
+  cancel_initial_pose_search();
+  initial_pose_search_note_.clear();
   alignment_scans_.clear();
   last_output_.reset();
   last_output_map_to_base_.reset();
@@ -2140,6 +2191,7 @@ bool LocalizationNode::save_mapping_outputs(const std::filesystem::path& output_
 
 void LocalizationNode::handle_watchdog() {
   poll_pose_evaluation();
+  if (is_active()) poll_initial_pose_search();
   if (!is_active()) return;
   const rclcpp::Time now = get_clock()->now();
   LocalizationState state = LocalizationState::kInitializing;
@@ -2209,6 +2261,7 @@ DiagnosticStatus LocalizationNode::build_state_status(const rclcpp::Time& now, b
           : 0.0;
   add_diagnostic_value(state_status, "state", state_name);
   add_diagnostic_value(state_status, "mode", is_mapping() ? "mapping" : "localization");
+  add_initial_pose_search_status_values(state_status);
   double position_std = last_output_ ? last_output_->position_std_m : 0.0;
   if (has_localizer) {
     const auto deviations = localizer_->latest_position_and_yaw_std();
@@ -2436,6 +2489,7 @@ std::string LocalizationNode::composed_last_error() const {
   if (is_preliminary_map_) append(kPreliminaryMapNote);
   append(mapping_recording_stopped_note_);
   if (localizer_) append(localizer_->last_error());
+  if (std::chrono::steady_clock::now() < initial_pose_search_note_until_) append(initial_pose_search_note_);
   return error_message;
 }
 

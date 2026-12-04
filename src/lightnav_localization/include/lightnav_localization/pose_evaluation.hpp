@@ -40,6 +40,10 @@ struct PoseEvaluationMapCrop {
 PoseEvaluationMapCrop crop_map_for_pose_evaluation(const PointList& map_points, const Eigen::Vector2d& center,
                                                    bool should_collect_target_points);
 
+// Low percentile of the finite heights of the points within kPoseEvaluationHeightRadiusM (horizontally) of
+// `center`: the ground there, below walls, trees and cars. nullopt with too few points.
+std::optional<double> estimate_ground_height(const PointList& points, const Eigen::Vector2d& center);
+
 // Height of the base in the map frame at the candidate: a low percentile of the map heights near (x, y) (the
 // ground there) minus the same percentile of the scan heights near the base (the ground below the base, seen
 // in the base frame). Without enough scan points near the base, the base is taken to be on the ground.
@@ -55,6 +59,7 @@ struct PoseEvaluationResult {
   double refined_dx_m = 0.0;  // refined - candidate, map frame
   double refined_dy_m = 0.0;
   double refined_dyaw_rad = 0.0;  // wrapped to [-pi, pi]
+  double refined_dz_m = 0.0;      // refined - start height (the initial pose search uses it, the service does not)
   bool is_converged = false;
   bool would_track = false;  // converged and inlier_ratio >= matcher.inlier_ratio_min
   double start_height_m = 0.0;

@@ -47,6 +47,7 @@ add_library(lightnav_localization_core
   src/visualization.cpp
   src/gyro_yaw.cpp
   src/pose_evaluation.cpp
+  src/initial_pose_search.cpp
   src/localizer.cpp)
 target_include_directories(lightnav_localization_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -62,7 +63,8 @@ target_link_libraries(lightnav_localization_core PUBLIC Eigen3::Eigen
   PRIVATE gtsam gtsam_unstable ${GeographicLib_LIBRARIES})
 target_compile_options(lightnav_localization_core PRIVATE -Wall -Wextra -Werror)
 
-add_library(lightnav_localization_node_lib src/localization_node.cpp src/localization_node_pose_evaluation.cpp)
+add_library(lightnav_localization_node_lib src/localization_node.cpp src/localization_node_pose_evaluation.cpp
+  src/localization_node_initial_pose_search.cpp)
 target_include_directories(lightnav_localization_node_lib PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
@@ -111,7 +113,7 @@ if(BUILD_TESTING)
                     corrector state_machine lidar_odometry localizer match_information
                     performance_large initial_alignment global_initialization point_cloud_extraction mapping
                     visualization map_build_allocation loop_closure gyro_yaw keyframe_clouds map_library
-                    pose_evaluation)
+                    pose_evaluation initial_pose_search)
     add_executable(test_${test_name} test/test_${test_name}.cpp)
     target_link_libraries(test_${test_name} lightnav_localization_core GTest::gtest GTest::gtest_main)
     target_compile_options(test_${test_name} PRIVATE -Wall -Wextra -Werror)
@@ -157,6 +159,17 @@ if(BUILD_TESTING)
       --gtest_output=xml:${AMENT_TEST_RESULTS_DIR}/${PROJECT_NAME}/test_localization_node_pose_evaluation.gtest.xml
     GENERATE_RESULT_FOR_RETURN_CODE_ZERO
     TIMEOUT 180)
+
+  # Issue #141: ~/set_initial_pose searches around the placed pose. A binary of its own for the same reason.
+  add_executable(test_localization_node_initial_pose_search test/test_localization_node_initial_pose_search.cpp)
+  target_link_libraries(test_localization_node_initial_pose_search
+    lightnav_localization_node_lib GTest::gtest GTest::gtest_main)
+  target_compile_options(test_localization_node_initial_pose_search PRIVATE -Wall -Wextra -Werror)
+  ament_add_test(test_localization_node_initial_pose_search
+    COMMAND $<TARGET_FILE:test_localization_node_initial_pose_search>
+      --gtest_output=xml:${AMENT_TEST_RESULTS_DIR}/${PROJECT_NAME}/test_localization_node_initial_pose_search.gtest.xml
+    GENERATE_RESULT_FOR_RETURN_CODE_ZERO
+    TIMEOUT 240)
 
   find_package(ament_cmake_pytest REQUIRED)
   ament_add_pytest_test(test_pose_adapter_acceptance test/test_pose_adapter_acceptance.py)

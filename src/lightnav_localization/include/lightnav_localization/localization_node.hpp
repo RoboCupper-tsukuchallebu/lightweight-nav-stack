@@ -4,6 +4,7 @@
 
 #include <Eigen/Geometry>
 #include <builtin_interfaces/msg/time.hpp>
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
@@ -38,6 +39,7 @@
 #include "lightnav_localization/gps_input.hpp"
 #include "lightnav_localization/gyro_yaw.hpp"
 #include "lightnav_localization/initial_alignment.hpp"
+#include "lightnav_localization/initial_pose_search.hpp"
 #include "lightnav_localization/localizer.hpp"
 #include "lightnav_localization/map_builder.hpp"
 #include "lightnav_localization/map_metadata.hpp"
@@ -86,6 +88,10 @@ class LocalizationNode : public rclcpp_lifecycle::LifecycleNode {
   }
   // Issue #140: called at the start of every ~/evaluate_initial_pose worker (on the worker thread), to hold it.
   void set_pose_evaluation_hook_for_test(std::function<void()> hook) { pose_evaluation_hook_for_test_ = std::move(hook); }
+  // Issue #141: called at the start of every initial pose search worker (on the worker thread), to hold it.
+  void set_initial_pose_search_hook_for_test(std::function<void()> hook) {
+    initial_pose_search_hook_for_test_ = std::move(hook);
+  }
   void inject_optimization_failure_for_test() {
     if (localizer_) localizer_->inject_optimization_failure_for_test();
   }
@@ -139,6 +145,36 @@ class LocalizationNode : public rclcpp_lifecycle::LifecycleNode {
   void poll_pose_evaluation();
   // Waits for a running evaluation and answers it with success = false (deactivate / cleanup / shutdown).
   void abort_pose_evaluation(const std::string& reason);
+  // Issue #141 (localization_node_initial_pose_search.cpp): ~/set_initial_pose looks for the real pose around the
+  // placed one before the localization starts. The placed pose is only held (initialization is withheld) until the
+  // search ends; a hit replaces it, anything else (no hit, time limit, no scan) starts from the placed pose.
+  // The search runs on a worker thread that only reads copies made here, so the node keeps answering meanwhile.
+  struct InitialPoseSearchOutput {
+    InitialPoseSearchResult result;
+    PreparedTarget target;  // the target it matched against (kept for the next evaluation or search nearby)
+    Eigen::Vector2d target_center = Eigen::Vector2d::Zero();
+    bool is_reused_target = false;
+  };
+  // Starts waiting for the search for the pose that handle_set_initial_pose just stored.
+  void begin_initial_pose_search();
+  // Forgets a pending search (reload_map, a new initial pose, cleanup) and tells a running worker to stop; its answer
+  // is dropped.
+  void cancel_initial_pose_search();
+  bool is_initial_pose_search_running() const { return initial_pose_search_future_.valid(); }
+  // Launches the worker when the placed pose waits, a fresh scan is there and nothing else runs.
+  void maybe_start_initial_pose_search();
+  // Applies the answer of a finished worker, and gives up (starts from the placed pose) once the deadline passed
+  // with no worker running. Called by handle_watchdog.
+  void poll_initial_pose_search();
+  // Ends the wait: a hit moves the held pose, then the localization starts (or waits for the yaw alignment).
+  void finish_initial_pose_search(const InitialPoseSearchResult& result);
+  // Waits for a running worker and forgets the search (deactivate / cleanup / shutdown).
+  void abort_initial_pose_search();
+  // The wheel odometry pose of the scan that the running search matched, to carry its result to the present.
+  std::optional<Eigen::Isometry3d> odometry_at_stamp(double stamp_sec) const;
+  // The inlier ratio a hit needs: initial_pose_search_inlier_ratio_min, or map_inlier_ratio_min when that is 0.
+  double effective_initial_pose_search_inlier_ratio_min() const;
+  void add_initial_pose_search_status_values(diagnostic_msgs::msg::DiagnosticStatus& status) const;
   void handle_reload_map(const std::shared_ptr<std_srvs::srv::Trigger::Request> request,
                          std::shared_ptr<std_srvs::srv::Trigger::Response> response);
   // Loads map_file / map_yaml again and restarts the localization on it (reload_map, use_map).
@@ -281,6 +317,11 @@ class LocalizationNode : public rclcpp_lifecycle::LifecycleNode {
   // The position was placed with ~/set_initial_pose (Issue #138: the yaw search must not move it).
   bool initial_position_from_service_ = false;
   bool set_initial_pose_keeps_position_ = true;
+  // Issue #141: ~/set_initial_pose searches around the placed pose (initial_pose_search_* parameters).
+  bool is_initial_pose_search_enabled_ = true;
+  InitialPoseSearchParameters initial_pose_search_parameters_;
+  double initial_pose_search_time_limit_sec_ = 8.0;
+  double initial_pose_search_inlier_ratio_min_ = 0.0;  // 0: map_inlier_ratio_min, the TRACKING criterion
   bool mapping_has_gps_origin_ = false;
   bool mapping_interrupted_ = false;
   // Keyframe count right after a successful save_map call (Issue #43 D7 (2)).
@@ -334,6 +375,23 @@ class LocalizationNode : public rclcpp_lifecycle::LifecycleNode {
   Eigen::Vector2d pose_evaluation_target_center_ = Eigen::Vector2d::Zero();
   std::uint64_t pose_evaluation_target_generation_ = 0;
   std::function<void()> pose_evaluation_hook_for_test_;
+
+  // Initial pose search (Issue #141). Only the executor thread touches these; the worker gets copies.
+  bool is_initial_pose_search_pending_ = false;  // the placed pose is held until the search ends
+  std::chrono::steady_clock::time_point initial_pose_search_deadline_;
+  std::uint64_t initial_pose_search_request_id_ = 0;  // incremented by every new initial pose and every cancel
+  std::future<InitialPoseSearchOutput> initial_pose_search_future_;
+  // Set by cancel_initial_pose_search so that a running worker ends at its next check (not to hold the CPU for a pose
+  // that is already replaced); one flag per worker.
+  std::shared_ptr<std::atomic<bool>> initial_pose_search_cancel_flag_;
+  std::uint64_t initial_pose_search_future_request_id_ = 0;
+  std::uint64_t initial_pose_search_future_map_generation_ = 0;
+  double initial_pose_search_scan_stamp_sec_ = 0.0;  // the scan the running worker matches
+  std::optional<Eigen::Isometry3d> initial_pose_search_scan_odometry_;  // wheel odometry pose at that stamp
+  std::string initial_pose_search_note_;  // what the last search did; shown in last_error for a while
+  std::chrono::steady_clock::time_point initial_pose_search_note_until_;
+  std::optional<InitialPoseSearchResult> last_initial_pose_search_result_;
+  std::function<void()> initial_pose_search_hook_for_test_;
 
   // Wheel input and the node-side buffer used for initial alignment/debug deskew.
   bool has_wheel_odom_ = false;
