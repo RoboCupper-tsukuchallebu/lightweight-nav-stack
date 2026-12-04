@@ -194,24 +194,28 @@ void LocalizationNode::finish_initial_pose_search(const InitialPoseSearchResult&
     Eigen::Isometry3d found = Eigen::Isometry3d::Identity();
     found.translation() = Eigen::Vector3d(result.pose.x, result.pose.y, result.height_m);
     found.linear() = Eigen::AngleAxisd(result.pose.yaw_rad, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    const Eigen::Isometry3d found_at_scan = found;
     // The pose was found for the scan, which is older than now (the wait for the scan and the search take seconds, and
     // a rosbag keeps playing): carry it to the present by the wheel odometry since the scan.
     std::string carried_text;
     if (initial_pose_search_scan_odometry_ && has_wheel_odom_) {
       const Eigen::Isometry3d motion_since_scan = initial_pose_search_scan_odometry_->inverse() * last_odom_to_base_;
       found = found * motion_since_scan;
-      carried_text = ", carried " + format_fixed(motion_since_scan.translation().head<2>().norm(), 2) +
+      carried_text = ", started at (" + format_fixed(found.translation().x(), 2) + ", " + format_fixed(found.translation().y(), 2) +
+                     ") after carrying it " + format_fixed(motion_since_scan.translation().head<2>().norm(), 2) +
                      " m by the wheel odometry since the scan";
     }
     initial_position_ = found.translation();
     initial_yaw_ = yaw_of_pose(found);
     initial_position_from_gps_ = false;
-    const double moved_m = (found.translation().head<2>() - placed_position.head<2>()).norm();
+    // How far the search moved the placed pose (at the time of the scan, before the robot's own motion is added).
+    const double found_yaw = yaw_of_pose(found_at_scan);
+    const double moved_m = (found_at_scan.translation().head<2>() - placed_position.head<2>()).norm();
     const double turned_deg =
-        std::abs(std::atan2(std::sin(*initial_yaw_ - placed_yaw), std::cos(*initial_yaw_ - placed_yaw))) * kDegreesPerRadian;
+        std::abs(std::atan2(std::sin(found_yaw - placed_yaw), std::cos(found_yaw - placed_yaw))) * kDegreesPerRadian;
     initial_pose_search_note_ = "initial pose search: moved the placed pose by " + format_fixed(moved_m, 1) + " m and " +
-                                format_fixed(turned_deg, 0) + " deg to (" + format_fixed(found.translation().x(), 2) + ", " +
-                                format_fixed(found.translation().y(), 2) + "), yaw " + format_fixed(*initial_yaw_, 3) +
+                                format_fixed(turned_deg, 0) + " deg to (" + format_fixed(found_at_scan.translation().x(), 2) + ", " +
+                                format_fixed(found_at_scan.translation().y(), 2) + "), yaw " + format_fixed(found_yaw, 3) +
                                 " rad (inlier ratio " + format_fixed(result.inlier_ratio, 2) + ", criterion " +
                                 format_fixed(criterion, 2) + ")";
     RCLCPP_INFO(get_logger(), "%s; %s%s", initial_pose_search_note_.c_str(), effort.c_str(), carried_text.c_str());
