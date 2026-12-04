@@ -256,11 +256,16 @@ LOST に入ったときは WARN のログを出す。`false` にすると従来�
 
 - **「戻った直後」とみなす条件**（どれか）: 車輪が `wheel_timeout_s` を超えて空いた／スキャンが `scan_timeout_s` を超えて空いた
   （状態が `INPUT_STALE` になった、またはスキャンの時間切れを見た）。
-- **通常に戻す条件**: 地図照合が 1 回受理されたとき。受理されるまでは、入力が戻ってから何秒経っても元の幅のまま。
-  `~/set_initial_pose`（`Localizer::initialize`）でも戻る。
+- **通常に戻す条件**（どれか）:
+  - 地図照合が 1 回受理されたとき。
+  - 守りの中で、地図照合が続けて `map_gate_widen_after_rejections` 回（既定 10。`match_rate_hz` 2 Hz で約 5 s）棄却されたとき。
+    棄却の理由（収束しない・inlier 率・並進ゲート・回転ゲート）は区別せず数える。受理されれば解けるので「続けて」は
+    受理が無いまま、という意味。入力が再び途切れたら数え直す。odom が元の幅を超えてずれていると、照合は並進ゲートで
+    棄却され続け、受理で解ける道が無い。この回数で解けば、広げた幅（`max(1, 3σ)` 倍）で照合できる。
+  - `~/set_initial_pose`（`Localizer::initialize`）。
 - **今までの広げ方との区別**: 入力は途切れず、照合だけが長く失敗して `ODOM_ONLY` が続いた場合は、守りが立たず今までどおり広げる。
   区別の根拠は入力の時間切れだけで、照合の失敗や σ の大きさでは区別しない。
-- 受理されないまま `ODOM_ONLY` の上限（距離・時間）を超えると `LOST` になり、LOST からの復帰も元の幅で照合する。
+- 守りが解けたあとも受理されないまま `ODOM_ONLY` の上限（距離・時間）を超えると `LOST` になり、LOST からの復帰も元の幅で照合する。
 
 ## 室内（GNSS 無し）
 
@@ -333,6 +338,7 @@ W-1 は既定で無効。スリップ判定の根拠は LiDAR の照合だけな
 | `map_vgicp_coarse_voxel_m` / `map_vgicp_coarse_correspondence_m` | 2.0 / 2.0 | 粗段のボクセル幅 / 対応点距離の上限（m） |
 | `map_max_correspondence_distance_m` / `map_max_iterations` | 1.0 / 30 | GICP または VGICP 細段の対応点距離上限（m） / 各段の反復回数上限 |
 | `map_inlier_ratio_min` / `map_gate_translation_m` / `map_gate_rotation_rad` | 0.5 / 1.0 / 0.2 | 事前地図照合 |
+| `map_gate_widen_after_rejections` | 10 | 入力が戻った直後の守り（受け入れ幅を広げない）の中で、地図照合が続けてこの回数棄却されたら守りを解く（Issue #146）。1 以上 |
 | `gps_std_m_by_status` | `[2.0, 1.0, 0.3]` | GST 無しの FIX / SBAS / GBAS |
 | `gps_min_status` | -1 | この `NavSatStatus` 未満の fix は `Localizer` に渡さない（-1 = 全部受ける）。`docker/config/robot.yaml` は 1（Float 以上）。Single（status 0）は初期化・mapping の原点・因子のどれにも使わず、棄却数にも数えない |
 | `gps_min_interval_s` | 0.0 | 前回 `Localizer` に渡した fix の `header.stamp` からこの秒数未満の fix を捨てる（0 = 間引かない）。`robot.yaml` は 1.0（受信機の 5 Hz を 1 Hz に） |

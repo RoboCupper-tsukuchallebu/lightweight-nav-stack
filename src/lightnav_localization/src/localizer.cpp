@@ -170,10 +170,28 @@ struct Localizer::Implementation {
   // 広がるので、前のスキャンが途切れる前のままだと、途切れていた間に進んだ分だけ幅が広がってしまう。
   // 戻った最初のスキャンでは、距離の起点を今の odom に置き直して元の幅で見る（レビュー高 1）。
   bool is_scan_distance_origin_stale = false;
+  // is_recovering_from_input_loss の間に、地図照合が続けて棄却された回数。入力が途切れるたびに数え直す。
+  int consecutive_map_rejections_in_recovery = 0;
 
   void note_input_loss() {
     is_recovering_from_input_loss = true;
     is_scan_distance_origin_stale = true;
+    consecutive_map_rejections_in_recovery = 0;
+  }
+
+  void release_input_loss_recovery() {
+    is_recovering_from_input_loss = false;
+    consecutive_map_rejections_in_recovery = 0;
+  }
+
+  // 戻った直後の守りの中で棄却が続くのは、odom が元の幅を超えてずれている場合。守りを解かないと、受理されないまま
+  // ODOM_ONLY の上限まで続くので、棄却が map_gate_widen_after_rejections 回続いたら守りを解く。
+  void note_map_rejection() {
+    if (!is_recovering_from_input_loss) return;
+    ++consecutive_map_rejections_in_recovery;
+    if (consecutive_map_rejections_in_recovery >= parameters.map_gate_widen_after_rejections) {
+      release_input_loss_recovery();
+    }
   }
 
   Eigen::Isometry3d last_scan_odom_for_gate = Eigen::Isometry3d::Identity();
@@ -423,10 +441,11 @@ struct Localizer::Implementation {
       else if (result.inlier_ratio < parameters.map_matcher.inlier_ratio_min) ++map_match_statistics.rejected_inlier_total;
       else if (difference.translation().norm() > parameters.map_matcher.gate_translation_m * gate_scale) ++map_match_statistics.rejected_translation_gate_total;
       else ++map_match_statistics.rejected_rotation_gate_total;
+      note_map_rejection();
       return;
     }
     ++map_match_statistics.accepted_total;
-    is_recovering_from_input_loss = false;
+    release_input_loss_recovery();
     graph->add_map_factor(node_index, result.target_to_source,
                           information_from_hessian(result.information, parameters.map_information));
     last_map_sec = stamp;

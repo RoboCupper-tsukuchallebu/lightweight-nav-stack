@@ -40,6 +40,9 @@ struct LocalizerParameters {
   double keyframe_distance_m = 1.0;
   double keyframe_time_s = 1.0;
   double match_period_s = 0.5;
+  // 入力が戻った直後は照合の受け入れ幅を広げない（Issue #146）。その守りの中で、地図照合がこの回数続けて棄却されたら
+  // 守りを解き、通常の幅（ODOM_ONLY なら σ で広がる幅）に戻す。照合が 1 回受理されたときも解ける。1 以上。
+  int map_gate_widen_after_rejections = 10;
   double gps_keyframe_max_gap_s = 1.2;  // default keyframe interval 1.0 s + 0.2 s margin
   int gps_conflict_window = 10;
   double gps_conflict_ratio = 0.5;

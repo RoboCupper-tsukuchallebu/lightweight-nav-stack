@@ -135,6 +135,7 @@ struct Scenario {
   // この時刻以降の地図照合の統計（受け入れ幅の最大値・受理数・並進ゲートの棄却数・TRACKING になったか）を Report に取る。
   double observe_matches_from_sec = -1.0;
   double odom_only_max_s = StateMachineParameters{}.odom_only_max_s;
+  int map_gate_widen_after_rejections = LocalizerParameters{}.map_gate_widen_after_rejections;
   // この時刻以降は LiDAR オドメトリの照合を受け入れない。戻ったあと keyframe 間が車輪の因子だけになり、グラフの σ が
   // 途切れていた間の走行分だけ大きくなる（受け入れ幅を広げる量がこの σ で決まる）。
   double lidar_odometry_rejected_from_sec = std::numeric_limits<double>::infinity();
@@ -188,6 +189,8 @@ struct Report {
   bool saw_tracking_while_observed = false;
   std::size_t accepted_matches_while_observed = 0;
   std::size_t translation_gate_rejections_while_observed = 0;
+  // observe_matches_from_sec 以降で最初に地図照合が受理されたとき、そこまでに棄却された照合の数（全部の理由の合計）。
+  std::optional<std::size_t> rejections_before_first_acceptance_while_observed;
   std::optional<bool> is_first_lidar_odometry_match_accepted_while_observed;
   bool is_tracking_at_end = false;
   double wheel_only_end_error_m = 0.0;
@@ -243,6 +246,7 @@ Report run(const Scenario& scenario) {
   parameters.map_information.degeneracy_ratio = scenario.degeneracy_ratio;
   parameters.state.odom_only_max_distance_m = scenario.odom_only_max_distance_m;
   parameters.state.odom_only_max_s = scenario.odom_only_max_s;
+  parameters.map_gate_widen_after_rejections = scenario.map_gate_widen_after_rejections;
   parameters.state.lost_recovery_enabled = scenario.lost_recovery_enabled;
   parameters.map_submap_rebuild_distance_m = scenario.map_rebuild_distance_m;
   parameters.corrector.large_correction_threshold_m = scenario.large_correction_threshold_m;
@@ -402,14 +406,23 @@ Report run(const Scenario& scenario) {
       if (output && output->state == LocalizationState::kOdomOnly) ++report.odom_only_outputs_in_scan_gap;
     }
     const bool is_observing_matches = scenario.observe_matches_from_sec >= 0.0 && time_sec >= scenario.observe_matches_from_sec;
-    if (is_observing_matches) {
+    if (!is_observing_matches) {
+      // 観測を始める 1 つ前の時点の統計。観測を始めた時刻の最初のスキャンの照合も数えに入れるため、始まったあとには取らない。
+      matches_at_observation_start = localizer.map_match_statistics();
+    } else {
       const MapMatchStatistics statistics = localizer.map_match_statistics();
-      if (!matches_at_observation_start) matches_at_observation_start = statistics;
       report.max_gate_scale_while_observed = std::max(report.max_gate_scale_while_observed, statistics.last_gate_scale);
       report.accepted_matches_while_observed = statistics.accepted_total - matches_at_observation_start->accepted_total;
       report.translation_gate_rejections_while_observed =
           statistics.rejected_translation_gate_total - matches_at_observation_start->rejected_translation_gate_total;
       if (output && output->state == LocalizationState::kTracking) report.saw_tracking_while_observed = true;
+      if (report.accepted_matches_while_observed > 0 && !report.rejections_before_first_acceptance_while_observed) {
+        report.rejections_before_first_acceptance_while_observed =
+            (statistics.rejected_not_converged_total - matches_at_observation_start->rejected_not_converged_total) +
+            (statistics.rejected_inlier_total - matches_at_observation_start->rejected_inlier_total) +
+            (statistics.rejected_translation_gate_total - matches_at_observation_start->rejected_translation_gate_total) +
+            (statistics.rejected_rotation_gate_total - matches_at_observation_start->rejected_rotation_gate_total);
+      }
     }
     const double accepted_gps_stamp_sec = localizer.last_accepted_gps_stamp_sec();
     if (accepted_gps_stamp_sec >= 0.0 && accepted_gps_stamp_sec != previous_accepted_gps_stamp_sec) {
@@ -754,8 +767,12 @@ TEST(Localizer, ReturnsToTrackingAfterWheelGapAndInitialPose) {
 // 幅を広げる量はグラフの σ で決まる。σ は新しい keyframe が足されるまで増えないので、途切れている間に走った分の
 // 車輪の不確かさ（wheel_sigma_translation_per_m）を大きめにして、戻ったあとの 3σ が元の幅 1.0 m を超える状況にする。
 // 照合は戻った後ずっと真値の左 1.5 m に収束する（元の幅の外、広げた幅の内）。
+// 守りそのものを見る試験なので、棄却が続いたことによる解除（map_gate_widen_after_rejections）は効かない回数にしておく。
+constexpr int kNeverReleaseByRejections = 1000;
+
 Scenario input_loss_scenario() {
   Scenario scenario;
+  scenario.map_gate_widen_after_rejections = kNeverReleaseByRejections;
   scenario.is_gps_enabled = false;
   scenario.wheel_scale = 1.0;
   scenario.wheel_sigma_translation_per_m = 0.05;
@@ -871,6 +888,35 @@ TEST(Localizer, StillWidensTheGateAfterALongOdomOnlyWithoutAnInputLoss) {
               report.saw_tracking_while_observed);
   EXPECT_GT(report.max_gate_scale_while_observed, 1.5);
   EXPECT_GT(report.accepted_matches_while_observed, 0u);
+}
+
+// 戻った直後の守りの中で、地図照合が続けて N 回棄却されたら守りを解き、通常の（σ で広がる）幅に戻す。
+// 戻ったあとの照合は元の幅の外（1.5 m）にずれているので、N 回棄却されたあとの最初の照合が受理されるはず。
+// つまり受理までに棄却されるのはちょうど N 回で、N - 1 回では解けず、N 回で解ける。
+class ReleaseAfterRejectionsTest : public ::testing::TestWithParam<int> {};
+
+TEST_P(ReleaseAfterRejectionsTest, ReleasesTheGuardAfterExactlyThatManyConsecutiveRejectionsOnceTheScansCameBack) {
+  const int rejection_count = GetParam();
+  Scenario scenario = scan_loss_scenario();
+  scenario.map_gate_widen_after_rejections = rejection_count;
+  const Report report = run(scenario);
+  ASSERT_TRUE(report.rejections_before_first_acceptance_while_observed.has_value());
+  EXPECT_EQ(*report.rejections_before_first_acceptance_while_observed, static_cast<std::size_t>(rejection_count));
+  EXPECT_GT(report.max_gate_scale_while_observed, 1.5);  // 守りが解けて、幅が広がった
+  EXPECT_TRUE(report.saw_tracking_while_observed);
+}
+
+INSTANTIATE_TEST_SUITE_P(Localizer, ReleaseAfterRejectionsTest, ::testing::Values(1, 3, 10));
+
+TEST(Localizer, ReleasesTheGuardAfterTheDefaultNumberOfRejectionsWhenTheWheelOdometryComesBack) {
+  Scenario scenario = input_loss_scenario();
+  scenario.map_gate_widen_after_rejections = LocalizerParameters{}.map_gate_widen_after_rejections;
+  scenario.wheel_gap_begin_sec = 8.0;
+  scenario.wheel_gap_end_sec = 30.0;
+  scenario.observe_matches_from_sec = 30.0;
+  const Report report = run(scenario);
+  ASSERT_TRUE(report.rejections_before_first_acceptance_while_observed.has_value());
+  EXPECT_EQ(*report.rejections_before_first_acceptance_while_observed, 10u);
 }
 
 // スキャンが戻って 1 回照合が受理されれば守りは終わる。元の幅の中の補正は戻った直後でも受け入れる。
