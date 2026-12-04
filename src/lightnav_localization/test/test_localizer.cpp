@@ -102,6 +102,7 @@ struct Scenario {
   double gps_off_begin_sec = -1.0;
   double gps_off_end_sec = -1.0;
   double odom_only_max_distance_m = 50.0;
+  bool lost_recovery_enabled = StateMachineParameters{}.lost_recovery_enabled;
   bool use_spec_course = false;
   bool has_real_map_hole = false;  // remove map points inside the hole instead of faking a failed match
   double wheel_scale = 1.05;
@@ -159,6 +160,7 @@ struct Report {
   bool saw_conflict = false;
   bool saw_lost = false;
   bool published_after_lost = false;
+  bool saw_tracking_after_lost = false;  // without initialize() in between
   bool is_tracking_at_end = false;
   double wheel_only_end_error_m = 0.0;
   bool published_after_reinitialize = false;
@@ -212,6 +214,7 @@ Report run(const Scenario& scenario) {
   parameters.graph.wheel_yaw_slip_threshold_rad = scenario.wheel_yaw_slip_threshold_rad;
   parameters.map_information.degeneracy_ratio = scenario.degeneracy_ratio;
   parameters.state.odom_only_max_distance_m = scenario.odom_only_max_distance_m;
+  parameters.state.lost_recovery_enabled = scenario.lost_recovery_enabled;
   parameters.map_submap_rebuild_distance_m = scenario.map_rebuild_distance_m;
   parameters.corrector.large_correction_threshold_m = scenario.large_correction_threshold_m;
   parameters.corrector.slew_rps = scenario.correction_slew_rps;
@@ -409,6 +412,9 @@ Report run(const Scenario& scenario) {
     report.saw_conflict |= output->is_gps_conflict;
     if (time_sec > scenario.map_hole_end_sec && output->state == LocalizationState::kTracking) report.saw_tracking_after_hole = true;
     report.is_tracking_at_end = output->state == LocalizationState::kTracking;
+    if (report.saw_lost && !has_reinitialized && output->state == LocalizationState::kTracking) {
+      report.saw_tracking_after_lost = true;
+    }
   }
   report.gps_time_gap_rejection_count = localizer.gps_time_gap_rejection_count();
   const int gps_accepted_count = report.gps_accepted_by_interval[0] +
@@ -526,6 +532,43 @@ TEST(Localizer, OdomOnlyBecomesLostAndStopsPublishing) {
   scenario.odom_only_max_distance_m = 8.0;
   const Report report = run(scenario);
   EXPECT_TRUE(report.saw_odom_only);
+  EXPECT_TRUE(report.saw_lost);
+  EXPECT_FALSE(report.published_after_lost);
+}
+
+// Issue #138: the map match keeps running while LOST, around the estimate the wheel odometry carried on.
+// The matcher finds nothing from 3 s to 20 s (about 10 m), which is beyond the 4 m ODOM_ONLY limit.
+Scenario lost_in_a_map_hole_scenario() {
+  Scenario scenario;
+  scenario.is_gps_enabled = false;
+  scenario.odom_only_max_distance_m = 4.0;
+  scenario.map_hole_begin_sec = 3.0;
+  scenario.map_hole_end_sec = 20.0;
+  scenario.stop_sec = 30.0;
+  return scenario;
+}
+
+TEST(Localizer, LeavesLostWhenTheMapMatchesAgain) {
+  const Report report = run(lost_in_a_map_hole_scenario());
+  EXPECT_TRUE(report.saw_lost);
+  EXPECT_TRUE(report.published_after_lost);
+  EXPECT_TRUE(report.saw_tracking_after_lost);
+  EXPECT_TRUE(report.is_tracking_at_end);
+  EXPECT_LT(report.final_position_error_m, 0.3);
+}
+
+TEST(Localizer, StaysLostWhileTheMapMatchKeepsFailing) {
+  Scenario scenario = lost_in_a_map_hole_scenario();
+  scenario.map_hole_end_sec = 1e9;
+  const Report report = run(scenario);
+  EXPECT_TRUE(report.saw_lost);
+  EXPECT_FALSE(report.published_after_lost);
+}
+
+TEST(Localizer, StaysLostAfterTheMapMatchesAgainWhenRecoveryIsDisabled) {
+  Scenario scenario = lost_in_a_map_hole_scenario();
+  scenario.lost_recovery_enabled = false;
+  const Report report = run(scenario);
   EXPECT_TRUE(report.saw_lost);
   EXPECT_FALSE(report.published_after_lost);
 }

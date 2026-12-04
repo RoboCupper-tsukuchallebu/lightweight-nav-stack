@@ -488,6 +488,70 @@ TEST_F(LocalizationNodeTest, SetInitialPoseWithYawTracks) {
               position_error.norm());
 }
 
+// Issue #138: a position placed with ~/set_initial_pose without a yaw stays where it was placed. The yaw
+// search only decides the yaw; the first odom is at the placed position (the gated map match then slews it
+// at most 0.2 m/s), not at the translation the search found (the truth, 0.3 m away).
+namespace {
+constexpr double kPlacedOffsetM = 0.3;
+
+std::shared_ptr<SetInitialPose::Request> make_request_without_yaw(const Eigen::Vector3d& position) {
+  auto request = std::make_shared<SetInitialPose::Request>();
+  request->pose.header.frame_id = "map";
+  request->pose.pose.pose.position.x = position.x();
+  request->pose.pose.pose.position.y = position.y();
+  request->pose.pose.pose.position.z = position.z();
+  request->pose.pose.pose.orientation.w = 1.0;
+  request->pose.pose.covariance[35] = -1.0;  // yaw is not specified
+  return request;
+}
+}  // namespace
+
+class SetInitialPoseWithoutYawTest : public LocalizationNodeTest {
+ protected:
+  // Distance of the first published odom from the placed position, and its yaw error.
+  std::pair<double, double> first_odom_after_placing(rclcpp::NodeOptions options) {
+    create_node(options);
+    bring_up();
+    run_for(600ms, kInputWheel | kInputScans);
+    const Eigen::Vector3d placed_position = kTruthPosition + Eigen::Vector3d(kPlacedOffsetM, 0.0, 0.0);
+    auto future = set_initial_pose_client_->async_send_request(make_request_without_yaw(placed_position));
+    const double not_measured = std::numeric_limits<double>::infinity();
+    const bool is_answered = run_until(
+        [&future]() { return future.wait_for(0ms) == std::future_status::ready; }, 3000ms,
+        kInputWheel | kInputScans);
+    EXPECT_TRUE(is_answered);
+    if (!is_answered) return {not_measured, not_measured};
+    EXPECT_TRUE(future.get()->accepted);
+    const bool has_odom = run_until([this]() { return odom_count_ > 0; }, 10000ms, kInputWheel | kInputScans);
+    EXPECT_TRUE(has_odom) << "last_error: " << last_status_.last_error;
+    if (!has_odom) return {not_measured, not_measured};
+    const Eigen::Vector2d published(last_odom_.pose.pose.position.x, last_odom_.pose.pose.position.y);
+    const double yaw_error = std::abs(yaw_from_quaternion(last_odom_.pose.pose.orientation) - kTruthYaw);
+    return {(published - placed_position.head<2>()).norm(), yaw_error};
+  }
+};
+
+TEST_F(SetInitialPoseWithoutYawTest, KeepsThePlacedPositionByDefault) {
+  const auto [distance_from_placed_m, yaw_error_rad] =
+      first_odom_after_placing(make_options(map_file_.string(), map_yaml_.string()));
+  EXPECT_LT(distance_from_placed_m, 0.05);
+  EXPECT_LT(yaw_error_rad, 0.1);
+}
+
+TEST_F(SetInitialPoseWithoutYawTest, TakesTheSearchedPositionWhenSwitchedOff) {
+  rclcpp::NodeOptions options = make_options(map_file_.string(), map_yaml_.string());
+  options.append_parameter_override("set_initial_pose_keeps_position", false);
+  const auto [distance_from_placed_m, yaw_error_rad] = first_odom_after_placing(options);
+  EXPECT_GT(distance_from_placed_m, kPlacedOffsetM - 0.1);
+  EXPECT_LT(yaw_error_rad, 0.1);
+}
+
+TEST_F(LocalizationNodeTest, Issue138SwitchesDefaultToTheNewBehaviour) {
+  create_node(make_options(map_file_.string(), map_yaml_.string()));
+  EXPECT_TRUE(node_->get_parameter("lost_recovery_enabled").as_bool());
+  EXPECT_TRUE(node_->get_parameter("set_initial_pose_keeps_position").as_bool());
+}
+
 TEST_F(LocalizationNodeTest, ConfigureFailsWithInvalidGnssInputParameters) {
   create_node(make_gnss_options(3, 0.0));
   EXPECT_EQ(node_->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED);

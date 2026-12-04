@@ -182,6 +182,8 @@ class LocalizationNode : public rclcpp_lifecycle::LifecycleNode {
   void publish_output(const LocalizerOutput& output, const rclcpp::Time& stamp,
                       const Eigen::Isometry3d& odom_to_base);
   void publish_status();
+  // Logs entering LOST and leaving it without a new initial pose, and counts the recoveries (Issue #138).
+  void log_lost_transition(LocalizationState previous, LocalizationState current);
   void publish_aligned_scan(const PointList& points_in_base, const rclcpp::Time& stamp);
   diagnostic_msgs::msg::DiagnosticStatus build_gnss_status(bool has_localizer) const;
   diagnostic_msgs::msg::DiagnosticStatus build_state_status(const rclcpp::Time& now, bool has_localizer);
@@ -258,6 +260,9 @@ class LocalizationNode : public rclcpp_lifecycle::LifecycleNode {
   std::optional<Eigen::Vector3d> initial_position_;
   std::optional<double> initial_yaw_;
   bool initial_position_from_gps_ = false;
+  // The position was placed with ~/set_initial_pose (Issue #138: the yaw search must not move it).
+  bool initial_position_from_service_ = false;
+  bool set_initial_pose_keeps_position_ = true;
   bool mapping_has_gps_origin_ = false;
   bool mapping_interrupted_ = false;
   // Keyframe count right after a successful save_map call (Issue #43 D7 (2)).
@@ -314,6 +319,8 @@ class LocalizationNode : public rclcpp_lifecycle::LifecycleNode {
   rclcpp::Time last_diagnostics_publish_time_;
   bool has_diagnostics_publish_time_ = false;
   LocalizationState last_status_state_ = LocalizationState::kInitializing;
+  std::size_t lost_recoveries_total_ = 0;  // LOST left by a map match or GPS fix (Issue #138)
+  bool is_lost_since_initialization_ = false;  // LOST and not yet left again
   rclcpp::Time last_status_publish_time_;
   bool has_status_publish_time_ = false;
 

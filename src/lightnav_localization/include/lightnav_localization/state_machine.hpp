@@ -12,6 +12,9 @@ struct StateMachineParameters {
   double wheel_timeout_s = 0.2;
   double scan_timeout_s = 0.5;
   double gps_timeout_s = 3.0;
+  // true: LOST is decided again on every update, so an accepted map match (TRACKING) or GPS fix
+  // (GPS_ONLY) leaves it without a new initial pose (Issue #138). false: LOST latches until reset().
+  bool lost_recovery_enabled = true;
 };
 
 struct StateInputs {
@@ -27,7 +30,8 @@ struct StateInputs {
   bool allow_uncertain_map_tracking = false;  // temporary localizer policy pending field trials
 };
 
-// LOST latches until reset(); output is withheld in INITIALIZING, LOST and INPUT_STALE.
+// LOST latches until reset() only when lost_recovery_enabled is false; otherwise it is left with the same
+// rules that lead into TRACKING and GPS_ONLY. Output is withheld in INITIALIZING, LOST and INPUT_STALE.
 class StateMachine {
  public:
   explicit StateMachine(const StateMachineParameters& parameters) : parameters_(parameters) {}
@@ -36,7 +40,9 @@ class StateMachine {
   void reset() { state_ = LocalizationState::kInitializing; is_started_ = false; }
 
   LocalizationState update(const StateInputs& inputs) {
-    if (!is_started_ || state_ == LocalizationState::kLost) return state_;
+    if (!is_started_) return state_;
+    const bool is_latched_lost = state_ == LocalizationState::kLost && !parameters_.lost_recovery_enabled;
+    if (is_latched_lost) return state_;
     if (inputs.now_sec - inputs.last_wheel_sec > parameters_.wheel_timeout_s ||
         (inputs.requires_scans && inputs.now_sec - inputs.last_scan_sec > parameters_.scan_timeout_s)) {
       return state_ = LocalizationState::kInputStale;

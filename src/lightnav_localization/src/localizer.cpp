@@ -704,7 +704,7 @@ Localizer::Localizer(const LocalizerParameters& parameters, const PointList& map
 Localizer::~Localizer() = default;
 
 void Localizer::initialize(const Eigen::Isometry3d& map_to_base) {
-  // Full reset (also the way out of LOST): graph, queues, sub-map, state machine and slew.
+  // Full reset (a way out of LOST besides a map match or GPS fix, Issue #138): graph, queues, sub-map, state machine and slew.
   auto fresh = std::make_unique<Implementation>(implementation_->parameters, implementation_->map_points,
                                                 implementation_->gps_origin);
   fresh->map_match_hook = implementation_->map_match_hook;

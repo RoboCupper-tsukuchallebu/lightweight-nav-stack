@@ -171,6 +171,20 @@ while reader.has_next():
 2. 向き: service に yaw があればそれ。無ければ静止スキャンを `init_scan_count` 個ため、
    `init_yaw_step_deg` 刻みの粗照合 → 精照合を行い、`init_inlier_ratio_min` 以上で採用する。
 3. 失敗・TF 待ち・GPS 待ちの間は `INITIALIZING` のまま `last_error` を出す。odom は出さない。
+4. `~/set_initial_pose` で置いた姿勢は、地図との探索でずらさない（Issue #138）。
+   - yaw あり: 探索をせず、置いた姿勢から `ODOM_ONLY` で始める。そのあとは走行中と同じ、ゲート付きの地図照合
+     （`map_gate_translation_m` / `map_gate_rotation_rad`）が局所で微調整する。照合が基準を満たさなければ、置いた姿勢のまま `ODOM_ONLY` で進む。
+   - yaw 未指定: 向きが無いので 2 の探索で yaw を決める。`set_initial_pose_keeps_position: true`（既定）では
+     **探索の yaw だけを使い、位置は置いた位置のまま**にする。false にすると、従来どおり探索の精照合で動いた位置も使う。
+   - GNSS からの自動の初期化は従来どおり、探索の位置と yaw を使う。
+
+## LOST からの復帰（Issue #138）
+
+`lost_recovery_enabled: true`（既定）では LOST をラッチしない。LOST の間も scan の処理と地図照合は続き、
+照合は odom で進めた最後の推定の近く（走行中と同じゲート）で行う。照合が TRACKING の基準を満たすと `TRACKING`、
+GNSS の fix が受理されて GPS_ONLY の条件を満たすと `GPS_ONLY` に戻り、odom の出力を再開する。
+戻ったときは INFO のログ（`left LOST for ...`）を出し、`/diagnostics` の state に `lost_recoveries_total` を数える。
+LOST に入ったときは WARN のログを出す。`false` にすると従来どおり、`~/set_initial_pose`（`Localizer::initialize`）まで LOST のまま。
 
 入力途絶はタイマで `Localizer::poll_state` を呼んで判定する。`/wheel/odom` が
 `wheel_timeout_s` 途絶すると odom の出版を止め、status を `INPUT_STALE` にする。
@@ -252,6 +266,8 @@ W-1 は既定で無効。スリップ判定の根拠は LiDAR の照合だけな
 | `gps_gate_mahalanobis` / `gps_trusted_std_m` / `gps_absolute_gate_m` | 3.0 / 0.3 / 2.0 | GPS ゲート |
 | `correction_slew_mps` / `correction_slew_rps` / `large_correction_threshold_m` | 0.2 / 0.1 / 1.0 | 補正の平滑化 |
 | `tracking_window_s` / `lost_position_std_m` | 5.0 / 2.0 | 状態判定 |
+| `lost_recovery_enabled` | true | LOST をラッチせず、地図照合か GNSS で戻る（「LOST からの復帰」）。false で従来の、再初期化まで LOST のまま |
+| `set_initial_pose_keeps_position` | true | yaw 未指定の `~/set_initial_pose` で、探索の yaw だけを使い位置は置いたまま（「初期位置合わせ」の 4）。false で探索の位置も使う |
 | `odom_only_max_distance_m` / `odom_only_max_s` / `drift_rate` | 50 / 60 / 0.02 | ODOM_ONLY の上限。**`mode: mapping` では無効**（この 2 つで LOST にしない。D5） |
 
 VGICP は対象点のボクセルと隣接する 26 ボクセルを探索するため、対応距離を大きくしても探索範囲はボクセル幅で制限される。VGICP のインライア率は距離条件を満たすボクセル対応がある入力点の割合で、GICP の点同士の対応率とは異なる。`map_inlier_ratio_min` は方式ごとに調整する。
