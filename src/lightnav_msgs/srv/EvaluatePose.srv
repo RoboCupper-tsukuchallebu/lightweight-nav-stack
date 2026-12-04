@@ -1,0 +1,12 @@
+# 初期位置の候補を、今のスキャンで地図に照合して評価する（Issue #140）。状態・推定・odom・地図は変えない（読むだけ）。
+float64 x            # map frame, m
+float64 y
+float64 yaw          # rad
+---
+bool success         # false = could not evaluate (message says why); NOT "bad pose"
+string message
+float32 inlier_ratio # same definition as LocalizationStatus.last_inlier_ratio
+float32 refined_dx   # local refinement result minus request (map frame, m)
+float32 refined_dy
+float32 refined_dyaw # rad, wrapped to [-pi, pi]
+bool would_track     # inlier_ratio passes the TRACKING criterion (map_inlier_ratio_min) and the refinement converged

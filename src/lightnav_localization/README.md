@@ -163,6 +163,7 @@ while reader.has_next():
 | `~/save_map` | `std_srvs/Trigger` | 既定 | mapping モードだけ。3 段階で `<saved_maps_dir>/map-YYYYMMDD-HHMM/` に保存する（`map_output_dir` は上書きしない。`loop_closure_enabled` が真ならループ閉じ込みも行う。詳細は冒頭）。成功するとその後のキーフレームの記録を止める（続きを記録するには mapping を起動し直す）。応答はループ閉じ込みが終わるまで返らない |
 | `~/save_map_with_options` | `lightnav_msgs/SaveMap` | 既定 | mapping モードだけ。`name` を付けて別に保存するか、`overwrite: true` で今の地図を退避してから `map_output_dir` に保存する（「保存先と『この地図を使う』」） |
 | `~/use_map` | `lightnav_msgs/UseMap` | 既定 | localization モードだけ。保存した地図を `map_file` のディレクトリに入れて読み直す（今の地図は退避する） |
+| `~/evaluate_initial_pose` | `lightnav_msgs/EvaluatePose` | 既定 | localization モードで active のときだけ。初期位置の候補 (x, y, yaw) を今のスキャンで地図に照合して評価する。状態は変えない（「初期位置の候補の評価」） |
 
 ## 初期位置合わせ（localization モード）
 
@@ -177,6 +178,35 @@ while reader.has_next():
    - yaw 未指定: 向きが無いので 2 の探索で yaw を決める。`set_initial_pose_keeps_position: true`（既定）では
      **探索の yaw だけを使い、位置は置いた位置のまま**にする。false にすると、従来どおり探索の精照合で動いた位置も使う。
    - GNSS からの自動の初期化は従来どおり、探索の位置と yaw を使う。
+
+## 初期位置の候補の評価（Issue #140）
+
+`~/evaluate_initial_pose`（`/localization_node/evaluate_initial_pose`、`lightnav_msgs/EvaluatePose`）は、ビューアが
+`set_initial_pose` を送る前に、置こうとしている位置・向きで照合が当たるかを返す。
+
+- **読むだけ**: 状態・推定・odom・TF・地図を変えない。未初期化でも、`TRACKING` 中でも、LOST 中でも呼べる。
+- **入力**: `x`・`y`（`map` 座標、m）・`yaw`（rad）。高さは要求に無いので、地図の (x, y) の周り 8 m の点の高さの
+  低い方から 10 % の値（地面）から、最新のスキャンの base の周り 8 m の点の同じ値（base 座標で見た地面）を引いて決める
+  （base が地面の上のどの高さにあっても合う。スキャンに近くの点が無ければ base は地面の上とみなす）。
+- **照合**: 最新の deskew 済みスキャン（base 座標）を `voxel_size_m` で間引き、地図を (x, y) の周り 100 m で切り出した
+  的に、走行中の地図照合と同じ `map_match_method` と `map_*` のパラメータで、その姿勢から局所の GICP / VGICP を 1 回かける。
+  ゲート（`map_gate_*`）はかけない。
+- **応答**:
+  - `success: false` は「評価できなかった」（`message` に理由）。悪い姿勢という意味ではない。理由は `localization node is not active`・
+    mapping モード・`busy`（直前の評価がまだ終わっていない）・非有限の入力・地図が無い・スキャンがまだ無い / 1 秒より古い・
+    (x, y) の近くに地図の点が無い・評価中に地図が変わった（`reload_map` / `use_map`）・評価中に deactivate された、など。
+  - `inlier_ratio`: `LocalizationStatus.last_inlier_ratio` と同じ定義（対応が取れたスキャン点の割合）。
+  - `refined_dx`・`refined_dy`・`refined_dyaw`: 局所で合わせた結果 − 要求（`map` 座標。yaw は [-π, π]）。
+    収束しなかったときは 0。
+  - `would_track`: 収束し、`inlier_ratio` が `map_inlier_ratio_min` 以上（`TRACKING` の照合の基準）。
+- **重さ**: 照合は別スレッドで走り、応答は終わってから返す（遅延応答）。その間もノードはスキャン・車輪・TF を処理し続ける。
+  1 つ走っている間の次の要求は `busy` で断る。地図の切り出し（地図全体を 1 回なめる）だけはノードのスレッドで行う。
+  的は切り出した中心から `map_submap_rebuild_distance_m` 以内の候補では使い回す（走行中の地図照合と同じ規則）。
+- **呼び方**（例）:
+
+  ```bash
+  ros2 service call /localization_node/evaluate_initial_pose lightnav_msgs/srv/EvaluatePose "{x: 5.0, y: 0.0, yaw: 0.7}"
+  ```
 
 ## LOST からの復帰（Issue #138）
 
@@ -457,7 +487,9 @@ NaN 入り点群・`/wheel/odom`・`/gps/fix`・静的 TF を流し、GPS + 未�
 `TRACKING`、`set_initial_pose`、入力途絶（G）、出力の契約（N）、地図ファイル無しの
 configure 失敗に加え、室内（GNSS 無し）の mapping（`gps_topic` を別名にして `/gps/fix` に fix を流しても原点が
 GNSS にならない、始点が原点・yaw 0・前進が +x・`has_gps_origin: false`）と、原点の無い地図 + `set_initial_pose`
-での `TRACKING` の維持を確認する。`test_initial_alignment` / `test_point_cloud_extraction` が
+での `TRACKING` の維持を確認する。`test_localization_node_pose_evaluation` が `~/evaluate_initial_pose` の拒否（非 active・mapping・スキャン無し・
+非有限・`busy`・評価中の deactivate）、当たりの値、`TRACKING` 中に呼んでも状態と odom が変わらず odom が出続けることを、
+`test_pose_evaluation` が高さの決め方と局所の照合の値を確認する。`test_initial_alignment` / `test_point_cloud_extraction` が
 純ロジックと非有限点の除去を単体で確認する。
 
 bag の再生で mapping するツールは [`tools/bag_replay`](../../tools/bag_replay/README.md)（`replay` Docker ターゲット）。

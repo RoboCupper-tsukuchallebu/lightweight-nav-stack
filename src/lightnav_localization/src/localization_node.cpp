@@ -801,6 +801,7 @@ bool LocalizationNode::load_map_data(std::string& error) {
   }
 
   map_points_ = std::move(loaded_points);
+  ++map_generation_;  // the evaluation target of ~/evaluate_initial_pose was cut from the previous map
   map_metadata_ = loaded_metadata;
   gps_origin_ = loaded_origin;
   gps_converter_ = std::move(loaded_converter);
@@ -865,6 +866,9 @@ void LocalizationNode::reset_runtime_state() {
   imu_frame_.clear();
   has_imu_expected_up_axis_ = false;
   last_imu_tf_attempt_sec_ = kNeverSec;
+  latest_evaluation_scan_.reset();
+  latest_evaluation_scan_stamp_sec_ = 0.0;
+  pose_evaluation_target_.reset();
 }
 
 bool LocalizationNode::is_active() const {
@@ -973,6 +977,12 @@ LocalizationNode::CallbackReturn LocalizationNode::on_configure(
              std::shared_ptr<lightnav_msgs::srv::UseMap::Response> response) {
         handle_use_map(request, response);
       });
+  evaluate_initial_pose_service_ = create_service<EvaluatePose>(
+      "~/evaluate_initial_pose",
+      [this](const std::shared_ptr<rmw_request_id_t> request_header,
+             const std::shared_ptr<EvaluatePose::Request> request) {
+        handle_evaluate_initial_pose(request_header, request);
+      });
 
   if (is_mapping()) {
     RCLCPP_INFO(get_logger(), "configured mapping mode, active map %s, saved maps %s", map_output_dir_.c_str(),
@@ -1021,6 +1031,7 @@ LocalizationNode::CallbackReturn LocalizationNode::on_deactivate(
   if (diagnostics_publisher_) diagnostics_publisher_->on_deactivate();
   if (map_cloud_publisher_) map_cloud_publisher_->on_deactivate();
   if (path_publisher_) path_publisher_->on_deactivate();
+  abort_pose_evaluation("localization node deactivated during the evaluation");
   save_mapping_outputs_on_stop("deactivate");
   has_status_publish_time_ = false;
   return CallbackReturn::SUCCESS;
@@ -1036,6 +1047,8 @@ LocalizationNode::CallbackReturn LocalizationNode::on_cleanup(
   points_subscription_.reset();
   gps_subscription_.reset();
   imu_subscription_.reset();
+  abort_pose_evaluation("localization node cleaned up during the evaluation");
+  evaluate_initial_pose_service_.reset();
   set_initial_pose_service_.reset();
   reload_map_service_.reset();
   save_map_service_.reset();
@@ -1080,6 +1093,8 @@ LocalizationNode::CallbackReturn LocalizationNode::on_shutdown(
   points_subscription_.reset();
   gps_subscription_.reset();
   imu_subscription_.reset();
+  abort_pose_evaluation("localization node shut down during the evaluation");
+  evaluate_initial_pose_service_.reset();
   set_initial_pose_service_.reset();
   reload_map_service_.reset();
   save_map_service_.reset();
@@ -1460,6 +1475,11 @@ void LocalizationNode::handle_pending_scans() {
     const std::optional<PointList> deskewed =
         deskew_scan(scan.points, scan.stamp_sec, alignment_odom_buffer_, lidar_to_base_);
     if (!deskewed) continue;  // older than the wheel buffer; it cannot become usable again
+    if (!is_mapping()) {
+      // ~/evaluate_initial_pose matches the latest deskewed scan (Issue #140); the worker shares this copy.
+      latest_evaluation_scan_ = std::make_shared<const PointList>(*deskewed);
+      latest_evaluation_scan_stamp_sec_ = scan.stamp_sec;
+    }
 
     if (!is_localizer_initialized_) {
       if (is_mapping()) {
@@ -2119,6 +2139,7 @@ bool LocalizationNode::save_mapping_outputs(const std::filesystem::path& output_
 }
 
 void LocalizationNode::handle_watchdog() {
+  poll_pose_evaluation();
   if (!is_active()) return;
   const rclcpp::Time now = get_clock()->now();
   LocalizationState state = LocalizationState::kInitializing;
