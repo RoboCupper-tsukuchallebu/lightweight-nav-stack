@@ -163,7 +163,7 @@ def test_invalid_new_fields_are_rejected(entry):
         parse_waypoints_document({"waypoints": [{"x": 0, "y": 0}, {"x": 1, "y": 0, **entry}]})
 
 
-def test_manual_and_profile_are_readable_even_though_the_mission_rejects_them_for_now():
+def test_manual_and_profile_are_readable_even_though_the_mission_rejects_profiles_for_now():
     records = parse_waypoints_document({"waypoints": [
         {"x": 0, "y": 0, "arrival_action": "manual", "profile": "narrow"}]})
     assert (records[0].arrival_action, records[0].profile) == (4, "narrow")

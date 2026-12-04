@@ -20,15 +20,20 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_srvs.srv import Trigger
 
 from lightnav_mission.mission_logic import (
+    ARRIVAL_MANUAL,
     ARRIVAL_PAUSE,
     ARRIVAL_WAIT,
+    LOCALIZATION_STATE_UNKNOWN,
     MissionEvent,
     MissionState,
     NoMotionTracker,
+    PauseDecision,
     advance_waypoint_index,
+    decide_pause,
     effective_arrival_action,
     effective_arrival_radius_m,
     find_goal_problem,
+    find_manual_resume_refusal,
     has_elapsed,
     is_stopping_arrival,
     next_state,
@@ -43,7 +48,6 @@ from lightnav_msgs.msg import FollowStatus, LocalizationStatus, PathWithId
 from lightnav_msgs.srv import PlanPath
 
 GLOBAL_FRAME_ID = "map"
-LOCALIZATION_STATE_UNKNOWN = 255
 MAX_SESSION_ID = 2**32 - 1
 
 PARAMETER_DEFAULTS = {
@@ -72,6 +76,7 @@ class ArrivalOutcome(Enum):
     RUNNING = "running"  # まだ向き合わせ中、または待機中
     COMPLETED = "completed"  # 到着時の行動が済んだ（次の区間の計画、または最後の点なら完了へ）
     PAUSED = "paused"  # PAUSE の行動で PAUSED に入った
+    MANUAL = "manual"  # MANUAL の行動で手動区間に入った
 
 
 @dataclass(frozen=True)
@@ -90,8 +95,9 @@ class ArrivalProgress:
         """pause で止めるときの、あとで続ける分。続けるものが無ければ None。
 
         向き合わせ中ならやり直す（回り終えていないので、飛ばさない）。待機中なら残りの秒数を持つ。
+        手動区間に入る前（着いた直後の 1 tick）なら、resume で手動区間に入り直す（手動区間を飛ばさない）。
         """
-        if self.is_turning:
+        if self.is_turning or self.action == ARRIVAL_MANUAL:
             return self
         if self.action != ARRIVAL_WAIT or self.wait_s <= 0.0:
             return None
@@ -108,6 +114,8 @@ class MissionNode(LifecycleNode):
         self._goal_generation = 0
         self._generation_lock = threading.Lock()
         self._is_pause_requested = False
+        self._is_manual_resume_requested = False  # 手動区間を抜ける要求（resume_manual、MANUAL 中の resume）
+        self._is_manual_at_final_waypoint = False  # 今の手動区間が最後の点（抜けたら計画せずに完了）
         self._latest_pose: PoseStamped | None = None
         self._latest_pose_time_s = 0.0
         self._latest_follow_status: FollowStatus | None = None
@@ -226,6 +234,8 @@ class MissionNode(LifecycleNode):
             Trigger, "/lightnav/mission/pause", self._on_pause, callback_group=group))
         self._mission_services.append(self.create_service(
             Trigger, "/lightnav/mission/resume", self._on_resume, callback_group=group))
+        self._mission_services.append(self.create_service(
+            Trigger, "/lightnav/mission/resume_manual", self._on_resume_manual, callback_group=group))
         self._action_server = ActionServer(
             self, FollowWaypoints, "/lightnav/mission/follow_waypoints",
             execute_callback=self._execute,
@@ -241,6 +251,7 @@ class MissionNode(LifecycleNode):
             self._publish_path_locked()
             self._state = MissionState.IDLE
             self._is_pause_requested = False
+            self._is_manual_resume_requested = False
         return super().on_deactivate(previous_state)
 
     def on_cleanup(self, previous_state) -> TransitionCallbackReturn:
@@ -277,21 +288,59 @@ class MissionNode(LifecycleNode):
         self._was_large_correction = message.is_large_correction
 
     def _on_pause(self, request, response):
-        # PAUSED 中の再送や resume 直後の pause でも要求を立てる（再開させない）
-        response.success = self._state in (
-            MissionState.FOLLOWING, MissionState.PLANNING, MissionState.PAUSED,
-            MissionState.ALIGNING, MissionState.WAITING)
-        if response.success:
-            self._is_pause_requested = True
-        response.message = "" if response.success else "実行中の goal が無い"
+        # 状態と抜ける要求は、ループが手動区間を抜けるとき（_leave_manual_if_requested）と同じ lock の中で読む。
+        # こうすると pause が見るのは「MANUAL で要求あり」（取り消す）か、抜けたあとの PLANNING（一時停止）のどちらかになる。
+        with self._generation_lock:
+            state = self._state
+            decision = decide_pause(state, self._is_manual_resume_requested)
+            if decision is PauseDecision.PAUSE:
+                self._is_pause_requested = True  # PAUSED 中の再送や resume 直後の pause でも立てる（再開させない）
+            elif decision is PauseDecision.CANCEL_MANUAL_RESUME:
+                self._is_manual_resume_requested = False
+        response.success = decision is not PauseDecision.REFUSE
+        if decision is PauseDecision.PAUSE:
+            response.message = ""
+        elif decision is PauseDecision.CANCEL_MANUAL_RESUME:
+            response.message = "手動区間から自動に戻す要求を取り消した（手動区間のまま止まっている）"
+            self.get_logger().info(response.message)
+        elif state is MissionState.MANUAL:
+            response.message = (
+                "手動区間（MANUAL）では pause しない（止まっていて経路を出していない）。"
+                "自動に戻すのは resume_manual、やめるのは cancel")
+        else:
+            response.message = "実行中の goal が無い"
         return response
 
     def _on_resume(self, request, response):
+        if self._state is MissionState.MANUAL:
+            # ビューアの再開でも手動区間から戻せる（Issue #108 決定 2、仮）。resume_manual と同じ検査を通す
+            return self._request_manual_resume(response)
         response.success = self._state is MissionState.PAUSED
         if response.success:
             self._is_pause_requested = False
         else:
             response.message = "PAUSED 中のみ resume できる"
+        return response
+
+    def _on_resume_manual(self, request, response):
+        return self._request_manual_resume(response)
+
+    def _request_manual_resume(self, response):
+        """手動区間を抜ける要求を立てる。実際に抜ける（次の点へ計画する）のは goal のループ。"""
+        with self._generation_lock:
+            refusal = find_manual_resume_refusal(
+                self._state, self._localization_state,
+                bool(self._mission_parameters["localization_status_topic"]),
+                self._is_pose_fresh(self._mission_parameters),
+                not self._is_manual_at_final_waypoint)
+            if refusal is None:
+                self._is_manual_resume_requested = True
+        response.success = refusal is None
+        response.message = "" if refusal is None else refusal
+        if refusal is None:
+            self.get_logger().info("手動区間から自動に戻す要求を受けた")
+        else:
+            self.get_logger().warn(f"手動区間から自動に戻す要求を断った: {refusal}")
         return response
 
     def _on_goal(self, goal: FollowWaypoints.Goal) -> GoalResponse:
@@ -354,6 +403,7 @@ class MissionNode(LifecycleNode):
             if self._is_current(generation):
                 self._publish_path_locked()
                 self._state = next_state(self._state, MissionEvent.ABORT)
+                self._is_manual_resume_requested = False
         result = FollowWaypoints.Result(
             success=is_success, message=message, reached_count=reached_count)
         if goal_handle.is_cancel_requested:
@@ -468,6 +518,35 @@ class MissionNode(LifecycleNode):
             self._transition_if_current(generation, MissionEvent.ALIGN_STARTED)
         return progress
 
+    def _enter_manual(self, generation, is_final: bool) -> None:
+        """手動区間に入る。停止経路は着いたとき（向き合わせなら回り終えたとき）に出してあり、ここでは経路を出さない。
+
+        入る前に立っていた抜ける要求は捨てる（前の手動区間の要求で、着いた瞬間に勝手に自動へ戻らないように）。
+        """
+        with self._generation_lock:
+            if not self._is_current(generation):
+                return
+            self._is_manual_resume_requested = False
+            self._is_manual_at_final_waypoint = is_final
+            self._state = next_state(self._state, MissionEvent.MANUAL_STARTED)
+        self.get_logger().info(
+            "手動区間に入った。パッドで動かし、X（resume_manual）で次の点から自動に戻る"
+            if not is_final else "最後の点の手動区間に入った。X（resume_manual）で完了する")
+
+    def _leave_manual_if_requested(self, generation, is_final: bool) -> bool:
+        """抜ける要求があれば、要求を下ろして MANUAL から遷移する（最後の点なら完了、それ以外は次の点の計画へ）。
+
+        要求の確認・下ろす・遷移を 1 回の lock の中で行う。分けると、要求を読んだあとに届いた pause が
+        要求を取り消して success を返したのに、ループは抜けて走り出す。
+        """
+        with self._generation_lock:
+            if not (self._is_current(generation) and self._is_manual_resume_requested):
+                return False
+            self._is_manual_resume_requested = False
+            self._state = next_state(
+                self._state, MissionEvent.FINAL_REACHED if is_final else MissionEvent.MANUAL_RESUMED)
+            return True
+
     def _pause_at_arrival(self, generation) -> None:
         """PAUSE の行動。既存の pause と同じ PAUSED に入り、resume で次の点へ進む。"""
         self._is_pause_requested = True
@@ -504,6 +583,8 @@ class MissionNode(LifecycleNode):
         if progress.action == ARRIVAL_PAUSE:
             self._pause_at_arrival(generation)
             return progress, ArrivalOutcome.PAUSED
+        if progress.action == ARRIVAL_MANUAL:
+            return progress, ArrivalOutcome.MANUAL
         if progress.action == ARRIVAL_WAIT and progress.wait_s > 0.0:
             if self._state is not MissionState.WAITING:
                 self._transition_if_current(generation, MissionEvent.WAIT_STARTED)
@@ -512,6 +593,12 @@ class MissionNode(LifecycleNode):
                 return progress, ArrivalOutcome.COMPLETED
             return progress, ArrivalOutcome.RUNNING
         return progress, ArrivalOutcome.COMPLETED
+
+    def _distance_to_next_waypoint_m(self, waypoints, index, parameters) -> float:
+        """手動区間の feedback: 抜けたら向かう点までの距離。最後の点の手動区間（次が無い）は 0。"""
+        if index >= len(waypoints):
+            return 0.0
+        return self._distance_to_waypoint_m(waypoints[index], parameters)
 
     def _distance_to_waypoint_m(self, target, parameters) -> float:
         if not self._is_pose_fresh(parameters):
@@ -537,6 +624,7 @@ class MissionNode(LifecycleNode):
                 if self._state is not MissionState.IDLE:
                     self._publish_path_locked()  # preempt: 古い経路で走らせたまま計画を待たない
                 self._is_pause_requested = False
+                self._is_manual_resume_requested = False
                 self._is_large_correction_pending = False
                 self._state = next_state(self._state, MissionEvent.GOAL_ACCEPTED)
         if is_superseded:
@@ -557,7 +645,20 @@ class MissionNode(LifecycleNode):
             if goal_handle.is_cancel_requested:
                 return self._finish(goal_handle, generation, False, "キャンセルされた", index)
 
-            if self._state is MissionState.PAUSED:
+            if self._state is MissionState.MANUAL:
+                # 経路を出さず、FollowStatus の監視も到達判定もしない（手で次の点の近くを通っても進めない）
+                self._is_pause_requested = False  # 行き違いで立った pause は捨てる（止まっていて、自動では動かない）
+                is_final = index >= len(waypoints)
+                if not self._leave_manual_if_requested(generation, is_final):
+                    goal_handle.publish_feedback(self._build_feedback(
+                        index, self._distance_to_next_waypoint_m(waypoints, index, parameters), False))
+                    continue
+                self._is_large_correction_pending = False
+                if is_final:  # 最後の点の手動区間: 計画し直さず完了
+                    return self._finish(goal_handle, generation, True, "全点到達", index)
+                self.get_logger().info(f"手動区間を抜けた。今の位置から点 {index} へ計画する")
+                pending = self._begin_plan(waypoints, index, parameters)
+            elif self._state is MissionState.PAUSED:
                 if not self._is_pause_requested:
                     self._is_large_correction_pending = False
                     if suspended_arrival is not None:  # 向き合わせ・待機中の pause からの resume: 続きをやる（飛ばさない）
@@ -566,6 +667,10 @@ class MissionNode(LifecycleNode):
                         if arrival.is_turning:
                             self._publish_turn(generation, arrival.heading_rad)
                             self._transition_if_current(generation, MissionEvent.ALIGN_RESUMED)
+                        elif arrival.action == ARRIVAL_MANUAL:
+                            self._enter_manual(generation, index >= len(waypoints))
+                            arrival = None
+                            continue
                         else:
                             self._transition_if_current(generation, MissionEvent.WAIT_RESUMED)
                     else:
@@ -587,6 +692,10 @@ class MissionNode(LifecycleNode):
             if arrival is not None:
                 arrival, outcome = self._tick_arrival(generation, arrival)
                 if outcome is ArrivalOutcome.PAUSED:
+                    arrival = None
+                    continue
+                if outcome is ArrivalOutcome.MANUAL:
+                    self._enter_manual(generation, index >= len(waypoints))
                     arrival = None
                     continue
                 if outcome is ArrivalOutcome.RUNNING:
@@ -664,7 +773,7 @@ class MissionNode(LifecycleNode):
                 if not is_stopping_arrival(arrived.arrival_action, arrived.align_heading, is_final):
                     index = new_index  # 中間点の PASS: 止まらず、減速もしないで次の区間へ
                 elif is_final and not arrived.align_heading and effective_arrival_action(
-                        arrived.arrival_action, is_final) not in (ARRIVAL_WAIT, ARRIVAL_PAUSE):
+                        arrived.arrival_action, is_final) not in (ARRIVAL_WAIT, ARRIVAL_PAUSE, ARRIVAL_MANUAL):
                     # 最後の点の STOP（PASS の読み替えを含む）: 経路の終わりで止まって完了
                     self._transition_if_current(generation, MissionEvent.FINAL_REACHED)
                     return self._finish(goal_handle, generation, True, "全点到達", new_index)

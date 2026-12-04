@@ -438,7 +438,6 @@ def test_a_new_goal_preempts_an_alignment(rig):
     {"arrival_action": Waypoint.ARRIVAL_WAIT, "wait_s": 601.0},
     {"arrival_action": Waypoint.ARRIVAL_WAIT, "wait_s": float("nan")},
     {"arrival_action": Waypoint.ARRIVAL_STOP, "align_heading": True, "heading_rad": float("nan")},
-    {"arrival_action": Waypoint.ARRIVAL_MANUAL},
     {"profile": "narrow"},
 ])
 def test_invalid_or_unsupported_goals_are_rejected(rig, fields):
@@ -460,7 +459,8 @@ def test_a_valid_goal_with_every_supported_action_is_accepted(rig):
         waypoint(1.0, arrival_action=Waypoint.ARRIVAL_STOP),
         waypoint(2.0, arrival_action=Waypoint.ARRIVAL_WAIT, wait_s=600.0),
         waypoint(3.0, arrival_action=Waypoint.ARRIVAL_PAUSE, align_heading=True, heading_rad=-2.0),
-        waypoint(4.0),
+        waypoint(3.5, arrival_action=Waypoint.ARRIVAL_MANUAL, align_heading=True, heading_rad=0.5),
+        waypoint(4.0, arrival_action=Waypoint.ARRIVAL_MANUAL),
     ])
     assert goal_handle.accepted
 

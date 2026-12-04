@@ -35,26 +35,41 @@ ROS_DOMAIN_ID=48 を使用し、実機用の domain 42 は使用しません。
 
 安全パラメータは起動時の値が有限でなければ変更をすべて拒否します。
 
-## 点ごとの到着時の行動（`Waypoint.arrival_action`、Issue #108 PR 1）
+## 点ごとの到着時の行動（`Waypoint.arrival_action`、Issue #108 PR 1・PR 3）
 
 `Waypoint` の欄で、点に着いたときの行動を決めます。**新しい欄を書かなければ従来どおり**（中間点は PASS、最後の点は STOP）です。
 
 | 欄 | 意味 |
 |---|---|
-| `arrival_action` | `PASS`(0) 止まらず、減速もしないで次の区間へ。`STOP`(1) 止まり、すぐ次の区間を計画する。`WAIT`(2) 止まって `wait_s` 秒待ってから次へ。`PAUSE`(3) 止まって PAUSED（resume で次へ）。`MANUAL`(4) は未対応（PR 3） |
+| `arrival_action` | `PASS`(0) 止まらず、減速もしないで次の区間へ。`STOP`(1) 止まり、すぐ次の区間を計画する。`WAIT`(2) 止まって `wait_s` 秒待ってから次へ。`PAUSE`(3) 止まって PAUSED（resume で次へ）。`MANUAL`(4) 止まって手動区間（下の「手動区間」）。`resume_manual` で次へ |
 | `wait_s` | `WAIT` の秒数。0 以上 600 以下（0 は STOP と同じ） |
 | `align_heading` / `heading_rad` | 着いたあと、map 座標の `heading_rad` に向き合ってから行動する（下の「向き合わせ」）。`PASS` とは両立しない |
 | `profile` | 区間の設定名。空でない値は未対応で、送信時に拒否する（PR 2） |
 
 - **最後の点の PASS は STOP に読み替える**（ユーザー決定）。最後の点の WAIT・PAUSE は、待機・resume のあとで完了する。
-- **送信時に拒否**（goal を reject。理由は mission のログ、`send_waypoints` は繋ぐ前に stderr）: 未知の `arrival_action`、PASS と `align_heading` の組み合わせ（最後の点でも）、`wait_s` が負・非有限・600 s 超、`heading_rad` が非有限（`align_heading` のとき）、MANUAL、空でない `profile`。
-- feedback の `state` に `ALIGNING`（向き合わせ中）と `WAITING`（待機中）を足した。待機中の `current_waypoint_index` は着いた点の番号。`PAUSE` の行動で入った PAUSED は、次の目標の点の番号を出す（既存の pause と同じ）。`FollowStatus` が来ない停止中でも、途絶として abort しない。
+- **送信時に拒否**（goal を reject。理由は mission のログ、`send_waypoints` は繋ぐ前に stderr）: 未知の `arrival_action`、PASS と `align_heading` の組み合わせ（最後の点でも）、`wait_s` が負・非有限・600 s 超、`heading_rad` が非有限（`align_heading` のとき）、空でない `profile`。
+- feedback の `state` に `ALIGNING`（向き合わせ中）・`WAITING`（待機中）・`MANUAL`（手動区間）を足した。待機中の `current_waypoint_index` は着いた点の番号。`PAUSE` の行動で入った PAUSED は、次の目標の点の番号を出す（既存の pause と同じ）。`FollowStatus` が来ない停止中でも、途絶として abort しない。
 - **PAUSE と resume**: 行動の PAUSE は既存の pause と同じ PAUSED で、既存の `/lightnav/mission/resume` で次の点へ進む（着いた点は到達済みで、今の位置から残りを計画し直す）。待機中にも pause サービスを受け付ける。pause は待機を止めるだけで（PAUSED の間は待機の時間が進まない）、resume で残りの秒数を待ってから次の点へ進む（最後の点なら、残りを待ってから完了する）。最後の点の PAUSE は resume で完了する。
 - **止まる点で経路が終わる**: 止まる点（PASS 以外の行動の点。最後の点は必ず）までを 1 区間として PlanPath に渡す。controller の減速は経路の終わりにしか効かないので、止まる点を通り過ぎた先まで一続きに計画せず、最後の点と同じ動き（減速して経路の終わりに着く）にする。止まる点には最後の点と同じ到達判定（距離だけ。`arrival_radius_m` が 0 なら `final_arrival_radius_m`）を使う。行動が済んだら、今の位置から次の止まる点（または最後の点）までを計画し直す。全点が PASS の goal は 1 区間で、従来と同じ。
 - **向き合わせ**（`align_heading`）: 点に着いて止まったら、mission は `PathWithId.is_turn_in_place = true` の経路（今の位置に 1 点、姿勢の向きが `heading_rad`）を出して `ALIGNING` に入る。controller は経路を追わず、並進 0・角速度だけ（`min(w_rotate, w_max)`、近い向きの方）でその場で回り、許容（controller の `align_heading_tolerance_rad`、既定 0.1 rad）内で止まって、その path_id の `FollowStatus` を `AT_PATH_END` にする。**合ったかどうかの判定は controller の 1 か所だけ**で、mission はその `AT_PATH_END` を受けたら向き合わせの指示を止め（停止経路）、次の行動（`WAIT` / `PAUSE` / 次の区間の計画。最後の点なら完了）へ進む。すでに合っていれば回らずにすぐ進む。
   - **時間切れは無い**（ユーザー決定 2026-12-03）。向きが合うまで回り続ける。障害物で controller・safety_gate が止めていても、勝手に次へ進まず、abort も PAUSED にもしない。その間は feedback の `state` が `ALIGNING` のまま、`follow_state` に controller の状態（`BLOCKED` など）が出る。controller の状態が変わったときに、mission がログに理由を出す。
   - pause・cancel・新しい goal ではただちに止まる（mission が新しい path_id の経路を出すので、controller の回転は置き換わる）。向き合わせ中の pause → resume は、向き合わせを飛ばさず、もう一度回る指示を出して `ALIGNING` に戻る。
   - 回る速さは controller の `w_rotate` を `w_max` で切った値で、safety_gate の上限（`w_max_ceiling`）が最後に効く。controller は stop zone が占有されている間は自分でも止める（`BLOCKED`。既存のその場旋回は controller では stop zone を見ず safety_gate に任せている）。
+
+### 手動区間（`ARRIVAL_MANUAL`、Issue #108 PR 3）
+
+その点から先をパッドで手で動かし、ボタンで次の点から自律に戻る区間です（ユーザー決定 2026-12-03: 戻すボタンはパッドの X）。
+
+1. MANUAL の点に着いたら（止まる点なので、経路はその点で終わり、減速して着く）mission は停止経路（poses が空）を出して `MANUAL` に入る。向き合わせ（`align_heading`）があれば、回り終えてから入る。
+2. `MANUAL` の間、mission は**経路を出さない**。nav の `/cmd_vel` は 0 のままで、safety_gate も動いたまま。人がパッドの A（デッドマン）を押して手で動かす（teleop が twist_mux の優先度 100 で nav の 10 に勝つ。どちらもタイムアウト 0.5 s）。FollowStatus の途絶を見張らず（abort しない）、到達判定もしない（手で次の点の近くを通っても進めない）。大きな補正での再計画もしない。
+3. **自動に戻す**: `/lightnav/mission/resume_manual`（`std_srvs/Trigger`）。パッドの X（下の `gamepad_mission_buttons`）がこれを呼ぶ。受け付けると、今の位置から次の点（次の止まる点まで）を計画し直して走り出す。`MANUAL` の間は既存の `/lightnav/mission/resume`（ビューアの再開）も同じ検査で手動区間を抜ける（Issue #108 決定 2 の仮の決定「ビューアの再開でも戻せる」）。
+4. **断る**（`success=false`、`message` に理由。mission のログにも出す）: `MANUAL` でない（`PAUSED` を含む。X は PAUSED からは再開しない）、自己位置の状態が `LOST`・`INPUT_STALE`・`INITIALIZING`・未受信、姿勢（`/lightnav/pose`）が `pose_timeout_s` より古い。`localization_status_topic` が空の設定では、状態は見ずに姿勢だけを見る。
+5. **最後の点の MANUAL**: `resume_manual` で計画せずに goal が成功で終わる（次の点が無いので、自己位置は問わない）。
+
+- feedback: `state = "MANUAL"`、`current_waypoint_index` は抜けたら向かう次の点（最後の点なら waypoint の数）、`distance_to_waypoint_m` はその点までの距離（最後の点なら 0）。
+- `MANUAL` の pause は断る（`success=false`。止まっていて経路を出していないため。理由に resume_manual と cancel を書く）。ただし `resume_manual`（または resume）を受け付けて、まだ抜けていない（次の tick を待っている）ときは、その要求を取り消して `success=true` を返し、手動区間のまま止まる（X の直後の Y が効く）。要求の確認・取り消し・抜ける遷移は同じ lock の中で行い、取り消したのに走り出すことはない。cancel は停止経路を出して `CANCELED`、新しい goal は preempt、deactivate は停止経路を出して `IDLE`（どれも他の状態と同じ）。
+- 着いた直後（手動区間に入る前の 1 tick）に pause が届いたときは、resume で手動区間に入り直す（手動区間を飛ばさない）。
+- 受け付けた要求は、goal の受理・終了・deactivate・次の手動区間に入る瞬間に捨てる（前の要求で、次の MANUAL の点に着いた瞬間に勝手に自動へ戻らない）。
 
 waypoint の YAML（`send_waypoints` が読み、`record_waypoints`・`gamepad_waypoints`・`refine_waypoints` が書き直しても残す）の各点に、省略可の欄を書ける。
 
@@ -64,10 +79,11 @@ waypoints:
 - {x: 10.0, y: 0.0, arrival_radius_m: 0.3, arrival_action: wait, wait_s: 5.0}
 - {x: 10.0, y: 5.0, arrival_action: stop}
 - {x: 20.0, y: 5.0, arrival_action: pause}
+- {x: 25.0, y: 5.0, arrival_action: manual}         # ここから手で動かし、X で次の点へ
 - {x: 30.0, y: 5.0}                                  # 最後の PASS は STOP
 ```
 
-`arrival_action` は `pass` / `stop` / `wait` / `pause` / `manual`（大文字小文字は問わない）か 0..4。`align_heading: true` のときは `heading_rad` が必要。契約に合わない値は読み込み時に `YAML 不正` で止まる。MANUAL・`profile` は読めるが、`send_waypoints` は送る前に止める。`record_waypoints`・`gamepad_waypoints` は新しい欄を書かない（既定 = 従来の動き）。
+`arrival_action` は `pass` / `stop` / `wait` / `pause` / `manual`（大文字小文字は問わない）か 0..4。`align_heading: true` のときは `heading_rad` が必要。契約に合わない値は読み込み時に `YAML 不正` で止まる。`profile` は読めるが、`send_waypoints` は送る前に止める（MANUAL は送れる）。`record_waypoints`・`gamepad_waypoints` は新しい欄を書かない（既定 = 従来の動き）。
 
 ## mapping の走行から waypoint を作る（`trajectory_to_waypoints`）
 
@@ -137,3 +153,36 @@ launch の引数 `output_directory`（既定 `/data/waypoints`）と `resume_fil
 
 パラメータは起動時だけ指定できます（実行中は変えられません）。起動時に、番号の重なり・未知の状態名・負や非有限の秒数・
 無い `resume_file` を見つけると、何も作らずに終了コード 1 で止まります。
+
+## パッドの Y で一時停止・X で手動区間から戻す（`gamepad_mission_buttons`）
+
+パッドのボタンで mission を一時停止し、手動区間から自動に戻します（Issue #108、ユーザー決定 2026-12-03）。
+ボタンを押した瞬間に mission のサービスを呼ぶだけで、受け付けるかどうかは mission が決めます。ノードは `/cmd_vel` も mission の action も使いません
+（client は pause と resume_manual の 2 つ、publisher は `/diagnostics` だけ）。
+
+```
+ros2 launch lightnav_mission gamepad_mission_buttons.launch.py
+```
+
+ロボットでは compose の別サービス `gamepad-mission-buttons` で、この launch を起動します（docker/README.md）。launch の引数はありません。
+
+| 入力 | 動き |
+|---|---|
+| ボタン 3（Y） | 押した瞬間に 1 回、`/lightnav/mission/pause` を呼ぶ。X の状態に関係なく呼ぶ（X と同時に押しても、X を押したままでも）。mission は `FOLLOWING`・`PLANNING`・`ALIGNING`・`WAITING`（と `PAUSED` の念押し）で受け付ける。`MANUAL` では、X を受け付けてまだ抜けていなければ X を取り消し、そうでなければ断る。`IDLE` では断る |
+| ボタン 2（X） | 押した瞬間に 1 回、`/lightnav/mission/resume_manual` を呼ぶ。`MANUAL` のときだけ受け付けられ、ロボットが次の点へ**自分で走り出す**。`PAUSED` からは再開しない（PAUSED からの再開はビューアの resume。走り出す操作をパッドの 1 ボタンにしない。統括の仮の決定） |
+| 押しっぱなし（joy_node の autorepeat 20 Hz）・起動時に押していたボタン | 反応しない（離して押し直すまで）。最初の 1 通は基準にするだけ |
+| Y と X を同時に押す、X を押したまま Y を押す | pause だけを呼ぶ（Y は操作者の一時停止なので捨てない） |
+| Y を押したまま X を押す | どちらも呼ばない（走り出す X を実行しない。`ignored` として知らせる） |
+
+- サービスが見えない（mission が動いていない）ときは呼ばずに知らせます。前に押した分の応答を待っている間に同じボタンを押しても、もう一度は呼びません。応答が `response_timeout_s` 以内に来なければ「受け付けられたかは分からない」と知らせます（遅れて来た応答は使いません）。
+- 通知: ログと `/diagnostics` の `gamepad_mission_buttons: buttons`（1 Hz と押すたびに。OK = 使える、WARN = サービスが見えない・直前の押下が断られた・応答が来ない・無視した（Y を押したままの X、応答待ち中の再押下）・ボタン番号が `/joy` の配列に届かない）。値に `pause_button`・`resume_manual_button`・`last_event` = `started` / `requested` / `accepted` / `refused` / `unavailable` / `timed_out` / `ignored`・`last_button`・`last_event_detail`（mission が断った理由を含む）。F310 は振動しないので、ビューアの「状態」タブかログで結果を確かめてください。
+
+| パラメータ | 既定値 | 意味 |
+|---|---|---|
+| `pause_button` / `resume_manual_button` | 3 / 2 | Y / X のボタン番号 |
+| `reserved_buttons` | `[0, 4, 5, 6, 7]` | 既存の操作が使う番号（A = デッドマン、LB・RB = `gamepad_waypoints`、Back、Start）。上の 2 つがここと重なると起動しない。tsukuchalle_drivers の設定と `gamepad_waypoints` の既定の写しで、ずれは自動では見つからない |
+| `pause_service` / `resume_manual_service` | `/lightnav/mission/pause` / `/lightnav/mission/resume_manual` | 呼ぶサービス |
+| `response_timeout_s` | 2.0 | 応答を待つ秒数（正の有限値） |
+| `joy_topic` | `/joy` | トピック名 |
+
+パラメータは起動時だけ指定できます（read_only）。番号の重なり・負の番号・不正な秒数を見つけると、終了コード 1 で止まります。

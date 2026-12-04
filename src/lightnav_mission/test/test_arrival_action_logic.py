@@ -77,10 +77,10 @@ def test_valid_contract_combinations_are_accepted(overrides):
     assert find_waypoint_problem(make_waypoint(**overrides)) is None
 
 
-def test_unsupported_features_are_manual_and_profile():
+def test_the_only_unsupported_feature_is_profile():
     assert find_unsupported_feature(make_waypoint()) is None
     assert find_unsupported_feature(make_waypoint(arrival_action=ARRIVAL_WAIT, wait_s=1.0)) is None
-    assert "MANUAL" in find_unsupported_feature(make_waypoint(arrival_action=ARRIVAL_MANUAL))
+    assert find_unsupported_feature(make_waypoint(arrival_action=ARRIVAL_MANUAL)) is None  # PR 3 で対応
     assert "profile" in find_unsupported_feature(make_waypoint(profile="narrow"))
     for action in (ARRIVAL_STOP, ARRIVAL_WAIT, ARRIVAL_PAUSE):
         aligned = make_waypoint(arrival_action=action, align_heading=True, heading_rad=1.0)

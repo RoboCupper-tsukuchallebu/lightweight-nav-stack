@@ -10,7 +10,7 @@
 |---|---|---|
 | `robot.yaml` | `~/lightnav/config/robot.yaml` | PR #98（屋外の GNSS 設定）を元に、下の変更を足したもの |
 | `localization_outdoor_nognss.yaml` | `~/lightnav/config/` | `robot.yaml` から GNSS だけ外したもの（`gps_topic: /lightnav/gnss_disabled`、`allow_mapping_without_gps: true`）。自律走行の位置推定に使った |
-| `compose.override.yaml` | `~/lightnav/compose.override.yaml` | `gnss_merge` サービス（下）と、`localization_outdoor_nognss.yaml` のマウントを足したもの |
+| `compose.override.yaml` | `~/lightnav/compose.override.yaml` | `gnss_merge` サービス（下）と、`localization_outdoor_nognss.yaml` のマウントを足したもの。`gamepad-mission-buttons` への DDS profile のマウントは 2026-12-03 に足した（PR #135。11/30 の X13 には無い。X13 で Y・X を使う前に、X13 の写しにも足す） |
 | `gnss_merge_relay.py` | `~/lightnav/config/gnss_merge_relay.py` | `/rtk/fix_all`（Float / Fix）がある間は RTK、3 秒途切れたら `/fix_all`（単独）を `/gnss/merged` に出す中継 |
 
 ## robot.yaml の X13 ローカルの変更（2026-11-30）

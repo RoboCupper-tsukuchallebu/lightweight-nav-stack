@@ -2,9 +2,11 @@ import os
 import pathlib
 
 import yaml
+from lightnav_mission.mission_logic import find_goal_problem
 from lightnav_mission.record_waypoints import build_argument_parser, validate_arguments
 from lightnav_mission.send_waypoints import main as send_main
 from lightnav_mission.waypoint_files import (
+    load_waypoints_file,
     write_yaml_atomically,
     write_yaml_with_fallback,
 )
@@ -47,10 +49,9 @@ def test_send_waypoints_rejects_invalid_yaml_with_nonzero_exit(tmp_path):
     assert send_main([str(tmp_path / "missing.yaml")]) != 0
 
 
-def test_send_waypoints_rejects_unsupported_actions_before_connecting(tmp_path, capsys):
-    """MANUAL・profile は PR 1 では未対応。ROS に繋ぐ前に非 0 で終わり、理由を出す。"""
+def test_send_waypoints_rejects_unsupported_profiles_before_connecting(tmp_path, capsys):
+    """profile は PR 2 まで未対応。ROS に繋ぐ前に非 0 で終わり、理由を出す（MANUAL は PR 3 で受け付けるようになった）。"""
     for entry, expected in (
-        ("arrival_action: manual", "MANUAL"),
         ("profile: narrow", "profile"),
     ):
         path = tmp_path / "unsupported.yaml"
@@ -64,3 +65,12 @@ def test_send_waypoints_rejects_a_pass_with_alignment_with_a_reason(tmp_path, ca
     path.write_text("waypoints:\n- {x: 0.0, y: 0.0, align_heading: true, heading_rad: 1.0}\n")
     assert send_main([str(path)]) != 0
     assert "align_heading" in capsys.readouterr().err
+
+
+def test_a_manual_waypoint_passes_the_check_before_sending(tmp_path):
+    """MANUAL は PR 3 で受け付けるようになった。YAML から読んだ点が、送る前の検査（mission と同じ）を通る。"""
+    path = tmp_path / "manual.yaml"
+    path.write_text("waypoints:\n- {x: 0.0, y: 0.0}\n- {x: 1.0, y: 0.0, arrival_action: manual}\n- {x: 2.0, y: 0.0}\n")
+    records = load_waypoints_file(str(path))
+    assert records[1].arrival_action == 4
+    assert find_goal_problem(records, 0) is None
