@@ -425,6 +425,9 @@ void LocalizationNode::declare_parameters() {
   declare_parameter<bool>("gnss_auto_init_enabled", true);
   declare_parameter<int>("gnss_auto_init_min_status", 1);
   declare_parameter<double>("gnss_auto_init_retry_interval_s", 10.0);
+  // Issue #141 (a'): 探索で「置いた姿勢と同じ」とみなす、fix の位置からの半径。Fix はレバーアームにこの余裕を足し、Float は固定。
+  declare_parameter<double>("gnss_auto_init_fix_anchor_margin_m", 0.5);
+  declare_parameter<double>("gnss_auto_init_float_anchor_radius_m", 2.0);
   declare_parameter<double>("drift_rate", 0.02);
 }
 
@@ -695,11 +698,15 @@ bool LocalizationNode::read_parameters(std::string& error) {
   is_gnss_auto_init_enabled_ = get_parameter("gnss_auto_init_enabled").as_bool();
   const int64_t gnss_auto_init_min_status = get_parameter("gnss_auto_init_min_status").as_int();
   gnss_auto_init_retry_interval_sec_ = get_parameter("gnss_auto_init_retry_interval_s").as_double();
-  if (gnss_auto_init_min_status < 1 || gnss_auto_init_min_status > 2 || !std::isfinite(gnss_auto_init_retry_interval_sec_) ||
-      gnss_auto_init_retry_interval_sec_ <= 0.0) {
+  gnss_auto_init_fix_anchor_margin_m_ = get_parameter("gnss_auto_init_fix_anchor_margin_m").as_double();
+  gnss_auto_init_float_anchor_radius_m_ = get_parameter("gnss_auto_init_float_anchor_radius_m").as_double();
+  const auto is_positive_finite = [](double value) { return std::isfinite(value) && value > 0.0; };
+  if (gnss_auto_init_min_status < 1 || gnss_auto_init_min_status > 2 || !is_positive_finite(gnss_auto_init_retry_interval_sec_) ||
+      !is_positive_finite(gnss_auto_init_fix_anchor_margin_m_) || !is_positive_finite(gnss_auto_init_float_anchor_radius_m_)) {
     error =
         "invalid gnss_auto_init_* parameters (gnss_auto_init_min_status must be 1 (Float) or 2 (Fix): the single-point solution "
-        "never decides the initial pose; gnss_auto_init_retry_interval_s must be positive and finite)";
+        "never decides the initial pose; gnss_auto_init_retry_interval_s, gnss_auto_init_fix_anchor_margin_m and "
+        "gnss_auto_init_float_anchor_radius_m must be positive and finite)";
     return false;
   }
   gnss_auto_init_min_status_ = static_cast<int>(gnss_auto_init_min_status);

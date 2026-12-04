@@ -190,6 +190,8 @@ class LocalizationNode : public rclcpp_lifecycle::LifecycleNode {
   // だけ。fix の位置（アンテナ）を「置いた位置」、yaw 無しとして、置いた姿勢のまわりの探索（半径・全周）に渡す。
   // 当たりが決まれば始める。失敗したら何も置かず（yaw 合わせへは落とさない）、間隔を空けて次の fix で試す。
   void maybe_start_gnss_auto_initialization(const GpsFix& fix);
+  // fix の status ごとのアンカー半径: Fix はレバーアームの水平の長さ + 余裕、Float は固定。
+  double gnss_auto_init_anchor_radius_m(int fix_status) const;
   // GNSS が始めた探索の答え: 当たりなら初期姿勢にする。それ以外は取り消して次の試しの時刻を決める。
   void finish_gnss_auto_initialization(const InitialPoseSearchResult& result);
   // 地図の読み直し・実行状態のリセット・ビューアで置き直したときに、GNSS の自動の初期化の記録を空にする。
@@ -352,6 +354,9 @@ class LocalizationNode : public rclcpp_lifecycle::LifecycleNode {
   bool is_gnss_auto_init_enabled_ = true;
   int gnss_auto_init_min_status_ = 1;  // NavSatStatus: 1 = Float、2 = Fix。0（単独測位）は設定できない
   double gnss_auto_init_retry_interval_sec_ = 10.0;
+  // 探索で fix の位置を「置いた姿勢」とみなす半径（base の位置の fix からの距離）。Fix: レバーアームの水平の長さ + この余裕。
+  double gnss_auto_init_fix_anchor_margin_m_ = 0.5;
+  double gnss_auto_init_float_anchor_radius_m_ = 2.0;  // Float: 固定の半径
   bool mapping_has_gps_origin_ = false;
   bool mapping_interrupted_ = false;
   // Keyframe count right after a successful save_map call (Issue #43 D7 (2)).
@@ -427,6 +432,8 @@ class LocalizationNode : public rclcpp_lifecycle::LifecycleNode {
   enum class GnssAutoInitOutcome { kNone, kDecided, kFailed };
   bool is_initial_pose_search_from_gnss_ = false;  // 走っている（待っている）探索は、GNSS の fix が始めたもの
   int gnss_auto_init_fix_status_ = -1;  // 最後に探索を始めた fix の NavSatStatus
+  double gnss_auto_init_anchor_radius_m_ = 0.0;  // 最後に探索を始めたときのアンカー半径（status とレバーアームで決まる）
+  bool is_gnss_auto_init_answer_within_anchor_ = false;  // 決まった答えは、アンカー半径の内側（fix が正しかった）か
   std::size_t gnss_auto_init_attempt_count_ = 0;
   GnssAutoInitOutcome gnss_auto_init_outcome_ = GnssAutoInitOutcome::kNone;
   double gnss_auto_init_moved_m_ = 0.0;  // 決まったとき、fix の位置から動いた距離

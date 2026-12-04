@@ -419,3 +419,138 @@ TEST_F(InitialPoseSearchTest, CannotSearchWithAnInvalidMargin) {
   parameters_.move_fit_margin = -0.1;
   EXPECT_EQ(search(scan, {kTruthPosition.x(), kTruthPosition.y(), 0.0}).outcome, InitialPoseSearchOutcome::kCannotSearch);
 }
+
+// Issue #141 decision (a'): a GNSS fix places a position without a yaw. A long corridor with pillars on one side every 4 m:
+// the places 4 m and 8 m along look alike, and the pillars on one side tell the direction of travel.
+class InitialPoseSearchAnchorTest : public ::testing::Test {
+ protected:
+  static constexpr double kPillarSpacingM = 4.0;
+  static constexpr double kFixOffsetM = 0.4;      // the fix is a few tenths of a meter off the truth (RTK Fix, antenna arm included)
+  static constexpr double kAnchorRadiusM = 1.0;
+  // A hole in the map this wide (half length) at the truth makes the truth fit worse than the places that look like it:
+  // by less than the margin (0.10) with the small hole, by more with the big one (measured with the world below).
+  static constexpr double kSmallHoleHalfLengthM = 0.5;
+  static constexpr double kBigHoleHalfLengthM = 1.0;
+
+  explicit InitialPoseSearchAnchorTest(double pillar_spacing_m = kPillarSpacingM)
+      : corridor_({Eigen::Vector2d(0.0, 0.0), Eigen::Vector2d(100.0, 0.0)}, true) {
+    corridor_.add_pillars(0.2, 0.2, pillar_spacing_m, 1.5, false);
+    map_ = corridor_.sample_map(0.2);
+  }
+
+  // The map without the points within `half_length_m` of the truth along the corridor (a place that was mapped badly
+  // exactly where the robot stands).
+  PointList map_with_hole_at_truth(double half_length_m) const {
+    PointList map;
+    for (const Eigen::Vector3f& point : map_) {
+      if (std::abs(point.x() - kTruth.x()) > half_length_m) map.push_back(point);
+    }
+    return map;
+  }
+
+  // Searches around a fix `fix_offset_m` east of the truth; the scan is the truth's.
+  InitialPoseSearchResult search(const PointList& map, double fix_offset_m, std::optional<double> anchor_radius_m,
+                                 std::optional<double> placed_yaw_rad = std::nullopt) const {
+    const PointList scan = make_scan(corridor_, kTruth, 0.0);
+    const PlacedPose placed{kTruth.x() + fix_offset_m, kTruth.y(), placed_yaw_rad, anchor_radius_m};
+    const PoseEvaluationMapCrop crop = crop_map_for_pose_evaluation(map, Eigen::Vector2d(placed.x, placed.y), true);
+    const PreparedTarget target(crop.target_points, parameters_.evaluation.matcher);
+    CountingStopCheck never_stops;
+    return search_initial_pose(target, crop.target_points, scan, placed, parameters_, never_stops.check());
+  }
+
+  bool is_truth(const InitialPoseSearchResult& result) const {
+    return std::abs(result.pose.x - kTruth.x()) < kPositionToleranceM && std::abs(result.pose.y - kTruth.y()) < kPositionToleranceM &&
+           angle_difference_rad(result.pose.yaw_rad, 0.0) < kYawToleranceRad;
+  }
+
+  const Eigen::Vector3d kTruth{50.0, 0.1, kSensorHeightM};
+  SyntheticWorld corridor_;
+  PointList map_;
+  InitialPoseSearchParameters parameters_;
+};
+
+// The review of PR #148 (H1): with the truth fitting the map a little worse than a place that looks like it, the best fit
+// alone moved the start to the other place (or to the other way at the same place). The fix is within the anchor radius:
+// that is the placed pose, and a place outside it has to beat it by more than the margin.
+TEST_F(InitialPoseSearchAnchorTest, StaysAtTheFixWhenASimilarPlaceFitsBetterByLessThanTheMargin) {
+  const PointList map = map_with_hole_at_truth(kSmallHoleHalfLengthM);
+  const InitialPoseSearchResult result = search(map, kFixOffsetM, kAnchorRadiusM);
+
+  ASSERT_TRUE(result.is_found()) << result.message;
+  EXPECT_TRUE(result.is_answer_within_anchor) << result.message;
+  EXPECT_TRUE(is_truth(result)) << "pose (" << result.pose.x << ", " << result.pose.y << ", " << result.pose.yaw_rad << ")";
+  EXPECT_TRUE(result.is_placed_pose_hit);
+  // The world discriminates: a place outside the radius does fit better, but not by more than the margin.
+  EXPECT_GT(result.best_other_fit_score, result.placed_fit_score);
+  EXPECT_LE(result.best_other_fit_score, result.placed_fit_score + parameters_.move_fit_margin);
+}
+
+// Without the anchor radius (the path before PR #148 was fixed) the same fix does not start at the truth: this is what makes the
+// test above show something.
+TEST_F(InitialPoseSearchAnchorTest, WithoutTheAnchorRadiusTheBestFitAloneDoesNotStayAtTheFix) {
+  const PointList map = map_with_hole_at_truth(kSmallHoleHalfLengthM);
+  const InitialPoseSearchResult result = search(map, kFixOffsetM, std::nullopt);
+
+  ASSERT_TRUE(result.is_found()) << result.message;
+  EXPECT_FALSE(is_truth(result)) << "pose (" << result.pose.x << ", " << result.pose.y << ", " << result.pose.yaw_rad << ")";
+}
+
+TEST_F(InitialPoseSearchAnchorTest, MovesToAPlaceOutsideTheRadiusThatFitsBetterByMoreThanTheMargin) {
+  const PointList map = map_with_hole_at_truth(kBigHoleHalfLengthM);
+  const InitialPoseSearchResult result = search(map, kFixOffsetM, kAnchorRadiusM);
+
+  ASSERT_TRUE(result.is_found()) << result.message;
+  EXPECT_FALSE(result.is_answer_within_anchor);
+  EXPECT_GT(result.moved_m, kAnchorRadiusM);
+  EXPECT_GT(result.fit_score, result.placed_fit_score + parameters_.move_fit_margin);
+}
+
+// A fix that is not off at all, on a map without a hole: the answer is the truth, within the radius, and the places that look
+// the same (fit 1.0 too) do not take it away.
+TEST_F(InitialPoseSearchAnchorTest, StartsAtTheTruthOnAMapWithoutAHoleWhereThePlacesLookAlike) {
+  const InitialPoseSearchResult result = search(map_, kFixOffsetM, kAnchorRadiusM);
+  ASSERT_TRUE(result.is_found()) << result.message;
+  EXPECT_TRUE(result.is_answer_within_anchor);
+  EXPECT_TRUE(is_truth(result)) << "pose (" << result.pose.x << ", " << result.pose.y << ", " << result.pose.yaw_rad << ")";
+}
+
+// The places look alike every 8 m, so that the larger radius of a Float fix (2 m) has only the truth's place in it.
+class InitialPoseSearchWideAnchorTest : public InitialPoseSearchAnchorTest {
+ protected:
+  InitialPoseSearchWideAnchorTest() : InitialPoseSearchAnchorTest(2.0 * kPillarSpacingM) {}
+};
+
+// A Float fix is meters off: the larger radius (2 m) is still around the true place, and a place that looks the same 8 m along
+// does not take the start away. The yaw within the radius is the one that fits best: the radius says where, not which way.
+TEST_F(InitialPoseSearchWideAnchorTest, AFloatFixOneAndAHalfMetersOffStartsWithinTheLargerRadius) {
+  constexpr double kFloatFixOffsetM = 1.5;
+  constexpr double kFloatAnchorRadiusM = 2.0;
+  const PointList map = map_with_hole_at_truth(kSmallHoleHalfLengthM);
+  const InitialPoseSearchResult result = search(map, kFloatFixOffsetM, kFloatAnchorRadiusM);
+
+  ASSERT_TRUE(result.is_found()) << result.message;
+  EXPECT_TRUE(result.is_answer_within_anchor) << result.message;
+  EXPECT_LE(result.moved_m, kFloatAnchorRadiusM);
+}
+
+TEST_F(InitialPoseSearchAnchorTest, RefinesPosesInsideAndOutsideTheRadiusSeparately) {
+  const InitialPoseSearchResult anchored = search(map_, kFixOffsetM, kAnchorRadiusM);
+  const InitialPoseSearchResult plain = search(map_, kFixOffsetM, std::nullopt);
+  EXPECT_EQ(plain.refined_pose_count, parameters_.refinement_count);
+  EXPECT_GT(anchored.refined_pose_count, plain.refined_pose_count);
+  EXPECT_LE(anchored.refined_pose_count, 2 * parameters_.refinement_count);
+}
+
+TEST_F(InitialPoseSearchAnchorTest, CannotSearchWithAnAnchorRadiusThatIsNotPositiveAndFinite) {
+  for (const double radius_m : {0.0, -1.0, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()}) {
+    EXPECT_EQ(search(map_, kFixOffsetM, radius_m).outcome, InitialPoseSearchOutcome::kCannotSearch) << radius_m;
+  }
+}
+
+// A placed yaw has its own placed pose to refine: the anchor radius changes nothing.
+TEST_F(InitialPoseSearchAnchorTest, AnAnchorRadiusIsIgnoredWhenTheYawIsPlaced) {
+  const InitialPoseSearchResult result = search(map_, kFixOffsetM, kAnchorRadiusM, 0.05);
+  EXPECT_EQ(result.outcome, InitialPoseSearchOutcome::kKeptPlaced) << result.message;
+  EXPECT_FALSE(result.is_answer_within_anchor);
+}

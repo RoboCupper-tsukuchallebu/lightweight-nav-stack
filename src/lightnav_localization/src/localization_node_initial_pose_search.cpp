@@ -92,7 +92,10 @@ void LocalizationNode::maybe_start_initial_pose_search() {
   if (!has_fresh_evaluation_scan()) return;
   if (std::chrono::steady_clock::now() >= initial_pose_search_deadline_) return;  // poll_initial_pose_search gives up
 
-  const PlacedPose placed{initial_position_->x(), initial_position_->y(), initial_yaw_};
+  // GNSS の fix が始めた探索は、アンカー半径も渡す（半径の内側の当たりを「置いた姿勢と同じ」に扱わせる）。
+  std::optional<double> anchor_radius_m;
+  if (is_initial_pose_search_from_gnss_) anchor_radius_m = gnss_auto_init_anchor_radius_m_;
+  const PlacedPose placed{initial_position_->x(), initial_position_->y(), initial_yaw_, anchor_radius_m};
   const Eigen::Vector2d placed_position(placed.x, placed.y);
   // The same rule as the evaluation: the target of the prior map is kept until the pose moves away from its centre.
   const bool can_reuse_target =
@@ -295,6 +298,12 @@ void LocalizationNode::keep_placed_pose_after_failed_search(const InitialPoseSea
 }
 
 void LocalizationNode::abort_initial_pose_search() {
+  // GNSS が始めた探索の位置（アンテナ、yaw 無し）は置いた位置ではない。残すと、再び activate したときに yaw 合わせが
+  // 勝手に走り、GNSS の試し直しも「初期位置がある」で止まる。ビューアが置いた位置は消さない。
+  if (is_initial_pose_search_from_gnss_) {
+    initial_position_.reset();
+    initial_yaw_.reset();
+  }
   cancel_initial_pose_search();  // before the wait: the worker ends at its next check instead of at its deadline
   if (initial_pose_search_future_.valid()) {
     initial_pose_search_future_.wait();
