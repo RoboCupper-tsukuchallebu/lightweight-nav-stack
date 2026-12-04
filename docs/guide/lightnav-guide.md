@@ -112,9 +112,9 @@ X13 の `~/lightnav/`（`origin/develop` の 59a5a9d 時点）で lightnav を�
   4. GNSS 因子が 3 s 以内にあれば GPS_ONLY。
   5. それ以外は ODOM_ONLY。距離か時間が上限を超えると LOST。
   - odom を出すのは TRACKING・GPS_ONLY・ODOM_ONLY のときだけです。
-  - **スキャンだけが 0.5 s 来ないとき（車輪は来ている）は INPUT_STALE にしません。** 車輪と IMU の推測で、ODOM_ONLY（GNSS の fix が新しければ GPS_ONLY）のまま odom を出し続けます。スキャンが無いので TRACKING にはなりません。上限（距離・時間・σ）は通常の ODOM_ONLY と同じです（mapping モードは従来どおり INPUT_STALE）。
+  - **スキャンだけが 0.5 s 来ないとき（車輪は来ている）は INPUT_STALE にしません。** 車輪と IMU の推測で、ODOM_ONLY のまま odom を出し続けます（途切れる直前に受理した GNSS 因子が 3 s 以内なら GPS_ONLY ですが、スキャンが無い間は新しい因子が付かないので、すぐ ODOM_ONLY になります）。スキャンが無いので TRACKING にはなりません。上限（距離・時間・σ）は通常の ODOM_ONLY と同じです（mapping モードは従来どおり INPUT_STALE）。
   - LiDAR が切れている間の走行は localization では止めません。点群が `points_timeout_s` 来ないと obstacle_monitor が `is_input_stale` を出し、controller と safety_gate が止めます。
-  - **入力が戻った直後の地図照合は、受け入れ幅を広げません。** 車輪かスキャンが途切れたあとは、ODOM_ONLY でも `max(1, 3σ)` 倍に広げず元の幅（並進 1 m・回転は設定値）で照合します。odom で進めた位置が良いときに、戻った直後の照合で位置が変わらないようにするためです。照合が 1 回受理されると通常に戻ります（受理されるまでは時間が経っても広げません）。入力は途切れず照合だけが長く失敗した ODOM_ONLY は、今までどおり広げます。
+  - **入力が戻った直後の地図照合は、受け入れ幅を広げません。** 車輪かスキャンが途切れたあとは、ODOM_ONLY でも `max(1, 3σ)` 倍に広げず元の幅（並進 1 m・回転は設定値）で照合します。odom で進めた位置が良いときに、戻った直後の照合で位置が変わらないようにするためです。LiDAR オドメトリも、戻った最初のスキャンは元の幅（0.3 m）で見ます。照合が 1 回受理されると通常に戻ります（受理されるまでは時間が経っても広げません）。入力は途切れず照合だけが長く失敗した ODOM_ONLY は、今までどおり広げます。
   - `lost_recovery_enabled: true` なら LOST は固定されず、照合か GNSS で戻ります。LOST の間は照合のゲートを広げません。
   - mapping モードでは LOST にしません。
 - **mapping モード**: 保存は 3 段階です（①仮の地図 → ②バッチ再最適化 → ③ループ閉じ込みと標準偏差つきの最終版）。

@@ -138,6 +138,8 @@ struct Scenario {
   // この時刻以降は LiDAR オドメトリの照合を受け入れない。戻ったあと keyframe 間が車輪の因子だけになり、グラフの σ が
   // 途切れていた間の走行分だけ大きくなる（受け入れ幅を広げる量がこの σ で決まる）。
   double lidar_odometry_rejected_from_sec = std::numeric_limits<double>::infinity();
+  // observe_matches_from_sec 以降で最初に LiDAR オドメトリが走ったとき、その照合を受理したかを Report に取る。
+  bool observes_first_lidar_odometry_match = false;
   double correction_slew_rps = CorrectorParameters{}.slew_rps;
   double slip_gate_yaw_rad = LidarOdometryParameters{}.slip_gate_yaw_rad;
   double wheel_yaw_slip_threshold_rad = PoseGraphParameters{}.wheel_yaw_slip_threshold_rad;
@@ -186,6 +188,7 @@ struct Report {
   bool saw_tracking_while_observed = false;
   std::size_t accepted_matches_while_observed = 0;
   std::size_t translation_gate_rejections_while_observed = 0;
+  std::optional<bool> is_first_lidar_odometry_match_accepted_while_observed;
   bool is_tracking_at_end = false;
   double wheel_only_end_error_m = 0.0;
   bool published_after_reinitialize = false;
@@ -264,6 +267,7 @@ Report run(const Scenario& scenario) {
   Localizer localizer(parameters, map, scenario.is_gps_enabled ? std::optional<GpsOrigin>(kOrigin) : std::nullopt);
   localizer_pointer = &localizer;
   (void)localizer_pointer;
+  Report report;
   int match_counter = 0;
   double current_time_sec = 0.0;
   int gps_counter = 0;
@@ -294,8 +298,14 @@ Report run(const Scenario& scenario) {
       result.converged = true;
     });
   }
-  if (std::isfinite(scenario.lidar_odometry_rejected_from_sec)) {
+  if (std::isfinite(scenario.lidar_odometry_rejected_from_sec) || scenario.observes_first_lidar_odometry_match) {
     localizer.set_lidar_match_hook_for_test([&](MatchResult& result) {
+      // フックは LiDAR オドメトリ自身の受け入れ幅の判定のあとに呼ばれるので、is_accepted は幅を通ったかどうかを表す。
+      const bool is_observing = scenario.observe_matches_from_sec >= 0.0 && current_time_sec >= scenario.observe_matches_from_sec;
+      if (scenario.observes_first_lidar_odometry_match && is_observing &&
+          !report.is_first_lidar_odometry_match_accepted_while_observed) {
+        report.is_first_lidar_odometry_match_accepted_while_observed = result.is_accepted;
+      }
       if (current_time_sec >= scenario.lidar_odometry_rejected_from_sec) result.is_accepted = false;
     });
   }
@@ -309,7 +319,6 @@ Report run(const Scenario& scenario) {
   std::normal_distribution<double> noise(0.0, 1.0);
   Eigen::Isometry3d odom = Eigen::Isometry3d::Identity();
   Eigen::Isometry3d wheel_only = truth_at(0.0);
-  Report report;
   std::optional<double> pitch_step_begin_sec;
   bool has_observed_pitch_step = false;
   if (scenario.has_ramp && scenario.ramp_blend_m == 0.0) {
@@ -799,6 +808,49 @@ TEST(Localizer, DoesNotWidenTheGateRightAfterTheWheelOdometryComesBack) {
   EXPECT_DOUBLE_EQ(report.max_gate_scale_while_observed, 1.0);
   EXPECT_EQ(report.accepted_matches_while_observed, 0u);
   EXPECT_FALSE(report.saw_tracking_while_observed);
+}
+
+// 戻った直後の LiDAR オドメトリ（レビュー高 1）。LiDAR オドメトリの幅は 0.3 + 0.2 × 前のスキャンからの走行距離で、
+// 前のスキャンが途切れる前のままだと、途切れていた間に進んだ分だけ幅が広がる。戻った最初のスキャンは元の幅 0.3 m で見る。
+// 車輪の距離が 20% 多いので、8 s の途切れ（0.6 m/s、4.8 m）で odom の位置は真値から約 1 m ずれる。ずれは元の幅
+// 0.3 m の外、途切れていた間の走行で広がる幅（0.3 + 0.2 × 4.8 = 約 1.3 m）の内にある。
+constexpr double kLidarOdometryGapBeginSec = 8.0;
+constexpr double kLidarOdometryGapEndSec = 16.0;
+
+Scenario lidar_odometry_after_loss_scenario() {
+  Scenario scenario;
+  scenario.is_gps_enabled = false;
+  scenario.wheel_scale = 1.2;
+  scenario.observe_matches_from_sec = kLidarOdometryGapEndSec;
+  scenario.observes_first_lidar_odometry_match = true;
+  scenario.stop_sec = 20.0;
+  return scenario;
+}
+
+TEST(Localizer, RejectsALidarOdometryCorrectionBeyondTheBaseGateRightAfterTheScansComeBack) {
+  Scenario scenario = lidar_odometry_after_loss_scenario();
+  scenario.scan_gap_begin_sec = kLidarOdometryGapBeginSec;
+  scenario.scan_gap_end_sec = kLidarOdometryGapEndSec;
+  const Report report = run(scenario);
+  ASSERT_TRUE(report.is_first_lidar_odometry_match_accepted_while_observed.has_value());
+  EXPECT_FALSE(*report.is_first_lidar_odometry_match_accepted_while_observed);
+}
+
+TEST(Localizer, RejectsALidarOdometryCorrectionBeyondTheBaseGateRightAfterTheWheelOdometryComesBack) {
+  Scenario scenario = lidar_odometry_after_loss_scenario();
+  scenario.wheel_gap_begin_sec = kLidarOdometryGapBeginSec;
+  scenario.wheel_gap_end_sec = kLidarOdometryGapEndSec;
+  const Report report = run(scenario);
+  ASSERT_TRUE(report.is_first_lidar_odometry_match_accepted_while_observed.has_value());
+  EXPECT_FALSE(*report.is_first_lidar_odometry_match_accepted_while_observed);
+}
+
+// 対照: 入力が途切れていなければ、LiDAR オドメトリは今までどおり照合を受理する（最初のスキャンの幅を狭めるのは途切れの直後だけ）。
+TEST(Localizer, AcceptsALidarOdometryMatchWithoutAnInputLoss) {
+  Scenario scenario = lidar_odometry_after_loss_scenario();
+  const Report report = run(scenario);
+  ASSERT_TRUE(report.is_first_lidar_odometry_match_accepted_while_observed.has_value());
+  EXPECT_TRUE(*report.is_first_lidar_odometry_match_accepted_while_observed);
 }
 
 // 対照: 入力は途切れず、照合だけが長く失敗していた ODOM_ONLY は、今までどおり幅を広げる（#146 の守りは入力が

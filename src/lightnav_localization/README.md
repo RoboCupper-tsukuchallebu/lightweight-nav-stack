@@ -232,9 +232,14 @@ LOST に入ったときは WARN のログを出す。`false` にすると従来�
 | 途切れた入力 | 状態 | odom の出力 | 戻ったとき |
 |---|---|---|---|
 | 車輪（`wheel_timeout_s` 超え） | `INPUT_STALE` | 止める（今までどおり） | 地図照合の受け入れ幅を広げない |
-| スキャンだけ（`scan_timeout_s` 超え、車輪は来ている） | `ODOM_ONLY`（GNSS の fix が新しければ `GPS_ONLY`） | 続ける。車輪と IMU の推測で位置を出す | 地図照合の受け入れ幅を広げない |
+| スキャンだけ（`scan_timeout_s` 超え、車輪は来ている） | `ODOM_ONLY`（直前に受理した GNSS 因子が `gps_timeout_s` 以内なら `GPS_ONLY`） | 続ける。車輪と IMU の推測で位置を出す | 地図照合の受け入れ幅を広げない |
 
 - スキャンが無い間は地図を照合できないので、直近 5 s 以内に照合が通っていても `TRACKING` にはしない。
+- `GPS_ONLY` になるのは、途切れる直前に受理した GNSS 因子が `gps_timeout_s` 以内のときだけ。GNSS の因子は 1.2 s 以内の
+  keyframe に付けるので、スキャンが無い間は新しい因子が増えず、`GPS_ONLY` はすぐ終わって `ODOM_ONLY` になる。
+- 戻った最初のスキャンの LiDAR オドメトリは、元の幅（`lidar_odom_gate_translation_m` = 0.3 m）で見る。幅は
+  0.3 m + 0.2 × 前のスキャンからの走行距離で広がるが、距離の起点を途切れる前に置いたままにすると、途切れていた間に
+  進んだ分だけ幅が広がり、ずれた odom から大きな補正を受け入れてしまうため、起点を戻った時点の odom に置き直す。
 - 制限は通常の `ODOM_ONLY` と同じ（`odom_only_max_distance_m`・`odom_only_max_s`・`lost_position_std_m` を超えると `LOST`）。
   スキャンが無いと keyframe が増えないので、グラフの σ は戻るまで増えない。距離・時間の上限と、`drift_rate` で距離に比例して
   増やす σ（`lost_position_std_m` との比較）が効く。

@@ -166,6 +166,15 @@ struct Localizer::Implementation {
   // LOST の is_recovering_from_lost と違い、ODOM_ONLY は出力を続けるので、出力が戻っても消さない。
   // 消すのは地図照合が受理されたときだけ（initialize() は Implementation ごと作り直すので初期値に戻る）。
   bool is_recovering_from_input_loss = false;
+  // 入力が途切れたあと、まだスキャンを 1 つも処理していない。LiDAR オドメトリの幅は前のスキャンからの走行距離で
+  // 広がるので、前のスキャンが途切れる前のままだと、途切れていた間に進んだ分だけ幅が広がってしまう。
+  // 戻った最初のスキャンでは、距離の起点を今の odom に置き直して元の幅で見る（レビュー高 1）。
+  bool is_scan_distance_origin_stale = false;
+
+  void note_input_loss() {
+    is_recovering_from_input_loss = true;
+    is_scan_distance_origin_stale = true;
+  }
 
   Eigen::Isometry3d last_scan_odom_for_gate = Eigen::Isometry3d::Identity();
   double last_keyframe_sec = 0.0;  // all graph nodes are scan keyframes
@@ -476,7 +485,7 @@ struct Localizer::Implementation {
     } timer{*this, start};
     // 前のスキャンから scan_timeout_s を超えて空いていたら、戻ったばかりとして覚える。車輪のサンプルが
     // 間引かれていて update_state がその間に呼ばれなかった場合でも、この照合の前に覚えられる。
-    if (machine.is_scan_stale(make_state_inputs(pending.stamp))) is_recovering_from_input_loss = true;
+    if (machine.is_scan_stale(make_state_inputs(pending.stamp))) note_input_loss();
     const auto deskewed = deskew_scan(pending.scan, pending.stamp, buffer, parameters.lidar_to_base);
     const auto odom_now = buffer.interpolate(pending.stamp);
     if (!deskewed || !odom_now) return;
@@ -531,6 +540,12 @@ struct Localizer::Implementation {
     if (recent_odom) {
       const Eigen::Isometry3d recent_relative = invert_isometry(*recent_odom) * *raw_now;
       wheel_yaw_rate = std::atan2(recent_relative.rotation()(1, 0), recent_relative.rotation()(0, 0)) / wheel_rate_interval_sec;
+    }
+    if (is_scan_distance_origin_stale) {
+      // 途切れていた間の走行距離は、LiDAR オドメトリの幅（0.3 m + 0.2 × 距離）に入れない。入れると、途切れている間に
+      // ずれた odom の位置から、元の幅を超える補正を受け入れてしまう（Issue #146 の決定 2）。
+      last_scan_odom_for_gate = *odom_now;
+      is_scan_distance_origin_stale = false;
     }
     if (lidar.has_submap()) {
       // Keep the gate's scan-to-scan wheel distance independent of the optimized prediction.
@@ -685,7 +700,7 @@ struct Localizer::Implementation {
     if (state == LocalizationState::kLost) is_recovering_from_lost = true;
     if (machine.should_publish_odom()) is_recovering_from_lost = false;
     if (state == LocalizationState::kInputStale || machine.is_scan_stale(inputs)) {
-      is_recovering_from_input_loss = true;
+      note_input_loss();
     }
     return state;
   }
@@ -987,7 +1002,7 @@ std::optional<LocalizerOutput> Localizer::on_wheel_odom(double stamp_sec,
   // 車輪が wheel_timeout_s を超えて空いたあとの最初のサンプル。poll_state が呼ばれていなくても、スキャンの照合の前に
   // 覚える。（last_wheel_sec を更新する前に見る。開始前は何もしない。）
   if (self.is_started && self.machine.is_wheel_stale(self.make_state_inputs(stamp_sec))) {
-    self.is_recovering_from_input_loss = true;
+    self.note_input_loss();
   }
   if (!self.is_started) {
     self.internal_odom = odom_to_base;
