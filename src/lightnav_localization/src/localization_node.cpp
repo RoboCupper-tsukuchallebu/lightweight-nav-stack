@@ -385,6 +385,7 @@ void LocalizationNode::declare_parameters() {
   declare_parameter<double>("map_inlier_ratio_min", 0.5);
   declare_parameter<double>("map_gate_translation_m", 1.0);
   declare_parameter<double>("map_gate_rotation_rad", 0.2);
+  declare_parameter<int>("map_gate_widen_after_rejections", 10);
   declare_parameter<double>("map_covariance_scale", 1.0);
   declare_parameter<double>("map_sigma_floor_m", 0.05);
   declare_parameter<double>("map_sigma_floor_rad", 0.01);
@@ -759,6 +760,8 @@ bool LocalizationNode::read_parameters(std::string& error) {
       get_parameter("map_gate_translation_m").as_double();
   localizer_parameters_.map_matcher.gate_rotation_rad =
       get_parameter("map_gate_rotation_rad").as_double();
+  localizer_parameters_.map_gate_widen_after_rejections =
+      static_cast<int>(get_parameter("map_gate_widen_after_rejections").as_int());
   localizer_parameters_.map_information.covariance_scale =
       get_parameter("map_covariance_scale").as_double();
   localizer_parameters_.map_information.sigma_floor_m =
@@ -787,6 +790,7 @@ bool LocalizationNode::read_parameters(std::string& error) {
       localizer_parameters_.lidar_odometry.max_iterations > 0 &&
       localizer_parameters_.map_matcher.max_iterations > 0 &&
       localizer_parameters_.gps_conflict_window > 0 &&
+      localizer_parameters_.map_gate_widen_after_rejections > 0 &&
       localizer_parameters_.state.wheel_timeout_s >= 0.0 &&
       localizer_parameters_.state.scan_timeout_s >= 0.0 &&
       localizer_parameters_.state.gps_timeout_s >= 0.0 &&

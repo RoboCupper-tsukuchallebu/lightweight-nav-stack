@@ -166,6 +166,7 @@ localization_node:
     map_inlier_ratio_min: 0.5
     map_gate_translation_m: 1.0
     map_gate_rotation_rad: 0.2
+    map_gate_widen_after_rejections: 10
     map_covariance_scale: 1.0
     map_sigma_floor_m: 0.05
     map_sigma_floor_rad: 0.01

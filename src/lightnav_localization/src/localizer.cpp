@@ -99,6 +99,8 @@ StateMachineParameters state_parameters_for(const LocalizerParameters& parameter
     state_parameters.odom_only_max_distance_m = std::numeric_limits<double>::infinity();
     state_parameters.odom_only_max_s = std::numeric_limits<double>::infinity();
     state_parameters.lost_position_std_m = std::numeric_limits<double>::infinity();
+    // mapping ではスキャンが無い間に ODOM_ONLY で進めない（Issue #146 は localization だけの決定）。
+    state_parameters.is_odom_only_on_scan_loss = false;
   }
   return state_parameters;
 }
@@ -159,6 +161,41 @@ struct Localizer::Implementation {
   Eigen::Isometry3d last_wheel_pose = Eigen::Isometry3d::Identity();
   double position_std_m = 0.0;
   bool is_recovering_from_lost = false;  // LOST was entered and neither output state has followed yet
+  // 車輪かスキャンが時間切れで途切れ、そのあとに地図照合がまだ 1 回も受理されていない（Issue #146）。
+  // 途切れている間は odom だけで進んだ位置が正しい前提なので、戻った直後の照合は受け入れ幅を広げずに行う。
+  // LOST の is_recovering_from_lost と違い、ODOM_ONLY は出力を続けるので、出力が戻っても消さない。
+  // 消すのは地図照合が受理されたときだけ（initialize() は Implementation ごと作り直すので初期値に戻る）。
+  bool is_recovering_from_input_loss = false;
+  // 入力が途切れたあと、まだスキャンを 1 つも処理していない。LiDAR オドメトリの幅は前のスキャンからの走行距離で
+  // 広がるので、前のスキャンが途切れる前のままだと、途切れていた間に進んだ分だけ幅が広がってしまう。
+  // 戻った最初のスキャンでは、距離の起点を今の odom に置き直して元の幅で見る（レビュー高 1）。
+  bool is_scan_distance_origin_stale = false;
+  // is_recovering_from_input_loss の間に、地図照合が続けて棄却された回数。入力が途切れるたびに数え直す。
+  int consecutive_map_rejections_in_recovery = 0;
+
+  // mapping は今までどおり（Issue #146 は localization だけの決定）。mapping には地図照合が無く、守りを解く受理も棄却の
+  // 数え方も働かないので、守りも LiDAR オドメトリの起点の置き直しも立てない。
+  void note_input_loss() {
+    if (parameters.mapping) return;
+    is_recovering_from_input_loss = true;
+    is_scan_distance_origin_stale = true;
+    consecutive_map_rejections_in_recovery = 0;
+  }
+
+  void release_input_loss_recovery() {
+    is_recovering_from_input_loss = false;
+    consecutive_map_rejections_in_recovery = 0;
+  }
+
+  // 戻った直後の守りの中で棄却が続くのは、odom が元の幅を超えてずれている場合。守りを解かないと、受理されないまま
+  // ODOM_ONLY の上限まで続くので、棄却が map_gate_widen_after_rejections 回続いたら守りを解く。
+  void note_map_rejection() {
+    if (!is_recovering_from_input_loss) return;
+    ++consecutive_map_rejections_in_recovery;
+    if (consecutive_map_rejections_in_recovery >= parameters.map_gate_widen_after_rejections) {
+      release_input_loss_recovery();
+    }
+  }
 
   Eigen::Isometry3d last_scan_odom_for_gate = Eigen::Isometry3d::Identity();
   double last_keyframe_sec = 0.0;  // all graph nodes are scan keyframes
@@ -392,8 +429,10 @@ struct Localizer::Implementation {
     // Without a map match or GPS the estimate is less certain, so the gate widens with it. Not while LOST
     // (Issue #138 review): sigma keeps growing there, and one accepted match is enough to leave LOST, so a
     // widened gate would bring TRACKING back at a place as far off as the gate. The base gate bounds that.
+    // 入力が途切れたあとの照合も同じ（Issue #146）: odom で進めた位置を信じ、元の幅を超える補正は受け入れない。
+    // 照合の失敗が続いただけの長い ODOM_ONLY は入力の途切れではないので、今までどおり広げる。
     const bool is_tracking = stamp - last_map_sec <= parameters.state.tracking_window_s;
-    const bool is_widening_allowed = !is_tracking && !is_recovering_from_lost;
+    const bool is_widening_allowed = !is_tracking && !is_recovering_from_lost && !is_recovering_from_input_loss;
     const double gate_scale = is_widening_allowed ? std::max(1.0, 3.0 * position_std_m) : 1.0;
     map_match_statistics.last_gate_scale = gate_scale;
     const Eigen::Isometry3d difference = invert_isometry(estimate) * result.target_to_source;
@@ -405,9 +444,11 @@ struct Localizer::Implementation {
       else if (result.inlier_ratio < parameters.map_matcher.inlier_ratio_min) ++map_match_statistics.rejected_inlier_total;
       else if (difference.translation().norm() > parameters.map_matcher.gate_translation_m * gate_scale) ++map_match_statistics.rejected_translation_gate_total;
       else ++map_match_statistics.rejected_rotation_gate_total;
+      note_map_rejection();
       return;
     }
     ++map_match_statistics.accepted_total;
+    release_input_loss_recovery();
     graph->add_map_factor(node_index, result.target_to_source,
                           information_from_hessian(result.information, parameters.map_information));
     last_map_sec = stamp;
@@ -464,6 +505,9 @@ struct Localizer::Implementation {
         statistics.maximum_ms = std::max(statistics.maximum_ms, duration_ms);
       }
     } timer{*this, start};
+    // 前のスキャンから scan_timeout_s を超えて空いていたら、戻ったばかりとして覚える。車輪のサンプルが
+    // 間引かれていて update_state がその間に呼ばれなかった場合でも、この照合の前に覚えられる。
+    if (machine.is_scan_stale(make_state_inputs(pending.stamp))) note_input_loss();
     const auto deskewed = deskew_scan(pending.scan, pending.stamp, buffer, parameters.lidar_to_base);
     const auto odom_now = buffer.interpolate(pending.stamp);
     if (!deskewed || !odom_now) return;
@@ -518,6 +562,12 @@ struct Localizer::Implementation {
     if (recent_odom) {
       const Eigen::Isometry3d recent_relative = invert_isometry(*recent_odom) * *raw_now;
       wheel_yaw_rate = std::atan2(recent_relative.rotation()(1, 0), recent_relative.rotation()(0, 0)) / wheel_rate_interval_sec;
+    }
+    if (is_scan_distance_origin_stale) {
+      // 途切れていた間の走行距離は、LiDAR オドメトリの幅（0.3 m + 0.2 × 距離）に入れない。入れると、途切れている間に
+      // ずれた odom の位置から、元の幅を超える補正を受け入れてしまう（Issue #146 の決定 2）。
+      last_scan_odom_for_gate = *odom_now;
+      is_scan_distance_origin_stale = false;
     }
     if (lidar.has_submap()) {
       // Keep the gate's scan-to-scan wheel distance independent of the optimized prediction.
@@ -667,9 +717,13 @@ struct Localizer::Implementation {
 
   // INPUT_STALE in the middle of LOST does not count as having left it, so the gate stays at its base.
   LocalizationState update_state(double now_sec) {
-    const LocalizationState state = machine.update(make_state_inputs(now_sec));
+    const StateInputs inputs = make_state_inputs(now_sec);
+    const LocalizationState state = machine.update(inputs);
     if (state == LocalizationState::kLost) is_recovering_from_lost = true;
     if (machine.should_publish_odom()) is_recovering_from_lost = false;
+    if (state == LocalizationState::kInputStale || machine.is_scan_stale(inputs)) {
+      note_input_loss();
+    }
     return state;
   }
 
@@ -967,6 +1021,11 @@ std::optional<LocalizerOutput> Localizer::on_wheel_odom(double stamp_sec,
   }
   const double elapsed_sec = self.last_wheel_sec > kNeverSec ? stamp_sec - self.last_wheel_sec : 0.0;
   const double sample_interval_sec = elapsed_sec;
+  // 車輪が wheel_timeout_s を超えて空いたあとの最初のサンプル。poll_state が呼ばれていなくても、スキャンの照合の前に
+  // 覚える。（last_wheel_sec を更新する前に見る。開始前は何もしない。）
+  if (self.is_started && self.machine.is_wheel_stale(self.make_state_inputs(stamp_sec))) {
+    self.note_input_loss();
+  }
   if (!self.is_started) {
     self.internal_odom = odom_to_base;
     self.raw_wheel_pose = odom_to_base;

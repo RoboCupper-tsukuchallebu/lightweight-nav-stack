@@ -112,12 +112,15 @@ X13 の `~/lightnav/`（`origin/develop` の 59a5a9d 時点）で lightnav を�
     **探索の間は INITIALIZING で、odom は出ません**（Mac・合成の地図で 0.1〜0.5 s。X13 での実測はまだ。`/diagnostics` の `initial_pose_search_seconds` を見てください）。走行中や LOST 中に置き直したときも同じです。
   - 探索を切る（`initial_pose_search_enabled: false`）と、置いた位置を照合でずらしません（#138）。
 - **状態機械**（`state_machine.hpp`）:
-  1. 車輪が 0.2 s、スキャンが 0.5 s 来ないと INPUT_STALE。
+  1. 車輪が 0.2 s 来ないと INPUT_STALE（odom を止める）。
   2. 位置の σ が `lost_position_std_m` を超えると LOST。
-  3. 地図照合が 5 s 以内にあれば TRACKING。
+  3. 地図照合が 5 s 以内にあり、スキャンも来ていれば TRACKING。
   4. GNSS 因子が 3 s 以内にあれば GPS_ONLY。
   5. それ以外は ODOM_ONLY。距離か時間が上限を超えると LOST。
   - odom を出すのは TRACKING・GPS_ONLY・ODOM_ONLY のときだけです。
+  - **スキャンだけが 0.5 s 来ないとき（車輪は来ている）は INPUT_STALE にしません。** 車輪と IMU の推測で、ODOM_ONLY のまま odom を出し続けます（途切れる直前に受理した GNSS 因子が 3 s 以内なら GPS_ONLY ですが、スキャンが無い間は新しい因子が付かないので、すぐ ODOM_ONLY になります）。スキャンが無いので TRACKING にはなりません。上限（距離・時間・σ）は通常の ODOM_ONLY と同じです（mapping モードは従来どおり INPUT_STALE）。
+  - LiDAR が切れている間の走行は localization では止めません。点群が `points_timeout_s` 来ないと obstacle_monitor が `is_input_stale` を出し、controller と safety_gate が止めます。
+  - **入力が戻った直後の地図照合は、受け入れ幅を広げません。** 車輪かスキャンが途切れたあとは、ODOM_ONLY でも `max(1, 3σ)` 倍に広げず元の幅（並進 1 m・回転は設定値）で照合します。odom で進めた位置が良いときに、戻った直後の照合で位置が変わらないようにするためです。LiDAR オドメトリも、戻った最初のスキャンは元の幅（0.3 m）で見ます。守りは、照合が 1 回受理されるか、照合が続けて `map_gate_widen_after_rejections` 回（既定 10。地図照合はキーフレームごとなので約 1 Hz で、約 10 s）棄却されると解け、通常の幅に戻ります（受理も棄却の回数も満たさないうちは、時間が経っても広げません）。途切れている間に odom が元の幅を超えてずれていたときは、照合が棄却され続けるので、この回数で守りを解いて広げた幅で照合します。入力は途切れず照合だけが長く失敗した ODOM_ONLY は、今までどおり広げます。mapping モードでは守りを立てません（地図照合が無いため、今までどおり）。
   - `lost_recovery_enabled: true` なら LOST は固定されず、照合か GNSS で戻ります。LOST の間は照合のゲートを広げません。
   - mapping モードでは LOST にしません。
 - **mapping モード**: 保存は 3 段階です（①仮の地図 → ②バッチ再最適化 → ③ループ閉じ込みと標準偏差つきの最終版）。
@@ -580,6 +583,7 @@ configure のときの制約: `v_min ≤ v_slow ≤ v_max`、`avoid_trigger_m < 
 | `map_inlier_ratio_min` | 0.5 | 既定と同じ | 地図照合を受け入れる inlier 率 | 不可（起動時のみ） |
 | `map_gate_translation_m` | 1.0 | 既定と同じ | 地図照合の補正を受け入れる並進の上限 | 不可（起動時のみ） |
 | `map_gate_rotation_rad` | 0.2 | 2.0 | 地図照合の補正を受け入れる回転の上限。スリップのあとの正しい補正を捨てないよう広げている | 不可（起動時のみ） |
+| `map_gate_widen_after_rejections` | 10 | 既定と同じ | 入力が戻った直後は照合の幅を広げない。その間に地図照合がこの回数続けて棄却されたら、守りを解いて通常の（広がる）幅に戻す。受理 1 回でも解ける | 不可（起動時のみ） |
 | `map_covariance_scale` | 1.0 | 既定と同じ | 地図照合の共分散の倍率 | 不可（起動時のみ） |
 | `map_sigma_floor_m` | 0.05 | 既定と同じ | 地図照合の σ の下限（位置） | 不可（起動時のみ） |
 | `map_sigma_floor_rad` | 0.01 | 既定と同じ | 地図照合の σ の下限（角度） | 不可（起動時のみ） |
