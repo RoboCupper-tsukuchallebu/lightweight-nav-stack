@@ -62,8 +62,9 @@ localization_node:
     initial_pose_search_inlier_ratio_min: 0.0
     # How much better another place has to fit the map (the share of the scan's structure points on the map, 0 to 1) than
     # a placed pose that reaches the criterion, to be taken instead of it. A pose placed right is never moved away by
-    # noise: on the real outdoor map the gap of the best other place to a placed pose was at most 0.00 for the poses placed
-    # right and at most 0.01 for the poses placed 4 to 5 m off, so any value above 0.01 keeps both; this one is a wide margin.
+    # noise: on the real outdoor map the gap of the best other place to a placed pose was at most +0.004 for the poses
+    # placed right and at most +0.008 for the poses placed 4 to 5 m off, so any value above 0.01 keeps both; this one is a
+    # wide margin (ten times the noise).
     initial_pose_search_move_margin: 0.10
     # From ~/set_initial_pose to the end of the search, waiting for a scan included. Over it, whatever the search has found,
     # the placed pose is used as it is.
