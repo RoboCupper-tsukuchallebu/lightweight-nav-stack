@@ -23,6 +23,8 @@
 # tree, and prints the plan; no ssh, no docker).
 # config/robot.local.yaml on the robot (site tuning written by tsukuchalle_viewer, read after robot.yaml) is neither sent, nor
 # deleted, nor compared: step 5 extracts only files of the repository, and the end of this script only reports how much it holds.
+# docs/guide/ (the operation guide) is installed in the project directory of the robot too, replaced file by file like config/:
+# a file removed from the repository stays on the robot, and nothing is backed up (the files are not edited on the robot).
 set -euo pipefail
 
 # The remote shell expands the tilde, so it stays in single quotes.
@@ -162,7 +164,7 @@ if [ "$is_dry_run" = true ]; then
     robot) echo "  transfer:    none (clone, checkout and build on the robot; do not drive while it runs)" ;;
     local) echo "  transfer:    docker save | docker load, this machine -> robot (buildx linux/amd64 if this machine is not x86_64)" ;;
   esac
-  echo "  then:        compose.yaml / config / .env.example to the robot (stops on a robot.yaml difference)"
+  echo "  then:        compose.yaml / config / .env.example to the robot (stops on a robot.yaml difference), and docs/guide when ${short_sha} has it"
   exit 0
 fi
 
@@ -259,7 +261,14 @@ fi
 # 2. Files for the robot. config/robot.yaml may have been tuned on site: show the difference and stop instead of overwriting.
 staging_directory=$(mktemp -d)
 trap 'rm -rf "$staging_directory"' EXIT
-git archive "$commit_sha" docker/compose.yaml docker/config docker/.env.example | tar -x -C "$staging_directory"
+archive_paths=(docker/compose.yaml docker/config docker/.env.example)
+# A git-ref from before docs/guide existed has no such directory: install it without the guide instead of failing.
+has_guide=false
+if git cat-file -e "${commit_sha}:docs/guide" 2> /dev/null; then
+  has_guide=true
+  archive_paths+=(docs/guide)
+fi
+git archive "$commit_sha" "${archive_paths[@]}" | tar -x -C "$staging_directory"
 if ssh_robot "test -e ${ROBOT_PROJECT_PATH}/config/robot.yaml"; then
   ssh_robot "cat ${ROBOT_PROJECT_PATH}/config/robot.yaml" > "$staging_directory/robot.yaml.on-robot"
   if ! diff -u "$staging_directory/robot.yaml.on-robot" "$staging_directory/docker/config/robot.yaml"; then
@@ -337,8 +346,12 @@ case "$build_on" in
 esac
 ssh_robot "docker tag ${image_tag} lightnav:latest"
 
-# 5. compose.yaml, config/, .env.example. .env is never overwritten; it is created from .env.example only when missing.
-tar -C "$staging_directory/docker" -c compose.yaml config .env.example | ssh_robot "mkdir -p ${ROBOT_PROJECT_PATH}/data && tar -x -C ${ROBOT_PROJECT_PATH}"
+# 5. compose.yaml, config/, .env.example, docs/guide/. .env is never overwritten; it is created from .env.example only when missing.
+tar_arguments=(-C "$staging_directory/docker" compose.yaml config .env.example)
+if [ "$has_guide" = true ]; then
+  tar_arguments+=(-C "$staging_directory" docs/guide)
+fi
+tar -c "${tar_arguments[@]}" | ssh_robot "mkdir -p ${ROBOT_PROJECT_PATH}/data && tar -x -C ${ROBOT_PROJECT_PATH}"
 if ssh_robot "test -e ${ROBOT_PROJECT_PATH}/.env"; then
   env_note=".env: kept as it is."
 else
@@ -347,11 +360,17 @@ else
 fi
 
 site_note=$(describe_site_parameters)
+if [ "$has_guide" = true ]; then
+  guide_note="docs/guide: installed in ${ROBOT_PROJECT_PATH}/docs/guide."
+else
+  guide_note="docs/guide: ${short_sha} has no docs/guide, so none was installed."
+fi
 
 cat <<EOF_MESSAGE
 
 deploy: ${image_tag} (and latest), built on ${build_on}, installed in ${ROBOT_PROJECT_PATH} on the robot. ${env_note}
 ${site_note}
+${guide_note}
 Nothing was started. On the robot, with a person's approval each time:
   cd ${ROBOT_PROJECT_PATH}
   docker compose up -d gnss_merge                   # publishes /gnss/merged (gps_topic of robot.yaml); no /cmd_vel. Also started by: up -d localization

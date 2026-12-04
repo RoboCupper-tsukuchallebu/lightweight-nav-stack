@@ -12,6 +12,7 @@ output_file="$work_directory/output.txt"
 mkdir -p "$fake_bin"
 
 # The fakes. FAKE_UNREACHABLE: ssh destinations that time out. FAKE_RUNNING_CONTAINERS: what `docker ps` prints on the robot.
+# FAKE_TAR_FILE: where the fake ssh saves the tar stream that deploy.sh sends to the robot (default: thrown away).
 cat > "$fake_bin/ssh" <<'FAKE_SSH'
 #!/usr/bin/env bash
 echo "ssh $*" >> "$FAKE_LOG"
@@ -28,6 +29,7 @@ case "$command_line" in
   df*) echo 100 ;;
   "test -e"*) exit 1 ;;
   "docker ps"*) printf '%s' "${FAKE_RUNNING_CONTAINERS:-}" ;;
+  "mkdir -p"*"tar -x"*) cat > "${FAKE_TAR_FILE:-/dev/null}" ;;
   env*"bash -s"*) cat >> "$FAKE_LOG" ;;
   *) cat > /dev/null ;;
 esac
@@ -226,6 +228,33 @@ assert_output_has 'colcon parallel workers: 1'
 run_deploy LIGHTNAV_ROBOT_HOST=robot LIGHTNAV_BUILD_HOST=build-machine LIGHTNAV_DRY_RUN=1 --
 assert_status 0
 [ ! -s "$command_log" ] || fail 'the dry run (environment variable) called ssh or docker'
+
+current_test=ref_without_the_guide_is_installed_without_it
+tar_file="$work_directory/sent-without-guide.tar"
+run_deploy LIGHTNAV_ROBOT_HOST=robot LIGHTNAV_BUILD_HOST=build-machine "FAKE_TAR_FILE=${tar_file}" --
+assert_status 0
+assert_output_has 'has no docs/guide, so none was installed'
+tar -tf "$tar_file" | grep -qx 'compose.yaml' || fail 'compose.yaml is not in the files sent to the robot'
+! tar -tf "$tar_file" | grep -q '^docs' || fail 'docs were sent although the commit has no docs/guide'
+
+current_test=guide_is_installed_next_to_compose_and_config
+mkdir -p docs/guide
+echo '# guide' > docs/guide/lightnav-guide.md
+echo 'not part of the guide' > docs/other.md
+git add docs
+git -c user.name=test -c user.email=test@example.invalid commit --quiet -m 'add the guide'
+git push --quiet origin develop
+tar_file="$work_directory/sent-with-guide.tar"
+run_deploy LIGHTNAV_ROBOT_HOST=robot LIGHTNAV_BUILD_HOST=build-machine "FAKE_TAR_FILE=${tar_file}" --
+assert_status 0
+assert_output_has 'docs/guide: installed in ~/lightnav/docs/guide'
+tar -tf "$tar_file" | grep -qx 'docs/guide/lightnav-guide.md' || fail 'the guide is not in the files sent to the robot'
+tar -tf "$tar_file" | grep -qx 'compose.yaml' || fail 'compose.yaml is not in the files sent with the guide'
+tar -tf "$tar_file" | grep -qx 'config/robot.yaml' || fail 'config/robot.yaml is not in the files sent with the guide'
+! tar -tf "$tar_file" | grep -q 'docs/other.md' || fail 'a file outside docs/guide was sent'
+run_deploy LIGHTNAV_ROBOT_HOST=robot LIGHTNAV_BUILD_ON=robot -- --dry-run
+assert_status 0
+assert_output_has 'and docs/guide when'
 
 current_test=dirty_working_tree_stops
 echo dirty > "$work_directory/repository/untracked.txt"
