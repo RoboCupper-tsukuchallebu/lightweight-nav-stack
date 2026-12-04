@@ -52,6 +52,35 @@ def test_initial_pose_options_are_for_localization_only_and_exclusive():
         parse("--mode", "localization", "--initial-pose", "0,0,0", "--initial-pose-from-trajectory", "t.csv")
 
 
+def test_the_initial_pose_search_is_off_in_a_replay_that_puts_a_pose_unless_asked():
+    putting = parse("--mode", "localization", "--initial-pose", "1,2,0.5")
+    assert replay_arguments.initial_pose_search_enabled(putting) is False
+    assert replay_arguments.initial_pose_search_node_parameters(putting) == ["initial_pose_search_enabled:=false"]
+
+    from_trajectory = parse("--mode", "localization", "--initial-pose-from-trajectory", "t.csv")
+    assert replay_arguments.initial_pose_search_node_parameters(from_trajectory) == ["initial_pose_search_enabled:=false"]
+
+    searching = parse("--mode", "localization", "--initial-pose", "1,2,0.5", "--initial-pose-search")
+    assert replay_arguments.initial_pose_search_enabled(searching) is True
+    assert replay_arguments.initial_pose_search_node_parameters(searching) == ["initial_pose_search_enabled:=true"]
+
+
+def test_the_initial_pose_search_is_left_alone_without_an_initial_pose():
+    plain = parse("--mode", "localization")
+    assert replay_arguments.initial_pose_search_enabled(plain) is None
+    assert replay_arguments.initial_pose_search_node_parameters(plain) == []
+    with pytest.raises(SystemExit):
+        parse("--mode", "localization", "--initial-pose-search")
+
+
+def test_an_explicit_node_param_for_the_initial_pose_search_wins():
+    explicit = parse("--mode", "localization", "--initial-pose", "1,2,0.5", "--node-param", "initial_pose_search_enabled:=true")
+    assert replay_arguments.initial_pose_search_enabled(explicit) is True
+    last_wins = parse("--mode", "localization", "--initial-pose", "1,2,0.5", "--initial-pose-search",
+                      "--node-param", "initial_pose_search_enabled:=true", "--node-param", "initial_pose_search_enabled:=false")
+    assert replay_arguments.initial_pose_search_enabled(last_wins) is False
+
+
 def test_save_timeout_must_be_positive():
     assert parse("--save-timeout", "30").save_timeout == 30.0
     with pytest.raises(SystemExit):

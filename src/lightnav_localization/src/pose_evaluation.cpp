@@ -13,8 +13,13 @@ namespace {
 constexpr double kGroundHeightPercentile = 0.1;
 constexpr std::size_t kMinimumHeightPointCount = 20;
 
-// Low percentile of the finite heights of the points within kPoseEvaluationHeightRadiusM of `center`.
-std::optional<double> ground_height(const PointList& points, const Eigen::Vector2d& center) {
+double wrap_angle_rad(double angle_rad) { return std::atan2(std::sin(angle_rad), std::cos(angle_rad)); }
+
+double yaw_of_rotation(const Eigen::Matrix3d& rotation) { return std::atan2(rotation(1, 0), rotation(0, 0)); }
+
+}  // namespace
+
+std::optional<double> estimate_ground_height(const PointList& points, const Eigen::Vector2d& center) {
   std::vector<float> heights;
   heights.reserve(points.size());
   for (const Eigen::Vector3f& point : points) {
@@ -28,12 +33,6 @@ std::optional<double> ground_height(const PointList& points, const Eigen::Vector
   std::nth_element(heights.begin(), heights.begin() + percentile_index, heights.end());
   return static_cast<double>(heights[static_cast<std::size_t>(percentile_index)]);
 }
-
-double wrap_angle_rad(double angle_rad) { return std::atan2(std::sin(angle_rad), std::cos(angle_rad)); }
-
-double yaw_of_rotation(const Eigen::Matrix3d& rotation) { return std::atan2(rotation(1, 0), rotation(0, 0)); }
-
-}  // namespace
 
 PoseEvaluationMapCrop crop_map_for_pose_evaluation(const PointList& map_points, const Eigen::Vector2d& center,
                                                    bool should_collect_target_points) {
@@ -50,9 +49,9 @@ PoseEvaluationMapCrop crop_map_for_pose_evaluation(const PointList& map_points, 
 std::optional<double> estimate_candidate_base_height(const PointList& map_height_points,
                                                      const Eigen::Vector2d& candidate_position,
                                                      const PointList& scan_in_base) {
-  const std::optional<double> map_ground = ground_height(map_height_points, candidate_position);
+  const std::optional<double> map_ground = estimate_ground_height(map_height_points, candidate_position);
   if (!map_ground) return std::nullopt;
-  const std::optional<double> scan_ground = ground_height(scan_in_base, Eigen::Vector2d::Zero());
+  const std::optional<double> scan_ground = estimate_ground_height(scan_in_base, Eigen::Vector2d::Zero());
   if (!scan_ground) return map_ground;
   return *map_ground - *scan_ground;
 }
@@ -84,6 +83,7 @@ PoseEvaluationResult evaluate_pose_candidate(const PreparedTarget& target, const
     result.refined_dx_m = refined.x() - candidate.x;
     result.refined_dy_m = refined.y() - candidate.y;
     result.refined_dyaw_rad = wrap_angle_rad(yaw_of_rotation(match.target_to_source.rotation()) - candidate.yaw_rad);
+    result.refined_dz_m = refined.z() - start_height_m;
   }
   result.would_track = result.is_converged && result.inlier_ratio >= parameters.matcher.inlier_ratio_min;
   result.message = result.would_track ? "evaluated: the map match would track"
