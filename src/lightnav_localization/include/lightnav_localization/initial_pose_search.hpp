@@ -31,12 +31,14 @@ namespace lightnav_localization {
 // hit says little about being at the right place; the places are compared by their fit_score at the refined pose.
 //
 // The decision (the user's decision on Issue #141):
-//  - The placed pose is a hit: it stays as it was placed (kKeptPlaced; the refined pose is only the evaluation), unless
-//    another place (not the same peak as the placed pose) has a hit whose fit_score is higher than the placed pose's by
-//    more than `move_fit_margin`. A pose that was placed right is not moved: not to another place, and not by the
+//  - The placed pose is a hit that stayed at its peak (the refined pose is within distinct_translation_m and
+//    distinct_yaw_rad of the placed pose): it stays as it was placed (kKeptPlaced; the refined pose is only the
+//    evaluation), unless another place (not the same peak as the placed pose) has a hit whose fit_score is higher than
+//    the placed pose's by more than `move_fit_margin`. A refined placed pose that GICP slid farther away (a pose placed
+//    meters off and turned slides to the truth) is not the placed pose: it counts as another place. A pose that was placed right is not moved: not to another place, and not by the
 //    refinement either (GICP slides along a road: on a real map it took a pose placed right 1.8 m away).
-//  - The placed pose is not a hit (did not converge or does not reach the criterion): the other place with the best
-//    fit_score among the hits is taken, with no margin.
+//  - The placed pose is not a hit (did not converge, does not reach the criterion, or slid away from its peak): the other
+//    place with the best fit_score among the hits is taken, with no margin.
 //  - No hit at all: the placed pose stays (kNotReached).
 //  - The time limit comes first, wherever it comes: the placed pose stays, whatever was found so far (kTimeLimit).
 
@@ -72,7 +74,7 @@ struct InitialPoseSearchResult {
   double height_m = 0.0;                    // kFound, kKeptPlaced: the base height of the refined pose
   double inlier_ratio = 0.0;                // kFound, kKeptPlaced: of the refined pose; otherwise the best of the refined poses (0 without any)
   double fit_score = 0.0;                   // kFound, kKeptPlaced: the share of structure points on the map at the refined pose
-  bool is_placed_pose_hit = false;          // the refined placed pose reached the criterion
+  bool is_placed_pose_hit = false;          // the refined placed pose reached the criterion and stayed at the peak of the placed pose
   double placed_fit_score = 0.0;            // the fit_score of the refined placed pose (0 when it could not be refined)
   double best_other_fit_score = 0.0;        // the best fit_score among the hits of other places (0 without one)
   double moved_m = 0.0;                     // kFound: how far `pose` is from the placed position (0 otherwise)

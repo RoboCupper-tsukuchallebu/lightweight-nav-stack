@@ -97,6 +97,40 @@ TEST_F(InitialPoseSearchTest, FindsTheTruthFromAPoseShiftedByMetersAndTurnedByNi
   EXPECT_FALSE(result.is_time_limit_reached);
 }
 
+// A straight corridor without pillars (the one of the node's tests): GICP slides a pose placed meters off and turned
+// along it, to the truth or the other way. A refined placed pose that slid to the truth (a hit with fit 1.0 there) is not
+// "the placed pose, placed right": the search has to start at the truth, not where it was placed (review of PR #145).
+TEST(InitialPoseSearchPlainCorridor, StartsAtTheTruthWhenGicpSlidesAPlacedPoseThatWasMetersOffToTheTruth) {
+  SyntheticWorld corridor({Eigen::Vector2d(0.0, 0.0), Eigen::Vector2d(30.0, 0.0)}, true);
+  const PointList map = corridor.sample_map(0.2);
+  const Eigen::Vector3d truth(5.0, 0.0, kSensorHeightM);
+  const double truth_yaw_rad = 0.7;
+  const PointList scan = make_scan(corridor, truth, truth_yaw_rad);
+  struct Placement {
+    double shift_x_m;
+    double shift_y_m;
+    double turn_rad;
+  };
+  const std::vector<Placement> placements = {{3.0, -1.0, kQuarterTurnRad}, {3.0, 1.0, -kQuarterTurnRad},
+                                             {2.5, 0.5, 2.1},              {4.0, -1.0, 1.05},
+                                             {-3.0, 0.5, kQuarterTurnRad}, {5.0, 0.0, -1.7}};
+  const InitialPoseSearchParameters parameters;
+  for (const Placement& placement : placements) {
+    SCOPED_TRACE(::testing::Message() << "shift (" << placement.shift_x_m << ", " << placement.shift_y_m << ") turn "
+                                      << placement.turn_rad);
+    const PlacedPose placed{truth.x() + placement.shift_x_m, truth.y() + placement.shift_y_m, truth_yaw_rad + placement.turn_rad};
+    const PoseEvaluationMapCrop crop = crop_map_for_pose_evaluation(map, Eigen::Vector2d(placed.x, placed.y), true);
+    const PreparedTarget target(crop.target_points, parameters.evaluation.matcher);
+    const StopCheck never_stops = []() { return SearchStop::kContinue; };
+    const InitialPoseSearchResult result = search_initial_pose(target, crop.target_points, scan, placed, parameters, never_stops);
+    ASSERT_TRUE(result.is_found()) << result.message << " placed pose fit " << result.placed_fit_score << ", best other "
+                                   << result.best_other_fit_score;
+    EXPECT_NEAR(result.pose.x, truth.x(), kPositionToleranceM);
+    EXPECT_NEAR(result.pose.y, truth.y(), kPositionToleranceM);
+    EXPECT_LT(angle_difference_rad(result.pose.yaw_rad, truth_yaw_rad), kYawToleranceRad);
+  }
+}
+
 // A pose facing the other way, 4 m off, that GICP still takes to a place that reaches the criterion: the truth fits better
 // (1.00 against 0.95 here, a corridor has few features), so it is moved to only when the margin is small enough. With the
 // default margin (0.10) the placed pose stays: the decision for Issue #141 is to move only when another place clearly wins.

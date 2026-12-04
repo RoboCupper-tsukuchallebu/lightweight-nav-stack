@@ -354,12 +354,28 @@ void fill_answer(const RefinedPose& answer, const PlacedPose& placed, InitialPos
   if (placed.yaw_rad) result.turned_rad = std::abs(wrap_angle_rad(answer.pose.yaw_rad - *placed.yaw_rad));
 }
 
+// Whether the refined placed pose is still the placed pose: a hit that stayed within the same peak (distinct_translation_m
+// and distinct_yaw_rad) of where it was placed. A hit that GICP slid farther away (a pose placed 3 m and 90 deg off slides
+// to the truth) is another place, not the placed pose: keeping "the placed pose" then would start where it was placed.
+bool is_anchored_hit(const RefinedPose& refined, const PlacedPose& placed, const InitialPoseSearchParameters& parameters) {
+  return refined.is_hit && placed.yaw_rad &&
+         is_same_peak(Eigen::Vector2d(refined.pose.x, refined.pose.y), refined.pose.yaw_rad, Eigen::Vector2d(placed.x, placed.y),
+                      *placed.yaw_rad, parameters);
+}
+
 // Fills `result` from the refined poses, by the decision in the header. `placed_refinements` are the refined poses that
 // stand for the placed pose, `other_refinements` the refined poses of the other places.
 InitialPoseSearchResult decide(const std::vector<RefinedPose>& placed_refinements, const std::vector<RefinedPose>& other_refinements,
                                const PlacedPose& placed, const InitialPoseSearchParameters& parameters,
                                double best_inlier_ratio, InitialPoseSearchResult result) {
-  const RefinedPose* placed_hit = best_hit(placed_refinements, Eigen::Vector2d(placed.x, placed.y), [](const RefinedPose&) { return false; });
+  const Eigen::Vector2d placed_position(placed.x, placed.y);
+  // A refined placed pose that slid away from where it was placed competes with the other places (below).
+  std::vector<RefinedPose> anchored_refinements;
+  std::vector<RefinedPose> other_candidates = other_refinements;
+  for (const RefinedPose& refined : placed_refinements) {
+    (is_anchored_hit(refined, placed, parameters) ? anchored_refinements : other_candidates).push_back(refined);
+  }
+  const RefinedPose* placed_hit = best_hit(anchored_refinements, placed_position, [](const RefinedPose&) { return false; });
   // Without a hit, the refined placed pose that fits best still gives the placed fit_score (for the log).
   const RefinedPose* placed_best = placed_hit;
   for (const RefinedPose& refined : placed_refinements) {
@@ -369,10 +385,9 @@ InitialPoseSearchResult decide(const std::vector<RefinedPose>& placed_refinement
   result.placed_fit_score = placed_best ? placed_best->fit_score : 0.0;
 
   // A hit at the same peak as the placed pose is the placed pose again (the next grid point), not another place.
-  const Eigen::Vector2d placed_peak_position = placed_hit ? Eigen::Vector2d(placed_hit->pose.x, placed_hit->pose.y) : Eigen::Vector2d::Zero();
-  const RefinedPose* other_hit = best_hit(other_refinements, Eigen::Vector2d(placed.x, placed.y), [&](const RefinedPose& refined) {
+  const RefinedPose* other_hit = best_hit(other_candidates, placed_position, [&](const RefinedPose& refined) {
     return placed_hit != nullptr && is_same_peak(Eigen::Vector2d(refined.pose.x, refined.pose.y), refined.pose.yaw_rad,
-                                                 placed_peak_position, placed_hit->pose.yaw_rad, parameters);
+                                                 placed_position, *placed.yaw_rad, parameters);
   });
   result.best_other_fit_score = other_hit ? other_hit->fit_score : 0.0;
 
@@ -381,7 +396,7 @@ InitialPoseSearchResult decide(const std::vector<RefinedPose>& placed_refinement
     fill_answer(*other_hit, placed, result);
     result.outcome = InitialPoseSearchOutcome::kFound;
     result.message = placed_hit ? "another place fits the map better than the placed pose by more than the margin"
-                                : "the placed pose did not reach the TRACKING criterion; another place did";
+                                : "the placed pose did not stay where it was placed with a TRACKING-criterion fit; another place did";
     return result;
   }
   if (placed_hit != nullptr) {
