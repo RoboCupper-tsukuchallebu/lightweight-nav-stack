@@ -138,26 +138,25 @@ TEST_F(InitialPoseSearchNodeTest, FindsPositionAndYawWhenOnlyAPositionIsPlaced) 
   EXPECT_NEAR(yaw_from_quaternion(last_odom_.pose.pose.orientation), kTruthYaw, kYawToleranceRad);
 }
 
-// A pose that was placed right is not moved to another place (the decision for Issue #141): the localization starts at the
-// placed pose refined by GICP, and the search says so in the diagnostics, not in last_error.
+// A pose that was placed right is not moved (the decision for Issue #141): the localization starts at the placed pose, and
+// the search says so in the diagnostics, not in last_error.
 TEST_F(InitialPoseSearchNodeTest, StartsFromThePlacedPoseWhenItWasPlacedRight) {
   start_node(make_search_options());
   const Eigen::Vector3d placed = kTruthPosition + Eigen::Vector3d(0.3, -0.2, 0.0);
   const auto response = place(placed.x(), placed.y(), kTruthYaw + 0.05);
   ASSERT_NE(response, nullptr);
   EXPECT_TRUE(response->accepted);
-  ASSERT_TRUE(wait_for_search_result("placed_refined"));
+  ASSERT_TRUE(wait_for_search_result("kept_placed"));
   EXPECT_EQ(state_diagnostic("initial_pose_search_placed_pose_hit"), "true");
   ASSERT_TRUE(run_until([this]() { return odom_count_ > 0; }, 15000ms, kInputWheel | kInputScans))
       << "last_error: " << last_status_.last_error;
-  // The first odom is at the placed pose refined (a few tenths of a meter from the placed one), not at another place.
-  EXPECT_LT((last_odom_position() - placed.head<2>()).norm(), 0.6);
-  EXPECT_NEAR(last_odom_position().x(), kTruthPosition.x(), kPositionToleranceM);
+  // The first odom is at the placed pose (the map match then slews it at most 0.2 m/s), not at the truth 0.36 m away.
+  EXPECT_LT((last_odom_position() - placed.head<2>()).norm(), 0.05);
   EXPECT_EQ(last_status_.last_error.find("initial pose search"), std::string::npos) << last_status_.last_error;
 }
 
-// Issue #138 and #141 together, with the search on (its default): TRACKING, then LOST, then a new initial pose, the search
-// around it, and TRACKING again.
+// Issue #138 and #141 together, with the search on (its default): TRACKING, then LOST, then a new initial pose (placed right,
+// so it stays), the search around it, and TRACKING again.
 TEST_F(InitialPoseSearchNodeTest, ResumesTrackingThroughTheSearchAfterLostAndANewInitialPose) {
   rclcpp::NodeOptions options = make_search_options();
   options.append_parameter_override("tracking_window_s", 0.5);
@@ -167,15 +166,15 @@ TEST_F(InitialPoseSearchNodeTest, ResumesTrackingThroughTheSearchAfterLostAndANe
   ASSERT_NE(place(kTruthPosition.x(), kTruthPosition.y(), kTruthYaw), nullptr);
   ASSERT_TRUE(run_until([this]() { return last_status_.state == LocalizationStatus::TRACKING && odom_count_ > 0; }, 15000ms,
                         kInputWheel | kInputScans));
-  ASSERT_TRUE(wait_for_search_result("placed_refined"));
+  ASSERT_TRUE(wait_for_search_result("kept_placed"));
 
   node_->set_map_match_hook_for_test([](MatchResult& result) { result.converged = false; });
   ASSERT_TRUE(run_until([this]() { return last_status_.state == LocalizationStatus::LOST; }, 15000ms, kInputWheel | kInputScans));
   node_->set_map_match_hook_for_test([](MatchResult&) {});  // the hook outlives the initialization: take it away
 
-  // Placed a few meters off and turned: the search finds the way back, and the localization tracks again.
+  // Placed again, close to the truth: the search runs (the response says so), the pose stays, and the localization tracks again.
   const int odom_count_before = odom_count_;
-  const auto response = place(kTruthPosition.x() + kShiftM, kTruthPosition.y() - 1.0, kTruthYaw + kQuarterTurnRad);
+  const auto response = place(kTruthPosition.x() + 0.4, kTruthPosition.y() - 0.2, kTruthYaw + 0.05);
   ASSERT_NE(response, nullptr);
   EXPECT_TRUE(response->accepted);
   EXPECT_NE(response->message.find("searching"), std::string::npos) << response->message;
@@ -184,8 +183,8 @@ TEST_F(InitialPoseSearchNodeTest, ResumesTrackingThroughTheSearchAfterLostAndANe
       << "last_error: " << last_status_.last_error;  // odom is withheld while LOST: it flows again once the search ends
   ASSERT_TRUE(run_until([this]() { return last_status_.state == LocalizationStatus::TRACKING; }, 15000ms, kInputWheel | kInputScans))
       << "last_error: " << last_status_.last_error;
-  EXPECT_NEAR(last_odom_position().x(), kTruthPosition.x(), kPositionToleranceM);
-  EXPECT_NEAR(last_odom_position().y(), kTruthPosition.y(), kPositionToleranceM);
+  // The pose was placed 0.45 m off and stayed there; the map match then pulls it to the truth at 0.2 m/s at most.
+  EXPECT_LT((last_odom_position() - kTruthPosition.head<2>()).norm(), 0.6);
   EXPECT_NEAR(yaw_from_quaternion(last_odom_.pose.pose.orientation), kTruthYaw, kYawToleranceRad);
 }
 

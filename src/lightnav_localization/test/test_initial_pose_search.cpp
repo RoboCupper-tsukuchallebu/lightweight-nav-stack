@@ -112,8 +112,10 @@ TEST_F(InitialPoseSearchTest, MovesFromAPlacedPoseThatIsAHitOnlyWhenTheTruthBeat
 
   parameters_.move_fit_margin = InitialPoseSearchParameters{}.move_fit_margin;
   const InitialPoseSearchResult kept = search(scan, placed);
-  ASSERT_EQ(kept.outcome, InitialPoseSearchOutcome::kPlacedPoseRefined) << kept.message;
-  EXPECT_LT(kept.moved_m, 1.5);  // the placed pose refined, near where it was placed (not the truth 4 m away)
+  ASSERT_EQ(kept.outcome, InitialPoseSearchOutcome::kKeptPlaced) << kept.message;
+  EXPECT_DOUBLE_EQ(kept.pose.x, placed.x);
+  EXPECT_DOUBLE_EQ(kept.pose.y, placed.y);
+  EXPECT_DOUBLE_EQ(kept.pose.yaw_rad, *placed.yaw_rad);
   EXPECT_LE(kept.best_other_fit_score, kept.placed_fit_score + parameters_.move_fit_margin);
 }
 
@@ -123,19 +125,19 @@ TEST_F(InitialPoseSearchTest, FindsTheTruthAboutTheRadiusAway) {
   expect_truth(search(scan, {kTruthPosition.x() + 9.0, kTruthPosition.y() + 0.5, 0.0}));
 }
 
-// A pose that was placed right is not moved to another place: the answer is the placed pose itself, refined by GICP (a few
-// centimeters here), and nothing beats it.
-TEST_F(InitialPoseSearchTest, RefinesAPoseThatWasPlacedRightOnTheTruthAndDoesNotMoveItAway) {
+// A pose that was placed right is not moved: the outcome is "kept", and the pose is the placed one, exactly (not what GICP
+// makes of it).
+TEST_F(InitialPoseSearchTest, KeepsAPoseThatWasPlacedRightOnTheTruth) {
   const PointList scan = make_scan(world_, kTruthPosition, kTruthYaw);
-  const InitialPoseSearchResult result = search(scan, {kTruthPosition.x(), kTruthPosition.y(), kTruthYaw});
-  ASSERT_EQ(result.outcome, InitialPoseSearchOutcome::kPlacedPoseRefined) << result.message;
+  const PlacedPose placed{kTruthPosition.x() + 0.3, kTruthPosition.y() - 0.2, kTruthYaw + 0.05};
+  const InitialPoseSearchResult result = search(scan, placed);
+  ASSERT_EQ(result.outcome, InitialPoseSearchOutcome::kKeptPlaced) << result.message;
   EXPECT_FALSE(result.is_found());
-  EXPECT_TRUE(result.has_pose());
   EXPECT_TRUE(result.is_placed_pose_hit);
-  EXPECT_NEAR(result.pose.x, kTruthPosition.x(), 0.1);
-  EXPECT_NEAR(result.pose.y, kTruthPosition.y(), 0.1);
-  EXPECT_LT(angle_difference_rad(result.pose.yaw_rad, kTruthYaw), 0.02);
-  EXPECT_LT(result.moved_m, 0.1);
+  EXPECT_DOUBLE_EQ(result.pose.x, placed.x);
+  EXPECT_DOUBLE_EQ(result.pose.y, placed.y);
+  EXPECT_DOUBLE_EQ(result.pose.yaw_rad, *placed.yaw_rad);
+  EXPECT_DOUBLE_EQ(result.moved_m, 0.0);
   EXPECT_GE(result.inlier_ratio, parameters_.evaluation.matcher.inlier_ratio_min);
 }
 
@@ -311,10 +313,10 @@ TEST(InitialPoseSearchSimilarPlaces, KeepsAPoseThatWasPlacedRightAmongPlacesThat
   const InitialPoseSearchResult result =
       search_initial_pose(target, crop.target_points, scan, placed, parameters, never_stops.check());
 
-  ASSERT_EQ(result.outcome, InitialPoseSearchOutcome::kPlacedPoseRefined) << result.message;
+  ASSERT_EQ(result.outcome, InitialPoseSearchOutcome::kKeptPlaced) << result.message;
   EXPECT_TRUE(result.is_placed_pose_hit);
-  EXPECT_LT(result.moved_m, 0.6);  // the placed pose refined: it did not jump to a place 4 m or 8 m along
-  EXPECT_LT(std::abs(result.pose.x - truth.x()), 1.0);
+  EXPECT_DOUBLE_EQ(result.pose.x, placed.x);  // it did not jump to a place 4 m or 8 m along
+  EXPECT_DOUBLE_EQ(result.pose.y, placed.y);
   // The world does have a place elsewhere that fits nearly as well (the test would show nothing without one).
   EXPECT_GT(result.best_other_fit_score, result.placed_fit_score - 0.05);
 }

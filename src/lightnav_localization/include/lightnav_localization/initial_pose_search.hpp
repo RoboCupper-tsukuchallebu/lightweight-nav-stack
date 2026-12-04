@@ -22,7 +22,7 @@ namespace lightnav_localization {
 //    land on or next to a map point, looked up in a dilated 3D occupancy grid of the map. The height of the base at a
 //    position is the map's ground there minus the scan's ground below the base (as in ~/evaluate_initial_pose), so the
 //    score does not depend on how high the base is above the ground. This share is the `fit_score` of a pose.
-// 2. Fine: the placed pose itself is always refined by the GICP of evaluate_pose_candidate, and so are the best coarse
+// 2. Fine: the placed pose itself is always refined by the GICP of evaluate_pose_candidate (to be evaluated, not to move), and so are the best coarse
 //    poses of other places (one per place first). Without a placed yaw there is no placed pose to refine: only the other
 //    places are refined, and the best hit among them is the answer.
 // A refined pose is a hit when it would track (converged and an inlier ratio of at least
@@ -31,10 +31,10 @@ namespace lightnav_localization {
 // hit says little about being at the right place; the places are compared by their fit_score at the refined pose.
 //
 // The decision (the user's decision on Issue #141):
-//  - The placed pose is a hit: its refined pose is the answer (kPlacedPoseRefined: what GICP makes of the placed pose,
-//    the same pose the Localizer's own map match would move to), unless another place (not the same peak as the placed
-//    pose) has a hit whose fit_score is higher than the placed pose's by more than `move_fit_margin`. A pose that was
-//    placed right is not moved to another place.
+//  - The placed pose is a hit: it stays as it was placed (kKeptPlaced; the refined pose is only the evaluation), unless
+//    another place (not the same peak as the placed pose) has a hit whose fit_score is higher than the placed pose's by
+//    more than `move_fit_margin`. A pose that was placed right is not moved: not to another place, and not by the
+//    refinement either (GICP slides along a road: on a real map it took a pose placed right 1.8 m away).
 //  - The placed pose is not a hit (did not converge or does not reach the criterion): the other place with the best
 //    fit_score among the hits is taken, with no margin.
 //  - No hit at all: the placed pose stays (kNotReached).
@@ -58,7 +58,7 @@ struct InitialPoseSearchParameters {
 
 enum class InitialPoseSearchOutcome {
   kFound,        // another place beats the placed pose: `pose` is its refined pose
-  kPlacedPoseRefined,  // the placed pose is a hit that nothing beats: `pose` is the placed pose refined by GICP (near it)
+  kKeptPlaced,   // the placed pose is a hit that nothing beats: it stays (`pose` is the placed pose, not the refined one)
   kNotReached,   // searched completely, no refined pose reached the criterion
   kTimeLimit,    // the deadline came before the search was complete: the placed pose stays
   kCancelled,    // the caller no longer wants the answer (a newer pose was placed, the node stops)
@@ -68,25 +68,21 @@ enum class InitialPoseSearchOutcome {
 struct InitialPoseSearchResult {
   InitialPoseSearchOutcome outcome = InitialPoseSearchOutcome::kCannotSearch;
   std::string message;
-  PoseCandidate pose;                       // kFound, kPlacedPoseRefined: the refined pose to start with
-  double height_m = 0.0;                    // kFound, kPlacedPoseRefined: the base height of the refined pose
-  double inlier_ratio = 0.0;                // kFound, kPlacedPoseRefined: of the refined pose; otherwise the best of the refined poses (0 without any)
-  double fit_score = 0.0;                   // kFound, kPlacedPoseRefined: the share of structure points on the map at the refined pose
+  PoseCandidate pose;                       // kFound: the refined pose to start with; kKeptPlaced: the placed pose
+  double height_m = 0.0;                    // kFound, kKeptPlaced: the base height of the refined pose
+  double inlier_ratio = 0.0;                // kFound, kKeptPlaced: of the refined pose; otherwise the best of the refined poses (0 without any)
+  double fit_score = 0.0;                   // kFound, kKeptPlaced: the share of structure points on the map at the refined pose
   bool is_placed_pose_hit = false;          // the refined placed pose reached the criterion
   double placed_fit_score = 0.0;            // the fit_score of the refined placed pose (0 when it could not be refined)
   double best_other_fit_score = 0.0;        // the best fit_score among the hits of other places (0 without one)
-  double moved_m = 0.0;                     // kFound, kPlacedPoseRefined: how far `pose` is from the placed position (0 otherwise)
-  double turned_rad = 0.0;                  // the same for the yaw, with a placed yaw (0 otherwise)
+  double moved_m = 0.0;                     // kFound: how far `pose` is from the placed position (0 otherwise)
+  double turned_rad = 0.0;                  // kFound with a placed yaw: how far the yaw turned (0 otherwise)
   bool has_placed_yaw = false;              // the placed pose had a yaw
   std::size_t coarse_pose_count = 0;        // poses scored by the coarse stage
   std::size_t refined_pose_count = 0;       // poses refined by GICP (the placed pose included)
   double elapsed_sec = 0.0;
   bool is_time_limit_reached = false;       // the deadline stopped the search
 
-  // `pose` is an answer to start with (another place, or the placed pose refined).
-  bool has_pose() const {
-    return outcome == InitialPoseSearchOutcome::kFound || outcome == InitialPoseSearchOutcome::kPlacedPoseRefined;
-  }
   bool is_found() const { return outcome == InitialPoseSearchOutcome::kFound; }
 };
 

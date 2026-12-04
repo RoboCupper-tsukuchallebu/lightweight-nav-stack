@@ -46,8 +46,8 @@ localization_node:
     init_inlier_ratio_min: 0.6
     set_initial_pose_keeps_position: true
     # Issue #141: ~/set_initial_pose searches around the placed pose (radius, the whole circle of yaw). The placed pose
-    # itself is always refined by GICP: when it reaches the TRACKING criterion (inlier ratio) it is the answer (refined),
-    # and another place is taken only when it fits the map better by more than initial_pose_search_move_margin. When the
+    # itself is always refined by GICP, to be evaluated: when it reaches the TRACKING criterion (inlier ratio) it stays as it
+    # was placed, and another place is taken only when it fits the map better by more than initial_pose_search_move_margin. When the
     # placed pose does not reach the criterion, the best other place that does is taken. Nothing found, or the time limit
     # first: the placed pose is used as it is. false: always start from the placed pose (Issue #138).
     initial_pose_search_enabled: true

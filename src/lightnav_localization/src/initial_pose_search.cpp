@@ -385,8 +385,12 @@ InitialPoseSearchResult decide(const std::vector<RefinedPose>& placed_refinement
     return result;
   }
   if (placed_hit != nullptr) {
+    // The placed pose stays as it was placed; what GICP made of it only told that it fits.
     fill_answer(*placed_hit, placed, result);
-    result.outcome = InitialPoseSearchOutcome::kPlacedPoseRefined;
+    result.pose = {placed.x, placed.y, *placed.yaw_rad};
+    result.moved_m = 0.0;
+    result.turned_rad = 0.0;
+    result.outcome = InitialPoseSearchOutcome::kKeptPlaced;
     result.message = "the placed pose reaches the TRACKING criterion and no other place beats it by the margin";
     return result;
   }

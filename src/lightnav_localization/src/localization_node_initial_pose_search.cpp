@@ -38,8 +38,8 @@ const char* outcome_name(InitialPoseSearchOutcome outcome) {
   switch (outcome) {
     case InitialPoseSearchOutcome::kFound:
       return "found";
-    case InitialPoseSearchOutcome::kPlacedPoseRefined:
-      return "placed_refined";
+    case InitialPoseSearchOutcome::kKeptPlaced:
+      return "kept_placed";
     case InitialPoseSearchOutcome::kNotReached:
       return "not_reached";
     case InitialPoseSearchOutcome::kTimeLimit:
@@ -194,8 +194,10 @@ void LocalizationNode::finish_initial_pose_search(const InitialPoseSearchResult&
   const std::string effort = std::to_string(result.coarse_pose_count) + " coarse and " +
                              std::to_string(result.refined_pose_count) + " refined poses in " +
                              format_fixed(result.elapsed_sec, 2) + " s";
-  if (result.has_pose() && initial_position_) {
+  if (result.is_found() && initial_position_) {
     apply_found_initial_pose(result, effort);
+  } else if (result.outcome == InitialPoseSearchOutcome::kKeptPlaced && initial_position_ && initial_yaw_) {
+    keep_placed_initial_pose(result, effort);
   } else {
     keep_placed_pose_after_failed_search(result, effort);
   }
@@ -213,8 +215,7 @@ std::string LocalizationNode::describe_initial_pose_search_fit(const InitialPose
          format_fixed(effective_initial_pose_search_inlier_ratio_min(), 2) + ")";
 }
 
-// Starts from the pose of the search: another place that fits the map better than the placed pose (or the placed pose did
-// not reach the criterion), or the placed pose refined by GICP (a hit that no other place beats by the margin).
+// Starts from another place that fits the map better than the placed pose (or the placed pose did not reach the criterion).
 // A success is not an error: it goes to the log and the diagnostics, not to last_error.
 void LocalizationNode::apply_found_initial_pose(const InitialPoseSearchResult& result, const std::string& effort) {
   Eigen::Isometry3d found = Eigen::Isometry3d::Identity();
@@ -236,17 +237,15 @@ void LocalizationNode::apply_found_initial_pose(const InitialPoseSearchResult& r
   // is added). Without a placed yaw there is no turn to report.
   const std::string turned_text =
       result.has_placed_yaw ? " and " + format_fixed(result.turned_rad * kDegreesPerRadian, 0) + " deg" : " (the yaw was not placed)";
-  const char* action_text = result.is_found() ? "moved the placed pose to another place that fits better"
-                                              : "started from the placed pose refined by GICP (no other place beats it)";
   RCLCPP_INFO(get_logger(),
-              "initial pose search: %s, %s m%s from the placed pose, to (%.2f, %.2f), yaw %.3f rad: %s; %s%s", action_text,
+              "initial pose search: moved the placed pose to another place that fits better, %s m%s from the placed pose, to (%.2f, %.2f), yaw %.3f rad: %s; %s%s",
               format_fixed(result.moved_m, 1).c_str(), turned_text.c_str(), result.pose.x, result.pose.y, result.pose.yaw_rad,
               describe_initial_pose_search_fit(result).c_str(), effort.c_str(), carried_text.c_str());
 }
 
 // The placed pose is the pose of the robot when it was placed, about the time of the scan that the search matched. The
-// robot may have moved since (a rosbag keeps playing while the search runs): a placed pose that stays (the search found
-// nothing) is carried by the wheel odometry since the scan, like a pose that was found.
+// robot may have moved since (a rosbag keeps playing while the search runs): a placed pose that stays is carried by the
+// wheel odometry since the scan, like a pose that was found.
 void LocalizationNode::carry_placed_pose_to_present(double yaw_rad) {
   if (!initial_position_) return;
   Eigen::Isometry3d placed_pose = Eigen::Isometry3d::Identity();
@@ -257,6 +256,14 @@ void LocalizationNode::carry_placed_pose_to_present(double yaw_rad) {
   }
   initial_position_ = Eigen::Vector3d(placed_pose.translation().x(), placed_pose.translation().y(), initial_position_->z());
   initial_yaw_ = yaw_of_pose(placed_pose);
+}
+
+// The placed pose reaches the criterion and no other place beats it by the margin: it stays as it was placed (#138), carried
+// to the present. A success: the log and the diagnostics only.
+void LocalizationNode::keep_placed_initial_pose(const InitialPoseSearchResult& result, const std::string& effort) {
+  carry_placed_pose_to_present(*initial_yaw_);
+  RCLCPP_INFO(get_logger(), "initial pose search: kept the placed pose (no other place beats it); %s; %s",
+              describe_initial_pose_search_fit(result).c_str(), effort.c_str());
 }
 
 // No hit, the time limit, no scan, outside the map: the placed pose stays. This is the case that someone should look at, so
@@ -302,7 +309,7 @@ void LocalizationNode::add_initial_pose_search_status_values(diagnostic_msgs::ms
   add("initial_pose_search_seconds", format_fixed(result.elapsed_sec, 3));
   add("initial_pose_search_coarse_poses", std::to_string(result.coarse_pose_count));
   add("initial_pose_search_refined_poses", std::to_string(result.refined_pose_count));
-  if (result.has_pose()) {
+  if (result.is_found()) {
     add("initial_pose_search_moved_m", format_fixed(result.moved_m, 3));
     if (result.has_placed_yaw) add("initial_pose_search_turned_deg", format_fixed(result.turned_rad * kDegreesPerRadian, 1));
     add("initial_pose_search_x", format_fixed(result.pose.x, 3));

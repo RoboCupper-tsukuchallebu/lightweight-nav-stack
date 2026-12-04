@@ -88,7 +88,7 @@ tools/bag_replay/run_replay.sh --bag ~/bags/<IMU の入った bag> --out ~/work/
   **受理されなければ、再生を始めずに終了コード 1 で終わります。** 使った姿勢と応答は `summary.json` の `initial_pose` に入ります。
   ノードの探索（#141。置いた姿勢のまわり半径 10 m・全周）は、真値を置く評価の結果を変えないよう、**既定で切って**（`initial_pose_search_enabled:=false`）渡します。
   探索を試すときは `--initial-pose-search`（または `--node-param initial_pose_search_enabled:=true`）。探索を入れると、ノードは**探索の間 `INITIALIZING` で odom を出さず**
-  （通常 1 秒前後、上限 8 s）、置いた姿勢の詰めか別の場所から始まるので、同じ置き方でも探索なしの結果と比べられません。入れたかどうかは `summary.json` の
+  （通常 1 秒前後、上限 8 s）、置いた姿勢のままか別の場所から始まるので、同じ置き方でも探索なしの結果と比べられません。入れたかどうかは `summary.json` の
   `initial_pose_search_enabled`（初期姿勢なしのときは `null`）に残ります。
 - `--initial-pose-from-trajectory FILE`: `FILE`（地図の `trajectory.csv`）の、再生を始める時刻（bag の開始 ＋ `--start-offset`）の前後の 2 行から、
   位置は線形、向きは近い側の回り方で補間します。その時刻が地図の時刻の範囲の外のとき、前後の行の間が 2 秒を超えるときは、何も起動せずに誤りで終わります。

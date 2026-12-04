@@ -178,8 +178,8 @@ is selected with an environment variable of compose.
    `set_initial_pose` with (0, 0, 0) and yaw 0 (`covariance[35]` stays 0). Check that `state` becomes `TRACKING`.
    `set_initial_pose` first runs the search around the placed pose (Issue #141, `initial_pose_search_enabled`, on by default):
    `state` stays `INITIALIZING` and no odom is published for about a second (the limit is `initial_pose_search_time_limit_s`, 8 s, a scan
-   to wait for included). A pose placed right is not moved to another place: it starts from the placed pose refined by GICP (a few
-   tenths of a meter at most); only a pose that does not match the map moves, to the place that fits best. For the acceptance run
+   to wait for included). A pose placed right is not moved (it starts at the placed pose); only a pose that does not
+   match the map moves, to the place that fits best. For the acceptance run
    of this section, where the start must be exactly (0, 0, 0), pass `-p initial_pose_search_enabled:=false` (`--node-param` of
    `tools/bag_replay`; its `--initial-pose` already turns the search off). The result is in the `initial_pose_search_*` values of
    the `localization_node: state` diagnostics and in the log; `last_error` has it only when the search found nothing.

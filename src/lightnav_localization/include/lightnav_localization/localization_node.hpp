@@ -166,11 +166,12 @@ class LocalizationNode : public rclcpp_lifecycle::LifecycleNode {
   // Applies the answer of a finished worker, and gives up (starts from the placed pose) once the deadline passed
   // with no worker running. Called by handle_watchdog.
   void poll_initial_pose_search();
-  // Ends the wait: the held pose becomes the pose of the search (the placed pose refined, or another place that beats it by
-  // the margin), or stays when nothing was found (a success goes to the log and the diagnostics, a failed search also to
-  // last_error), then the localization starts (or waits for the yaw alignment).
+  // Ends the wait: the held pose moves to another place that beats it by the margin, or stays (a success goes to the log
+  // and the diagnostics, a search that found nothing also to last_error), then the localization starts (or waits for the
+  // yaw alignment).
   void finish_initial_pose_search(const InitialPoseSearchResult& result);
   void apply_found_initial_pose(const InitialPoseSearchResult& result, const std::string& effort);
+  void keep_placed_initial_pose(const InitialPoseSearchResult& result, const std::string& effort);
   void keep_placed_pose_after_failed_search(const InitialPoseSearchResult& result, const std::string& effort);
   // Carries the held pose (placed when the scan was taken) to the present by the wheel odometry since the scan.
   void carry_placed_pose_to_present(double yaw_rad);

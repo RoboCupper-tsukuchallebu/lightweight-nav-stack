@@ -104,8 +104,8 @@ X13 の `~/lightnav/`（`origin/develop` の 59a5a9d 時点）で lightnav を�
 - **初期位置合わせ**（localization モード）:
   - 位置は `set_initial_pose` か GNSS の fix から取ります。
   - 向きは、指定があればそれを使います。無ければ静止スキャン 3 つを 15° 刻みで粗く照合し、精照合で inlier 0.6 以上なら採用します。
-  - `set_initial_pose` で姿勢を置くと、まず置いた姿勢のまわり（半径 10 m・向き全周）を探索します（#141、`initial_pose_search_enabled`、既定で有効）。置いた姿勢を GICP で詰め、
-    照合の基準（TRACKING と同じ）に届けば、**詰めた姿勢から始めます**（正しく置いた姿勢は、前後の似た場所へ動かしません。地図への当てはまりが `initial_pose_search_move_margin` 以上よくなる別の場所があるときだけ動きます）。
+  - `set_initial_pose` で姿勢を置くと、まず置いた姿勢のまわり（半径 10 m・向き全周）を探索します（#141、`initial_pose_search_enabled`、既定で有効）。置いた姿勢を GICP で詰めて評価し、
+    照合の基準（TRACKING と同じ）に届けば、**置いた姿勢のまま始めます**（正しく置いた姿勢は動かしません。地図への当てはまりが `initial_pose_search_move_margin` 以上よくなる別の場所があるときだけ動きます）。
     置いた姿勢が基準に届かないとき（向きを大きく外したときなど）は、基準に届く別の場所のうち当てはまりが最良のところへ動きます。位置だけ置いて向きを置かなかったときも、最良の場所へ動きます。
     探索で当たりが無いとき・時間の上限（8 s、スキャン待ちを含む）を超えたときは、**それまでに何が見つかっていても、置いた姿勢のまま**始めます。
     **探索の間（通常 1 秒前後）は INITIALIZING で、odom は出ません。** 走行中や LOST 中に置き直したときも同じです。
@@ -491,7 +491,7 @@ configure のときの制約: `v_min ≤ v_slow ≤ v_max`、`avoid_trigger_m < 
 | `init_fine_corr_m` | 0.5 | 既定と同じ | 初期 yaw 照合の精照合の対応点距離 | 不可（起動時のみ） |
 | `init_inlier_ratio_min` | 0.6 | 既定と同じ | 精照合で採用する inlier 率 | 不可（起動時のみ） |
 | `init_travel_m` | 3.0 | 既定と同じ | mapping で原点を決めるために進む距離 | 不可（起動時のみ） |
-| `set_initial_pose_keeps_position` | true | 既定と同じ | yaw 未指定の `set_initial_pose` で、位置は置いたまま yaw だけ探す | 不可（起動時のみ） |
+| `set_initial_pose_keeps_position` | true | 既定と同じ | 探索を切ったとき（`initial_pose_search_enabled: false`）、yaw 未指定の `set_initial_pose` で、位置は置いたまま yaw だけ探す。探索が有効なときは、探索の結果が決める | 不可（起動時のみ） |
 | `initial_pose_search_enabled` | true | 既定と同じ | `set_initial_pose` のあと、置いた姿勢のまわりを探索する（#141）。false で置いた姿勢のまま始める。探索の間は odom が出ない | 不可（起動時のみ） |
 | `initial_pose_search_radius_m` / `_position_step_m` / `_yaw_step_deg` | 10.0 / 0.5 / 5.0 | 既定と同じ | 探索の半径（向きは全周）と、粗い格子の位置・向きの刻み | 不可（起動時のみ） |
 | `initial_pose_search_refinement_count` / `_max_iterations` | 6 / 100 | 既定と同じ | 置いた姿勢のほかに GICP で詰める場所の数と、1 回の反復の上限 | 不可（起動時のみ） |
