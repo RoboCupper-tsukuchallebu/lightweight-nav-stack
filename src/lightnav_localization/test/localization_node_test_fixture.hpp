@@ -153,7 +153,10 @@ class LocalizationNodeTest : public ::testing::Test {
         {rclcpp::Parameter("map_file", map_file),
          rclcpp::Parameter("map_yaml", map_yaml),
          rclcpp::Parameter("mode", mode),
-         rclcpp::Parameter("status_rate_hz", 10.0)});
+         rclcpp::Parameter("status_rate_hz", 10.0),
+         // Issue #141: the search holds the initial pose for a while, and the node tests that place a pose expect it to
+         // start at once. test_localization_node_initial_pose_search.cpp turns it on.
+         rclcpp::Parameter("initial_pose_search_enabled", false)});
     return options;
   }
 

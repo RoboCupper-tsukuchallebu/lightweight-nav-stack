@@ -104,7 +104,13 @@ X13 の `~/lightnav/`（`origin/develop` の 59a5a9d 時点）で lightnav を�
 - **初期位置合わせ**（localization モード）:
   - 位置は `set_initial_pose` か GNSS の fix から取ります。
   - 向きは、指定があればそれを使います。無ければ静止スキャン 3 つを 15° 刻みで粗く照合し、精照合で inlier 0.6 以上なら採用します。
-  - `set_initial_pose` で位置を置いたときは、その位置を照合でずらしません（#138）。
+  - `set_initial_pose` で姿勢を置くと、まず置いた姿勢のまわり（半径 10 m・向き全周）を探索します（#141、`initial_pose_search_enabled`、既定で有効）。置いた姿勢を GICP で詰めて評価し、
+    照合の基準（TRACKING と同じ）に届き、しかも詰めた姿勢が置いた姿勢の近く（2 m・20° 未満）に留まれば、**置いた姿勢のまま始めます**（正しく置いた姿勢は動かしません。地図への当てはまりが `initial_pose_search_move_margin` より多くよくなる別の場所があるときだけ動きます）。
+    置いた姿勢が基準に届かないとき、または GICP が置いた姿勢から 2 m・20° 以上滑ったとき（数 m・90° ずらして置いたときなど）は、基準に届く別の場所のうち当てはまりが最良のところへ動きます。
+    向きが 180° 逆でも、GICP が置いた姿勢の近くに留まって基準に届くときは「正しく置いた」と同じ扱いで、余裕を超えて別の場所が上回らない限り動きません（向きはなるべく合わせて置いてください）。位置だけ置いて向きを置かなかったときも、最良の場所へ動きます。
+    探索で当たりが無いとき・時間の上限（8 s、スキャン待ちを含む）を超えたときは、**それまでに何が見つかっていても、置いた姿勢のまま**始めます。
+    **探索の間は INITIALIZING で、odom は出ません**（Mac・合成の地図で 0.1〜0.5 s。X13 での実測はまだ。`/diagnostics` の `initial_pose_search_seconds` を見てください）。走行中や LOST 中に置き直したときも同じです。
+  - 探索を切る（`initial_pose_search_enabled: false`）と、置いた位置を照合でずらしません（#138）。
 - **状態機械**（`state_machine.hpp`）:
   1. 車輪が 0.2 s 来ないと INPUT_STALE（odom を止める）。
   2. 位置の σ が `lost_position_std_m` を超えると LOST。
@@ -232,7 +238,7 @@ LIGHTNAV_LOCALIZATION_MODE=mapping docker compose up -d localization   # gnss_me
 docker compose up -d localization            # 既定は mode localization。./data/map/map.pcd を読む
 LIGHTNAV_LOCALIZATION_PARAMS=/config/localization_outdoor_nognss.yaml docker compose up -d localization  # GNSS 無しの屋外
 ```
-- **初期位置（ビューア）**: 3D タブの「初期位置」から入れます（地図をクリックで位置、ドラッグで向き）。z は地図から自動で決まります。候補が決まると照合の当たり（良い / 注意 / 悪い）が出ます。書き込みのスイッチを ON にして送ると TRACKING になります。
+- **初期位置（ビューア）**: 3D タブの「初期位置」から入れます（地図をクリックで位置、ドラッグで向き）。z は地図から自動で決まります。候補が決まると照合の当たり（良い / 注意 / 悪い）が出ます。書き込みのスイッチを ON にして送ると、探索（上限 8 s。X13 での所要時間は未測定）の間は INITIALIZING で odom が出ず、そのあと TRACKING になります。走行中や LOST 中に置き直したときも、探索の間は odom が出ません。探索の結果（動かした距離、置いた姿勢が基準に届いたか）は `/diagnostics` の `localization_node: state` の `initial_pose_search_*` とログにあります。探索で何も見つからず置いた姿勢のまま始めたときだけ、`last_error` に出ます。
 - **初期位置（CLI）**: 屋外では z を必ず入れます。
   ```sh
   ros2 service call /localization_node/set_initial_pose lightnav_msgs/srv/SetInitialPose \
@@ -489,7 +495,16 @@ configure のときの制約: `v_min ≤ v_slow ≤ v_max`、`avoid_trigger_m < 
 | `init_fine_corr_m` | 0.5 | 既定と同じ | 初期 yaw 照合の精照合の対応点距離 | 不可（起動時のみ） |
 | `init_inlier_ratio_min` | 0.6 | 既定と同じ | 精照合で採用する inlier 率 | 不可（起動時のみ） |
 | `init_travel_m` | 3.0 | 既定と同じ | mapping で原点を決めるために進む距離 | 不可（起動時のみ） |
-| `set_initial_pose_keeps_position` | true | 既定と同じ | yaw 未指定の `set_initial_pose` で、位置は置いたまま yaw だけ探す | 不可（起動時のみ） |
+| `set_initial_pose_keeps_position` | true | 既定と同じ | 探索を切ったとき（`initial_pose_search_enabled: false`）、yaw 未指定の `set_initial_pose` で、位置は置いたまま yaw だけ探す。探索が有効なときは、探索の結果が決める | 不可（起動時のみ） |
+| `initial_pose_search_enabled` | true | 既定と同じ | `set_initial_pose` のあと、置いた姿勢のまわりを探索する（#141）。false で置いた姿勢のまま始める。探索の間は odom が出ない | 不可（起動時のみ） |
+| `initial_pose_search_radius_m` | 10.0 | 既定と同じ | 探索の半径（置いた位置から。向きは全周） | 不可（起動時のみ） |
+| `initial_pose_search_position_step_m` | 0.5 | 既定と同じ | 粗い格子の位置の刻み | 不可（起動時のみ） |
+| `initial_pose_search_yaw_step_deg` | 5.0 | 既定と同じ | 粗い格子の向きの刻み | 不可（起動時のみ） |
+| `initial_pose_search_refinement_count` | 6 | 既定と同じ | 置いた姿勢のほかに GICP で詰める場所の数（位置が離れた場所を 1 つずつ） | 不可（起動時のみ） |
+| `initial_pose_search_max_iterations` | 100 | 既定と同じ | 探索の GICP 1 回の反復の上限 | 不可（起動時のみ） |
+| `initial_pose_search_inlier_ratio_min` | 0.0（`map_inlier_ratio_min` と同じ） | 既定と同じ | 探索の当たりに要る inlier 率 | 不可（起動時のみ） |
+| `initial_pose_search_move_margin` | 0.10 | 既定と同じ | 置いた姿勢が当たりのとき、別の場所の当てはまり（0〜1）が置いた姿勢よりこれより多くよくないと動かない | 不可（起動時のみ） |
+| `initial_pose_search_time_limit_s` | 8.0 | 既定と同じ | 探索の時間の上限（スキャン待ちを含む）。超えたら置いた姿勢のまま始める | 不可（起動時のみ） |
 | `allow_mapping_without_gps` | false | 既定と同じ | GNSS が無くても mapping を始めるか（室内用の設定が true にする） | 不可（起動時のみ） |
 | `map_output_dir` | 空文字 | /data/map | 使う地図（active map）の置き場 | 不可（起動時のみ） |
 | `saved_maps_dir` | 空文字（`map_output_dir` の隣の `maps`） | 既定と同じ（`/data/maps`） | 保存した地図の置き場 | 不可（起動時のみ） |

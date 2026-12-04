@@ -45,8 +45,9 @@ tools/bag_replay/run_replay.sh --build --bag ~/bags/<bag のディレクトリ> 
 | `--imu-topic TOPIC` | 空（IMU なし） | そのトピック（`sensor_msgs/Imu`）を再生に加え、ノードに `imu_topic:=TOPIC` を渡す。空のときはノードに `imu_topic:=''` を明示して渡す（ロボットの設定ファイルは IMU を有効にしているため。`--node-param imu_topic:=...` を書けばそちらが勝つ）。`summary.json` の `imu_diagnostics` と `missing_topics` が埋まる |
 | `--save-map-service` | なし | 再生が終わったら、停止の前に `~/save_map` を呼んで応答を待つ。mapping だけ |
 | `--save-timeout` | 600 | `save_map` の応答と、停止（SIGINT）後の保存を待つ上限（秒） |
-| `--initial-pose X,Y,YAW` | | ノードが active になったら `~/set_initial_pose` を呼ぶ（m・m・rad）。localization だけ |
-| `--initial-pose-from-trajectory FILE` | | 地図の `trajectory.csv` から、再生を始める時刻の姿勢を補間して初期姿勢にする。localization だけ |
+| `--initial-pose X,Y,YAW` | | ノードが active になったら `~/set_initial_pose` を呼ぶ（m・m・rad）。localization だけ。**探索は切って**（`initial_pose_search_enabled:=false`）渡す |
+| `--initial-pose-from-trajectory FILE` | | 地図の `trajectory.csv` から、再生を始める時刻の姿勢を補間して初期姿勢にする。localization だけ。探索は同じく切る |
+| `--initial-pose-search` | なし | 上の 2 つと一緒に使い、ノードの置いた姿勢のまわりの探索（#141）を**入れる**（外して置いたときにどこへ戻るかを見る用）。`--node-param initial_pose_search_enabled:=...` を書けばそちらが勝つ |
 
 出力（`--out`）: `map/`、`map_topdown.png`、`summary.json`（keyframes・map_points・bbox・path_length・scan_ms の p50/p95/max・
 `aligned_scans_published`・`scans_delivered_to_session` など）、`status.csv`、`online_path.csv`（列は `stamp_sec,x,y,z,yaw`）、`node.log`、
@@ -85,6 +86,10 @@ tools/bag_replay/run_replay.sh --bag ~/bags/<IMU の入った bag> --out ~/work/
 
 - `--initial-pose X,Y,YAW`: ノードが active になったあと、再生を始める前に `~/set_initial_pose`（`frame_id=map`、yaw 指定あり）を呼びます。
   **受理されなければ、再生を始めずに終了コード 1 で終わります。** 使った姿勢と応答は `summary.json` の `initial_pose` に入ります。
+  ノードの探索（#141。置いた姿勢のまわり半径 10 m・全周）は、真値を置く評価の結果を変えないよう、**既定で切って**（`initial_pose_search_enabled:=false`）渡します。
+  探索を試すときは `--initial-pose-search`（または `--node-param initial_pose_search_enabled:=true`）。探索を入れると、ノードは**探索の間 `INITIALIZING` で odom を出さず**
+  （通常 1 秒前後、上限 8 s）、置いた姿勢のままか別の場所から始まるので、同じ置き方でも探索なしの結果と比べられません。入れたかどうかは `summary.json` の
+  `initial_pose_search_enabled`（初期姿勢なしのときは `null`）に残ります。
 - `--initial-pose-from-trajectory FILE`: `FILE`（地図の `trajectory.csv`）の、再生を始める時刻（bag の開始 ＋ `--start-offset`）の前後の 2 行から、
   位置は線形、向きは近い側の回り方で補間します。その時刻が地図の時刻の範囲の外のとき、前後の行の間が 2 秒を超えるときは、何も起動せずに誤りで終わります。
   使った姿勢（前後の行の時刻も）は `summary.json` の `initial_pose` に入ります。

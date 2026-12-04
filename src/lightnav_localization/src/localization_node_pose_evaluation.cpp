@@ -24,7 +24,7 @@ constexpr double kPoseEvaluationScanMaxAgeSec = 1.0;
 std::string LocalizationNode::pose_evaluation_refusal(const EvaluatePose::Request& request) const {
   if (!is_active()) return "localization node is not active";
   if (is_mapping()) return "evaluate_initial_pose is not available in mapping mode";
-  if (pose_evaluation_future_.valid()) return "busy";
+  if (pose_evaluation_future_.valid() || is_initial_pose_search_running()) return "busy";
   if (!std::isfinite(request.x) || !std::isfinite(request.y) || !std::isfinite(request.yaw)) {
     return "x, y and yaw must be finite";
   }

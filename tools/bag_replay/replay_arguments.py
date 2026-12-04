@@ -97,6 +97,37 @@ def imu_node_parameters(imu_topic):
     return [f"imu_topic:={imu_topic}"] if imu_topic else ["imu_topic:=''"]
 
 
+INITIAL_POSE_SEARCH_PARAMETER = "initial_pose_search_enabled"
+
+
+def wants_initial_pose(arguments):
+    return arguments.initial_pose is not None or arguments.initial_pose_from_trajectory is not None
+
+
+def initial_pose_search_enabled(arguments):
+    """Whether the node searches around the initial pose that the session sets (#141); None without an initial pose.
+
+    A replay that puts the true pose wants that pose used: the search could move it to a place that looks alike and
+    change the result of an evaluation (#145 review L4). So the search is off unless --initial-pose-search is given;
+    an explicit --node-param initial_pose_search_enabled:=... wins over both (the last one given).
+    """
+    if not wants_initial_pose(arguments):
+        return None
+    for extra in reversed(arguments.node_param):
+        name, _, value = extra.partition(":=")
+        if name == INITIAL_POSE_SEARCH_PARAMETER:
+            return value.strip().lower() == "true"
+    return arguments.initial_pose_search
+
+
+def initial_pose_search_node_parameters(arguments):
+    """`-p` arguments (NAME:=VALUE strings) that set the node's initial pose search for this replay; none without an initial pose."""
+    is_enabled = initial_pose_search_enabled(arguments)
+    if is_enabled is None:
+        return []
+    return [f"{INITIAL_POSE_SEARCH_PARAMETER}:={'true' if is_enabled else 'false'}"]
+
+
 def find_diagnostic_values(statuses, status_name=IMU_DIAGNOSTIC_NAME):
     """{key: value} of the status called `status_name` in a /diagnostics array, or None when it is not there.
 
@@ -137,6 +168,10 @@ def build_parser(description):
     parser.add_argument("--initial-pose-from-trajectory", type=Path, metavar="FILE",
                         help="localization only: initial pose interpolated from the trajectory.csv of the map at the start time "
                              "(bag start + --start-offset); an error outside the map's times or when the two rows are over 2 s apart")
+    parser.add_argument("--initial-pose-search", action="store_true",
+                        help="with --initial-pose or --initial-pose-from-trajectory: let the node search around the pose that is put (#141) and "
+                             "start from the pose it finds; without this the replay turns the search off (initial_pose_search_enabled:=false) "
+                             "so that the pose that is put is the pose that is used")
     parser.add_argument("--foxglove", action="store_true", help="start foxglove_bridge (no authentication: use on a trusted network)")
     parser.add_argument("--foxglove-port", type=int, default=8765)
     parser.add_argument("--hold-seconds", type=float, default=0.0,
@@ -152,11 +187,12 @@ def validate_arguments(parser, arguments):
         parser.error("--save-timeout must be positive")
     if arguments.save_map_service and arguments.mode != "mapping":
         parser.error("--save-map-service is only for --mode mapping")
-    wants_initial_pose = arguments.initial_pose is not None or arguments.initial_pose_from_trajectory is not None
-    if wants_initial_pose and arguments.mode != "localization":
+    if wants_initial_pose(arguments) and arguments.mode != "localization":
         parser.error("--initial-pose and --initial-pose-from-trajectory are only for --mode localization")
     if arguments.initial_pose is not None and arguments.initial_pose_from_trajectory is not None:
         parser.error("--initial-pose and --initial-pose-from-trajectory cannot be used together")
+    if arguments.initial_pose_search and not wants_initial_pose(arguments):
+        parser.error("--initial-pose-search needs --initial-pose or --initial-pose-from-trajectory")
 
 
 def parse_arguments(description, argv=None):
