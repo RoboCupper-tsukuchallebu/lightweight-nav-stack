@@ -493,8 +493,11 @@ configure のときの制約: `v_min ≤ v_slow ≤ v_max`、`avoid_trigger_m < 
 | `init_travel_m` | 3.0 | 既定と同じ | mapping で原点を決めるために進む距離 | 不可（起動時のみ） |
 | `set_initial_pose_keeps_position` | true | 既定と同じ | 探索を切ったとき（`initial_pose_search_enabled: false`）、yaw 未指定の `set_initial_pose` で、位置は置いたまま yaw だけ探す。探索が有効なときは、探索の結果が決める | 不可（起動時のみ） |
 | `initial_pose_search_enabled` | true | 既定と同じ | `set_initial_pose` のあと、置いた姿勢のまわりを探索する（#141）。false で置いた姿勢のまま始める。探索の間は odom が出ない | 不可（起動時のみ） |
-| `initial_pose_search_radius_m` / `_position_step_m` / `_yaw_step_deg` | 10.0 / 0.5 / 5.0 | 既定と同じ | 探索の半径（向きは全周）と、粗い格子の位置・向きの刻み | 不可（起動時のみ） |
-| `initial_pose_search_refinement_count` / `_max_iterations` | 6 / 100 | 既定と同じ | 置いた姿勢のほかに GICP で詰める場所の数と、1 回の反復の上限 | 不可（起動時のみ） |
+| `initial_pose_search_radius_m` | 10.0 | 既定と同じ | 探索の半径（置いた位置から。向きは全周） | 不可（起動時のみ） |
+| `initial_pose_search_position_step_m` | 0.5 | 既定と同じ | 粗い格子の位置の刻み | 不可（起動時のみ） |
+| `initial_pose_search_yaw_step_deg` | 5.0 | 既定と同じ | 粗い格子の向きの刻み | 不可（起動時のみ） |
+| `initial_pose_search_refinement_count` | 6 | 既定と同じ | 置いた姿勢のほかに GICP で詰める場所の数（位置が離れた場所を 1 つずつ） | 不可（起動時のみ） |
+| `initial_pose_search_max_iterations` | 100 | 既定と同じ | 探索の GICP 1 回の反復の上限 | 不可（起動時のみ） |
 | `initial_pose_search_inlier_ratio_min` | 0.0（`map_inlier_ratio_min` と同じ） | 既定と同じ | 探索の当たりに要る inlier 率 | 不可（起動時のみ） |
 | `initial_pose_search_move_margin` | 0.10 | 既定と同じ | 置いた姿勢が当たりのとき、別の場所の当てはまり（0〜1）が置いた姿勢よりこれ以上よくないと動かない | 不可（起動時のみ） |
 | `initial_pose_search_time_limit_s` | 8.0 | 既定と同じ | 探索の時間の上限（スキャン待ちを含む）。超えたら置いた姿勢のまま始める | 不可（起動時のみ） |
