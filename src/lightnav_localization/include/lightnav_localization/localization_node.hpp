@@ -180,6 +180,22 @@ class LocalizationNode : public rclcpp_lifecycle::LifecycleNode {
   std::optional<Eigen::Isometry3d> motion_since_initial_pose_search_scan() const;
   // Waits for a running worker and forgets the search (deactivate / cleanup / shutdown).
   void abort_initial_pose_search();
+  // 探索が見つけた姿勢を、スキャンの時刻から今までの車輪 odom で今に運び、初期姿勢として入れる。運んだ量の説明を返す。
+  std::string adopt_found_initial_pose(const InitialPoseSearchResult& result);
+  // 見つからなかった探索の理由の文（置いた姿勢のまま始める経路と、GNSS の自動の初期化が使う）。
+  std::string describe_initial_pose_search_failure(const InitialPoseSearchResult& result) const;
+  // 探索に使える新しいスキャン（deskew 済み、1 s 以内）があるか。
+  bool has_fresh_evaluation_scan() const;
+  // Issue #141: GNSS の fix から初期位置を自動で決める（localization_node_gnss_auto_init.cpp）。対象は RTK の Fix・Float
+  // だけ。fix の位置（アンテナ）を「置いた位置」、yaw 無しとして、置いた姿勢のまわりの探索（半径・全周）に渡す。
+  // 当たりが決まれば始める。失敗したら何も置かず（yaw 合わせへは落とさない）、間隔を空けて次の fix で試す。
+  void maybe_start_gnss_auto_initialization(const GpsFix& fix);
+  // GNSS が始めた探索の答え: 当たりなら初期姿勢にする。それ以外は取り消して次の試しの時刻を決める。
+  void finish_gnss_auto_initialization(const InitialPoseSearchResult& result);
+  // 地図の読み直し・実行状態のリセット・ビューアで置き直したときに、GNSS の自動の初期化の記録を空にする。
+  void reset_gnss_auto_initialization();
+  std::string describe_gnss_auto_initialization_state() const;
+  void add_gnss_auto_init_status_values(diagnostic_msgs::msg::DiagnosticStatus& status) const;
   // The wheel odometry pose of the scan that the running search matched, to carry its result to the present.
   std::optional<Eigen::Isometry3d> odometry_at_stamp(double stamp_sec) const;
   // The inlier ratio a hit needs: initial_pose_search_inlier_ratio_min, or map_inlier_ratio_min when that is 0.
@@ -332,6 +348,10 @@ class LocalizationNode : public rclcpp_lifecycle::LifecycleNode {
   InitialPoseSearchParameters initial_pose_search_parameters_;
   double initial_pose_search_time_limit_sec_ = 8.0;
   double initial_pose_search_inlier_ratio_min_ = 0.0;  // 0: map_inlier_ratio_min, the TRACKING criterion
+  // Issue #141: GNSS の自動の初期化（gnss_auto_init_* パラメータ）。
+  bool is_gnss_auto_init_enabled_ = true;
+  int gnss_auto_init_min_status_ = 1;  // NavSatStatus: 1 = Float、2 = Fix。0（単独測位）は設定できない
+  double gnss_auto_init_retry_interval_sec_ = 10.0;
   bool mapping_has_gps_origin_ = false;
   bool mapping_interrupted_ = false;
   // Keyframe count right after a successful save_map call (Issue #43 D7 (2)).
@@ -402,6 +422,18 @@ class LocalizationNode : public rclcpp_lifecycle::LifecycleNode {
   std::chrono::steady_clock::time_point initial_pose_search_note_until_;
   std::optional<InitialPoseSearchResult> last_initial_pose_search_result_;
   std::function<void()> initial_pose_search_hook_for_test_;
+
+  // GNSS の自動の初期化の実行状態（Issue #141）。executor のスレッドだけが触る。
+  enum class GnssAutoInitOutcome { kNone, kDecided, kFailed };
+  bool is_initial_pose_search_from_gnss_ = false;  // 走っている（待っている）探索は、GNSS の fix が始めたもの
+  int gnss_auto_init_fix_status_ = -1;  // 最後に探索を始めた fix の NavSatStatus
+  std::size_t gnss_auto_init_attempt_count_ = 0;
+  GnssAutoInitOutcome gnss_auto_init_outcome_ = GnssAutoInitOutcome::kNone;
+  double gnss_auto_init_moved_m_ = 0.0;  // 決まったとき、fix の位置から動いた距離
+  std::chrono::steady_clock::time_point gnss_auto_init_next_attempt_;  // これより前には次の探索を始めない
+  std::string gnss_auto_init_note_;  // 最後の結果（決まった・決まらなかった）。last_error に少しのあいだ出す
+  std::chrono::steady_clock::time_point gnss_auto_init_note_until_;
+  std::string initial_pose_source_;  // 今の初期姿勢を決めたもの: "gnss" か "service"（空: まだ無い）
 
   // Wheel input and the node-side buffer used for initial alignment/debug deskew.
   bool has_wheel_odom_ = false;

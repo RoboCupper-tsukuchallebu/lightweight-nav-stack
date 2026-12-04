@@ -4,6 +4,7 @@
 #include <lightnav_msgs/srv/evaluate_pose.hpp>
 
 #include "localization_node_test_fixture.hpp"
+#include "worker_gate.hpp"
 
 namespace {
 
@@ -11,33 +12,6 @@ constexpr double kShiftM = 3.0;
 constexpr double kPositionToleranceM = 0.3;
 constexpr double kYawToleranceRad = 0.1;
 constexpr double kQuarterTurnRad = 0.5 * M_PI;
-
-// Releases a held worker when the test leaves, also on a failed assertion (the node's destructor waits for it).
-class WorkerGate {
- public:
-  WorkerGate() : released_(promise_.get_future().share()) {}
-  ~WorkerGate() { release(); }
-  std::function<void()> hook() {
-    const std::shared_future<void> released = released_;
-    std::atomic<int>* entered_count = &entered_count_;
-    return [released, entered_count]() {
-      entered_count->fetch_add(1);
-      released.wait();
-    };
-  }
-  void release() {
-    if (is_released_) return;
-    is_released_ = true;
-    promise_.set_value();
-  }
-  int entered_count() const { return entered_count_.load(); }
-
- private:
-  std::promise<void> promise_;
-  std::shared_future<void> released_;
-  std::atomic<int> entered_count_{0};
-  bool is_released_ = false;
-};
 
 }  // namespace
 

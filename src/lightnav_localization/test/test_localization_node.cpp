@@ -976,7 +976,7 @@ TEST_F(LocalizationNodeTest, LocalizationInitialAlignmentWaitsForTheReportedStdA
   bring_up();
 
   const auto publish_fix_reporting = [this](double reported_std_m) {
-    sensor_msgs::msg::NavSatFix fix = make_gnss_fix(node_->get_clock()->now(), 0, 0.0);
+    sensor_msgs::msg::NavSatFix fix = make_gnss_fix(node_->get_clock()->now(), 2, 0.0);
     fix.position_covariance[0] = reported_std_m * reported_std_m;
     fix.position_covariance[4] = reported_std_m * reported_std_m;
     gps_publisher_->publish(fix);
@@ -1008,7 +1008,7 @@ TEST_F(LocalizationNodeTest, ReportedStdLimitOfZeroAndAFixWithoutAReportAreNotRe
   bring_up();
   ASSERT_TRUE(run_until(
       [this]() {
-        sensor_msgs::msg::NavSatFix fix = make_gnss_fix(node_->get_clock()->now(), 0, 0.0);
+        sensor_msgs::msg::NavSatFix fix = make_gnss_fix(node_->get_clock()->now(), 2, 0.0);
         fix.position_covariance_type = sensor_msgs::msg::NavSatFix::COVARIANCE_TYPE_UNKNOWN;
         gps_publisher_->publish(fix);
         return status_count_ > 0;
@@ -1060,7 +1060,8 @@ TEST_F(LocalizationNodeTest, LocalizationYamlListsTheNewParametersWithTheNodeDef
   }
   create_node(make_options(map_file_.string(), map_yaml_.string()));
   for (const char* name :
-       {"absolute_sigma_tilt_rad", "absolute_sigma_z_m", "init_gps_reported_std_max_m",
+       {"absolute_sigma_tilt_rad", "absolute_sigma_z_m", "init_gps_reported_std_max_m", "gnss_auto_init_enabled",
+        "gnss_auto_init_min_status", "gnss_auto_init_retry_interval_s",
         "loop_closure_enabled", "loop_closure_min_path_gap_m", "loop_closure_query_spacing_m",
         "loop_closure_search_radius_m", "loop_closure_search_radius_per_m",
         "loop_closure_max_search_radius_m", "loop_closure_max_rounds", "map_save_keyframe_clouds"}) {
