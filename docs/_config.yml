@@ -1,5 +1,0 @@
-# GitHub Pages（Jekyll）の設定。docs/ だけを出す。
-title: lightnav
-description: 差動 2 輪ロボット向けの軽量ウェイポイント走行スタック lightnav のガイド
-lang: ja
-theme: jekyll-theme-cayman

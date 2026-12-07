@@ -34,10 +34,19 @@ rosbags = "*"
 evo = "*"
 matplotlib = "*"
 
+[feature.docs.dependencies]
+python = "3.12.*"
+mkdocs-material = "9.8.*"
+
+[feature.docs.tasks]
+docs-build = "mkdocs build --strict"
+docs-serve = "mkdocs serve"
+
 [environments]
 hardware = ["hardware"]
 eval = ["eval"]
 gui = ["gui"]
+docs = { features = ["docs"], no-default-feature = true }
 
 [activation]
 # Skipped when install/ does not exist yet (before the first build).
