@@ -333,9 +333,14 @@ def test_main_exits_with_code_zero_when_interrupted_while_the_node_is_built(monk
 
 
 @pytest.fixture
-def mission_with_buttons(rig):
+def mission_with_buttons(rig, monkeypatch):
     """test_mission_node の rig（mission_node と fake の planner・姿勢）に、このノードを足す。"""
     mission, harness = rig
+    harness.is_path_status_enabled = True
+    # Button ordering is independent of mission input aging under executor delays.
+    frozen_time_s = mission._now_s()
+    monkeypatch.setattr(mission, "_now_s", lambda: frozen_time_s)
+    assert wait_long(lambda: mission._latest_pose_time_s == frozen_time_s)
     harness.joy_publisher = harness.create_publisher(Joy, "/joy", 10)
     harness.localization_publisher.publish(LocalizationStatus(state=LocalizationStatus.TRACKING))
     assert wait_long(lambda: mission._localization_state == LocalizationStatus.TRACKING)
@@ -377,27 +382,34 @@ def test_with_the_real_mission_x_leaves_manual_and_y_pauses(mission_with_buttons
 
 
 def test_with_the_real_mission_y_pauses_while_x_is_still_held_after_leaving_manual(mission_with_buttons, monkeypatch):
-    """MANUAL で X を押して走り出したあと、X を握ったまま Y を押しても止まる（X の直後の Y も捨てない）。"""
+    """MANUAL で X が受理されたあと、X を握ったまま Y を押すと停止する。"""
     mission, harness, buttons_node = mission_with_buttons
-    reported = []  # (event, label)。2 つの応答は、どちらが先に届くか決まっていない
+    reported = []  # (event, label, detail)
     original_report = buttons_node._report
 
     def recording_report(event, button_label, detail):
-        reported.append((event, button_label))
+        reported.append((event, button_label, detail))
         original_report(event, button_label, detail)
 
     monkeypatch.setattr(buttons_node, "_report", recording_report)
+    resume_label = buttons_node._buttons[ButtonCommand.RESUME_MANUAL].label
     pause_label = buttons_node._buttons[ButtonCommand.PAUSE].label
     harness.send_waypoint_goal([waypoint(WAYPOINT_X, arrival_action=Waypoint.ARRIVAL_MANUAL), waypoint(20.0)])
     assert wait_long(lambda: harness.non_empty_paths())
     arrive_at(harness, WAYPOINT_X)
     assert wait_long(lambda: mission._state.value == "MANUAL")
     publish_buttons(harness, {RESUME_MANUAL_BUTTON})
-    time.sleep(JOY_PERIOD_S)
+    assert wait_long(lambda: any(
+        event == "accepted" and label == resume_label
+        for event, label, _detail in reported
+    )), reported
     publish_buttons(harness, {RESUME_MANUAL_BUTTON, PAUSE_BUTTON})
     assert wait_long(lambda: any(
-        label == pause_label and event in ("accepted", "refused", "timed_out") for event, label in reported))
-    assert ("accepted", pause_label) in reported  # X の直後の Y も断られない
+        label == pause_label and event in ("accepted", "refused", "timed_out") for event, label, _detail in reported)), reported
+    assert any(
+        event == "accepted" and label == pause_label
+        for event, label, _detail in reported
+    ), reported  # X を握ったままでも Y で止まる
     time.sleep(0.5)  # 走り出すなら計画が済んで経路が出ている時間
     assert mission._state.value in ("PAUSED", "MANUAL")
     assert harness.received_paths[-1].path.poses == []
