@@ -1,0 +1,31 @@
+site_name: Lightnav 学習ガイド
+site_description: 差動2輪ロボットの自己位置推定・経路計画・追従制御を学ぶ
+site_url: https://robocupper-tsukuchallebu.github.io/lightweight-nav-stack/
+repo_url: https://github.com/RoboCupper-tsukuchallebu/lightweight-nav-stack
+use_directory_urls: false
+
+theme:
+  name: material
+  language: ja
+  font: false
+  palette:
+    primary: indigo
+    accent: blue
+  features:
+    - content.code.copy
+    - navigation.footer
+
+nav:
+  - ホーム: index.md
+  - アルゴリズムを学ぶ: learn/algorithms.md
+  - 運用とパラメータ: guide/lightnav-guide.md
+
+plugins:
+  - search:
+      lang:
+        - ja
+        - en
+
+markdown_extensions:
+  - attr_list
+  - md_in_html

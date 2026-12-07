@@ -1,5 +1,4 @@
 ---
-layout: default
 title: lightnav 運用ガイド
 ---
 

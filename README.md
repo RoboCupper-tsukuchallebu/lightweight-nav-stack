@@ -22,7 +22,16 @@ LIGHTNAV_BUILD_ON=robot LIGHTNAV_ROBOT_HOST=... scripts/deploy.sh --dry-run [git
 
 ライセンス: Apache-2.0
 
-X13 で動かすときの全体の流れ・アルゴリズム・使い方・パラメータの表は [docs/guide/lightnav-guide.md](docs/guide/lightnav-guide.md) にあります（GitHub Pages の設定が済めば、そこにも出ます）。
+[Lightnav 学習ガイド](https://robocupper-tsukuchallebu.github.io/lightweight-nav-stack/)では、図と計算例でアルゴリズムを学べます。Markdown の本文は [docs/learn/algorithms.md](docs/learn/algorithms.md)、実機の使い方とパラメータは [運用ガイド](docs/guide/lightnav-guide.md) にあります。
+
+ドキュメントは MkDocs Material で作ります。ROS を含まない専用の pixi 環境で確認できます。
+
+```sh
+pixi run --locked -e docs docs-build  # リンクと構成を確認して site/ に出力
+pixi run --locked -e docs docs-serve  # http://127.0.0.1:8000/ でプレビュー
+```
+
+Pull Request では GitHub Actions がサイトをビルドします。`develop` にマージすると、同じ Actions が GitHub Pages に公開します。
 
 障害物監視の死角と記憶の設定は [lightnav_obstacle_monitor の README](src/lightnav_obstacle_monitor/README.md) を参照。LiDAR 高さ 0.66 m、最下段 −30.67° の地面の死角は約 1.12 m、ドライバの min_range は 0.4 m（2026-12-03 に 0.9 m から下げた。tsukuchalle_drivers PR #47）。
 

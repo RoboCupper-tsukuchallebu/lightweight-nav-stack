@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 850" role="img" aria-labelledby="title description">
+  <title id="title">Lightnavのセンサー入力から駆動指令まで</title>
+  <desc id="description">LiDAR、車輪、ジャイロ、GNSSから自己位置を推定する。ウェイポイントを直線で結んだ基準経路と、LiDARの障害物格子から局所A*が迂回路を作る。Pure Pursuitが経路を追従し、安全ゲートを経て駆動指令を出す。局所A*から指令が得られないときには円弧候補による回避も使う。</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 Z" fill="#456581"/>
+    </marker>
+    <style>
+      text { font-family: sans-serif; fill: #143450; text-anchor: middle; }
+      .label { font-size: 20px; font-weight: 700; }
+      .detail { font-size: 16px; }
+      .box { fill: #eef6ff; stroke: #3572a6; stroke-width: 2; rx: 12; }
+      .line { fill: none; stroke: #456581; stroke-width: 2; marker-end: url(#arrow); }
+    </style>
+  </defs>
+  <rect width="760" height="850" rx="16" fill="#fff"/>
+  <rect class="box" x="35" y="25" width="330" height="85"/>
+  <text class="label" x="200" y="60">LiDAR・車輪・ジャイロ・GNSS</text>
+  <text class="detail" x="200" y="89">形・移動距離・旋回量・水平位置</text>
+  <rect class="box" x="420" y="25" width="305" height="85"/>
+  <text class="label" x="572" y="60">ウェイポイント</text>
+  <text class="detail" x="572" y="89">通る場所と順番</text>
+  <path class="line" d="M 200 110 V 155"/>
+  <path class="line" d="M 572 110 V 155"/>
+  <rect class="box" x="35" y="155" width="330" height="90"/>
+  <text class="label" x="200" y="191">自己位置推定</text>
+  <text class="detail" x="200" y="222">GICP照合 ＋ GTSAM姿勢グラフ</text>
+  <rect class="box" x="420" y="155" width="305" height="90"/>
+  <text class="label" x="572" y="191">基準経路</text>
+  <text class="detail" x="572" y="222">点を直線で結ぶ</text>
+  <path class="line" d="M 35 67 H 15 V 345 H 35"/>
+  <rect class="box" x="35" y="300" width="330" height="90"/>
+  <text class="label" x="200" y="336">障害物監視</text>
+  <text class="detail" x="200" y="367">周囲の2D占有格子・停止領域</text>
+  <path class="line" d="M 572 245 V 300"/>
+  <path class="line" d="M 365 345 H 420"/>
+  <rect class="box" x="420" y="300" width="305" height="90"/>
+  <text class="label" x="572" y="336">局所経路計画</text>
+  <text class="detail" x="572" y="367">8近傍A*で迂回路を探す</text>
+  <path class="line" d="M 200 245 V 273 H 385 V 440"/>
+  <path class="line" d="M 572 390 V 440"/>
+  <rect class="box" x="290" y="440" width="435" height="120"/>
+  <text class="label" x="507" y="476">追従制御・回避指令</text>
+  <text class="detail" x="507" y="508">Pure Pursuitで経路を追う</text>
+  <text class="detail" x="507" y="536">局所計画が指令を出せないときは円弧候補も評価</text>
+  <path class="line" d="M 507 560 V 615"/>
+  <path class="line" d="M 200 390 V 660 H 290"/>
+  <rect class="box" x="290" y="615" width="435" height="90"/>
+  <text class="label" x="507" y="651">安全ゲート</text>
+  <text class="detail" x="507" y="682">停止判定・速度と加減速の制限</text>
+  <path class="line" d="M 507 705 V 750"/>
+  <rect class="box" x="290" y="750" width="435" height="70"/>
+  <text class="label" x="507" y="793">駆動指令へ</text>
+</svg>
