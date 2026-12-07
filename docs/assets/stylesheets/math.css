@@ -1,0 +1,11 @@
+.md-typeset .math-block {
+  margin: 1.2em 0;
+  overflow-x: auto;
+  padding: 0.5em 0.25em;
+}
+
+.md-typeset .math-block math {
+  font-size: 1.15em;
+  margin: 0;
+  min-width: max-content;
+}

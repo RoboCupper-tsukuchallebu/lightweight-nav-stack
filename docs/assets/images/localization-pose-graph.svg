@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 710" role="img" aria-labelledby="title description">
+  <title id="title">Lightnavの姿勢グラフ</title>
+  <desc id="description">丸は時刻t0、t1、t2に求めたい位置と向き。四角は車輪、LiDAR、ジャイロなどの測定値と、丸に入れた候補の食い違いを評価する因子。GNSSは地図上の水平位置、事前地図照合は位置と向きを評価する。直近の位置姿勢を固定時間窓で最適化する概念図であり、実測ではない。</desc>
+  <defs>
+    <style>
+      text { font-family: sans-serif; fill: #143450; text-anchor: middle; }
+      .heading { font-size: 28px; font-weight: 700; }
+      .label { font-size: 22px; }
+      .note { font-size: 20px; }
+      .edge { fill: none; stroke: #607b93; stroke-width: 2.5; }
+      .pose { fill: #e8f2ff; stroke: #3572a6; stroke-width: 3; }
+      .factor { fill: #fff0d9; stroke: #b97620; stroke-width: 2.5; }
+      .observation { fill: #fff; stroke: #b97620; stroke-width: 1.5; rx: 10; }
+    </style>
+  </defs>
+  <rect width="900" height="710" rx="16" fill="#fff"/>
+  <text class="heading" x="450" y="45">観測をつないで位置・向きを推定する</text>
+  <text class="label" x="450" y="84">丸＝求めたい位置・向き　四角＝測定値との食い違いを評価</text>
+  <rect x="40" y="214" width="820" height="326" rx="16" fill="#f5f9ff" stroke="#afc7e0" stroke-dasharray="8 6"/>
+
+  <rect class="observation" x="325" y="120" width="250" height="52"/>
+  <text class="label" x="450" y="153">GNSSの水平位置</text>
+  <rect class="observation" x="650" y="120" width="235" height="52"/>
+  <text class="label" x="767" y="153">事前地図との照合</text>
+  <path class="edge" d="M450 172 V316 M780 172 V316"/>
+  <rect class="factor" x="436" y="192" width="28" height="28"/>
+  <rect class="factor" x="766" y="192" width="28" height="28"/>
+
+  <path class="edge" d="M153 331 L285 270 L417 331 M164 360 H436 M153 389 L285 470 L417 389"/>
+  <path class="edge" d="M483 331 L615 270 L747 331 M494 360 H736 M483 389 L615 470 L747 389"/>
+  <rect class="factor" x="273" y="258" width="24" height="24"/>
+  <rect class="factor" x="273" y="348" width="24" height="24"/>
+  <rect class="factor" x="273" y="458" width="24" height="24"/>
+  <rect class="factor" x="603" y="258" width="24" height="24"/>
+  <rect class="factor" x="603" y="348" width="24" height="24"/>
+  <rect class="factor" x="603" y="458" width="24" height="24"/>
+  <text class="label" x="285" y="250">車輪の移動</text>
+  <text class="label" x="285" y="338">LiDARの移動</text>
+  <text class="label" x="285" y="512">ジャイロの旋回</text>
+  <text class="label" x="615" y="250">車輪の移動</text>
+  <text class="label" x="615" y="338">LiDARの移動</text>
+  <text class="label" x="615" y="512">ジャイロの旋回</text>
+
+  <circle class="pose" cx="120" cy="360" r="56"/>
+  <circle class="pose" cx="450" cy="360" r="56"/>
+  <circle class="pose" cx="780" cy="360" r="56"/>
+  <text class="note" x="120" y="352">位置・向き</text>
+  <text class="note" x="450" y="352">位置・向き</text>
+  <text class="note" x="780" y="352">位置・向き</text>
+  <text class="note" x="120" y="382">求める値</text>
+  <text class="note" x="450" y="382">求める値</text>
+  <text class="note" x="780" y="382">求める値</text>
+  <text class="label" x="120" y="438">時刻 t0</text>
+  <text class="label" x="450" y="438">時刻 t1</text>
+  <text class="label" x="780" y="438">時刻 t2</text>
+
+  <text class="label" x="450" y="580">GTSAMで直近の姿勢をまとめて最適化（窓は既定30秒）</text>
+  <text class="note" x="450" y="622">観測が採用された時に因子を追加し、不確かさに応じて重み付けする。</text>
+  <text class="note" x="450" y="654">事前地図の因子はlocalization時。図では因子の一部だけを示す。</text>
+  <text class="note" x="450" y="686">概念図（実測ではない）。線は因子と姿勢の関係で、移動軌跡ではない。</text>
+</svg>

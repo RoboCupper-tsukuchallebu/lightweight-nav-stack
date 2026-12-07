@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 725" role="img" aria-labelledby="title description">
+  <title id="title">局所A*による障害物回避</title>
+  <desc id="description">上から見た2D格子の概念図。開始点と局所目標を結ぶ青い破線の基準経路は障害物に当たる。緑の実線は、濃灰色の障害物と薄橙色の通さない余白を避ける8近傍A*の経路例である。実測や最短経路の保証を表さない。</desc>
+  <defs>
+    <pattern id="grid" width="55" height="55" patternUnits="userSpaceOnUse" x="100" y="130">
+      <path d="M55 0H0V55" fill="none" stroke="#c6d4e0" stroke-width="1"/>
+    </pattern>
+    <pattern id="margin" width="12" height="12" patternUnits="userSpaceOnUse">
+      <rect width="12" height="12" fill="#fff0d9"/>
+      <path d="M-3 3L3-3 M0 12L12 0 M9 15L15 9" stroke="#e9c78f" stroke-width="1"/>
+    </pattern>
+    <style>
+      text { font-family: sans-serif; fill: #143450; text-anchor: middle; }
+      .heading { font-size: 28px; font-weight: 700; }
+      .label { font-size: 22px; }
+      .note { font-size: 20px; }
+    </style>
+  </defs>
+  <rect width="900" height="725" rx="16" fill="#fff"/>
+  <text class="heading" x="450" y="45">基準経路の近くで、通れる道を探す</text>
+  <text class="label" x="450" y="84">上から見た局所格子・8近傍A*の経路例</text>
+
+  <rect x="100" y="130" width="660" height="440" fill="#f8fbff"/>
+  <rect x="320" y="240" width="220" height="220" fill="url(#margin)" stroke="#b97620" stroke-width="2" stroke-dasharray="7 5"/>
+  <rect x="375" y="295" width="110" height="110" fill="#435567"/>
+  <rect x="100" y="130" width="660" height="440" fill="url(#grid)" stroke="#7894ac" stroke-width="2"/>
+  <path d="M182.5 377.5H677.5" fill="none" stroke="#3572a6" stroke-width="5" stroke-dasharray="12 9"/>
+  <path d="M415 362.5L445 392.5 M445 362.5L415 392.5" fill="none" stroke="#fff" stroke-width="5"/>
+  <path d="M182.5 377.5L237.5 432.5V487.5L292.5 542.5H567.5L622.5 487.5L677.5 432.5V377.5" fill="none" stroke="#007c68" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="182.5" cy="377.5" r="12" fill="#3572a6" stroke="#fff" stroke-width="3"/>
+  <circle cx="677.5" cy="377.5" r="14" fill="#fff" stroke="#007c68" stroke-width="4"/>
+  <circle cx="677.5" cy="377.5" r="6" fill="#007c68"/>
+  <text class="label" x="182.5" y="347">開始</text>
+  <text class="label" x="677.5" y="347">局所目標</text>
+  <text class="label" x="430" y="328" style="fill:#fff">障害物</text>
+
+  <rect x="85" y="605" width="24" height="24" fill="#435567"/>
+  <text class="note" x="164" y="624">障害物</text>
+  <rect x="235" y="605" width="24" height="24" fill="url(#margin)" stroke="#b97620"/>
+  <text class="note" x="343" y="624">通さない余白</text>
+  <path d="M465 617H515" stroke="#3572a6" stroke-width="5" stroke-dasharray="10 7"/>
+  <text class="note" x="580" y="624">基準経路</text>
+  <path d="M670 617H720" stroke="#007c68" stroke-width="6"/>
+  <text class="note" x="786" y="624">回避経路</text>
+  <text class="note" x="450" y="670">余白を侵さず、斜め移動でも障害物の角をすり抜けない。</text>
+  <text class="note" x="450" y="700">概念図（実測ではない）。建物全体を回り込む大域経路探索とは異なる。</text>
+</svg>
