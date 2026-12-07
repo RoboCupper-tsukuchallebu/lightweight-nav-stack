@@ -14,6 +14,7 @@ import time
 
 import pytest
 from action_msgs.msg import GoalStatus
+from lightnav_mission.mission_node import ArrivalOutcome
 from test_mission_node import call_trigger, wait_until
 
 from lightnav_msgs.msg import FollowStatus, Waypoint
@@ -21,6 +22,45 @@ from lightnav_msgs.msg import FollowStatus, Waypoint
 WAYPOINT_X = 10.0
 FINAL_X = 20.0
 HEADING_RAD = 1.0
+
+
+@pytest.fixture(autouse=True)
+def normal_controller_heartbeat(rig):
+    _mission, harness = rig
+    harness.is_path_status_enabled = True
+
+
+@pytest.fixture
+def controlled_mission_clock(rig, monkeypatch):
+    mission, _harness = rig
+    current_time_s = mission._now_s()
+    processed_arrival_ticks = []
+    original_tick_arrival = mission._tick_arrival
+
+    monkeypatch.setattr(mission, "_now_s", lambda: current_time_s)
+
+    def record_arrival_tick(generation, progress):
+        tick_time_s = current_time_s
+        updated_progress, outcome = original_tick_arrival(generation, progress)
+        processed_arrival_ticks.append((tick_time_s, outcome))
+        return updated_progress, outcome
+
+    monkeypatch.setattr(mission, "_tick_arrival", record_arrival_tick)
+
+    def advance_time(duration_s):
+        nonlocal current_time_s
+        target_time_s = current_time_s + duration_s
+        while current_time_s < target_time_s:
+            # Let the real pose publisher keep up without crossing the 0.5 s freshness limit.
+            current_time_s = min(current_time_s + 0.1, target_time_s)
+            assert wait_until(lambda step_time_s=current_time_s: mission._latest_pose_time_s == step_time_s)
+
+    def arrival_is_running_at_current_time():
+        return bool(processed_arrival_ticks) and processed_arrival_ticks[-1] == (
+            current_time_s, ArrivalOutcome.RUNNING)
+
+    assert wait_until(lambda: mission._latest_pose_time_s == current_time_s)
+    return advance_time, arrival_is_running_at_current_time
 
 
 def waypoint(x, **fields):
@@ -89,30 +129,38 @@ def test_stop_at_an_intermediate_waypoint_stops_then_plans_the_rest(rig):
     assert harness.result_of(goal_handle).result.reached_count == 2
 
 
-def test_wait_holds_the_stop_for_wait_s_then_continues(rig):
+def test_wait_holds_the_stop_for_wait_s_then_continues(rig, controlled_mission_clock):
     mission, harness = rig
+    advance_time, arrival_is_running_at_current_time = controlled_mission_clock
     feedback_log = []
     goal_handle = start_and_arrive(
         harness, two_waypoints({"arrival_action": Waypoint.ARRIVAL_WAIT, "wait_s": 1.0}), feedback_log)
-    arrived_s = time.monotonic()
     assert wait_until(lambda: mission._state.value == "WAITING")
     assert wait_until(lambda: harness.received_paths[-1].path.poses == [])
-    time.sleep(0.5)
+    advance_time(0.5)
+    assert wait_until(arrival_is_running_at_current_time)
     assert mission._state.value == "WAITING"
     assert len(harness.planner_requests) == 1  # 待っている間は次の区間を計画しない
+    advance_time(0.4)
+    assert wait_until(arrival_is_running_at_current_time)
+    assert mission._state.value == "WAITING" and len(harness.planner_requests) == 1
+    advance_time(0.11)
     assert wait_until(lambda: planned_requests_after(harness, 2))
-    assert time.monotonic() - arrived_s >= 0.9
     assert wait_until(lambda: mission._state.value == "FOLLOWING")
     assert ("WAITING", 0) in feedback_log  # 待機中の点の番号を出す
     arrive_at(harness, FINAL_X)
     assert harness.result_of(goal_handle).result.success
 
 
-def test_a_wait_longer_than_the_plan_timeout_does_not_trip_the_watchdog(rig):
+def test_a_wait_longer_than_the_plan_timeout_does_not_trip_the_watchdog(rig, controlled_mission_clock):
     """FollowStatus が来なくても（停止経路を出しているので当然）、待機中は途絶として abort しない。"""
     mission, harness = rig
+    advance_time, arrival_is_running_at_current_time = controlled_mission_clock
+    harness.is_path_status_enabled = False
     start_and_arrive(harness, two_waypoints({"arrival_action": Waypoint.ARRIVAL_WAIT, "wait_s": 3.0}))
-    time.sleep(2.6)  # fixture の plan_timeout_s（2.0 s）より長い
+    assert wait_until(lambda: mission._state.value == "WAITING")
+    advance_time(2.6)  # fixture の plan_timeout_s（2.0 s）より長い
+    assert wait_until(arrival_is_running_at_current_time)
     assert mission._state.value == "WAITING"
 
 
@@ -155,38 +203,52 @@ def test_pause_action_at_the_final_waypoint_finishes_on_resume(rig):
     assert mission._state.value == "IDLE"
 
 
-def test_wait_action_at_the_final_waypoint_finishes_after_the_wait(rig):
+def test_wait_action_at_the_final_waypoint_finishes_after_the_wait(rig, controlled_mission_clock):
     mission, harness = rig
+    advance_time, arrival_is_running_at_current_time = controlled_mission_clock
     goal_handle = harness.send_waypoint_goal(
         [waypoint(WAYPOINT_X, arrival_action=Waypoint.ARRIVAL_WAIT, wait_s=0.8)])
     assert wait_until(lambda: harness.non_empty_paths())
     arrive_at(harness, WAYPOINT_X)
     assert wait_until(lambda: mission._state.value == "WAITING")
+    result_future = goal_handle.get_result_async()
+    advance_time(0.79)
+    assert wait_until(arrival_is_running_at_current_time)
+    assert mission._state.value == "WAITING" and not result_future.done()
+    advance_time(0.02)
     result = harness.result_of(goal_handle).result
     assert result.success and result.reached_count == 1
 
 
-def test_pause_service_during_a_wait_pauses_and_resume_waits_out_the_rest(rig):
+def test_pause_service_during_a_wait_pauses_and_resume_waits_out_the_rest(rig, controlled_mission_clock):
     """pause は待機を止めるだけ。resume で残りの秒数を待ってから次の区間を計画する（待機を飛ばさない）。"""
     mission, harness = rig
+    advance_time, arrival_is_running_at_current_time = controlled_mission_clock
     start_and_arrive(harness, two_waypoints({"arrival_action": Waypoint.ARRIVAL_WAIT, "wait_s": 1.5}))
     assert wait_until(lambda: mission._state.value == "WAITING")
+    advance_time(0.5)
+    assert wait_until(arrival_is_running_at_current_time)
     assert call_trigger(harness, harness.pause_client).success
     assert wait_until(lambda: mission._state.value == "PAUSED")
-    time.sleep(2.0)  # 待機の秒数より長く止めても、PAUSED の間は待機が進まない
+    advance_time(2.0)  # 待機の秒数より長く止めても、PAUSED の間は待機が進まない
     assert mission._state.value == "PAUSED" and len(harness.planner_requests) == 1
     assert call_trigger(harness, harness.resume_client).success
     assert wait_until(lambda: mission._state.value == "WAITING")
-    resumed_s = time.monotonic()
+    advance_time(0.5)
+    assert wait_until(arrival_is_running_at_current_time)
+    assert mission._state.value == "WAITING"
     assert len(harness.planner_requests) == 1
+    advance_time(0.51)
     assert wait_until(lambda: planned_requests_after(harness, 2))
-    assert time.monotonic() - resumed_s >= 0.2  # 残りを待ってから計画する
     assert [w.x for w in harness.planner_requests[1].waypoints] == [FINAL_X]
 
 
-def test_pause_and_resume_during_the_final_wait_does_not_finish_before_the_rest_of_the_wait(rig):
+def test_pause_and_resume_during_the_final_wait_does_not_finish_before_the_rest_of_the_wait(
+    rig, controlled_mission_clock,
+):
     """最後の点の待機を pause → resume しても、残りを待つまで成功にしない（PR #131 のレビュー）。"""
     mission, harness = rig
+    advance_time, arrival_is_running_at_current_time = controlled_mission_clock
     goal_handle = harness.send_waypoint_goal(
         [waypoint(WAYPOINT_X, arrival_action=Waypoint.ARRIVAL_WAIT, wait_s=2.0)])
     assert wait_until(lambda: harness.non_empty_paths())
@@ -194,13 +256,18 @@ def test_pause_and_resume_during_the_final_wait_does_not_finish_before_the_rest_
     assert wait_until(lambda: mission._state.value == "WAITING")
     assert call_trigger(harness, harness.pause_client).success
     assert wait_until(lambda: mission._state.value == "PAUSED")
+    advance_time(3.0)
     assert call_trigger(harness, harness.resume_client).success
-    resumed_s = time.monotonic()
     assert wait_until(lambda: mission._state.value == "WAITING")
-    time.sleep(0.5)
+    result_future = goal_handle.get_result_async()
+    advance_time(0.5)
+    assert wait_until(arrival_is_running_at_current_time)
     assert mission._state.value == "WAITING"  # まだ成功で終わっていない
+    advance_time(0.6)
+    assert wait_until(arrival_is_running_at_current_time)
+    assert mission._state.value == "WAITING" and not result_future.done()
+    advance_time(0.91)
     result = harness.result_of(goal_handle).result
-    assert time.monotonic() - resumed_s >= 1.0
     assert result.success and result.reached_count == 1
     assert len(harness.planner_requests) == 1
 
@@ -347,8 +414,9 @@ def test_alignment_has_no_timeout_parameter(rig):
     assert not any("align" in name for name in mission._mission_parameters)
 
 
-def test_alignment_then_wait_then_continue(rig):
+def test_alignment_then_wait_then_continue(rig, controlled_mission_clock):
     mission, harness = rig
+    advance_time, arrival_is_running_at_current_time = controlled_mission_clock
     feedback_log = []
     harness.is_turn_status_enabled = False
     start_and_arrive(harness, aligned_goal(arrival_action=Waypoint.ARRIVAL_WAIT, wait_s=0.6), feedback_log)
@@ -356,6 +424,10 @@ def test_alignment_then_wait_then_continue(rig):
     harness.pose_yaw_rad = HEADING_RAD
     harness.is_turn_status_enabled = True
     assert wait_until(lambda: mission._state.value == "WAITING")
+    advance_time(0.5)
+    assert wait_until(arrival_is_running_at_current_time)
+    assert mission._state.value == "WAITING" and len(harness.planner_requests) == 1
+    advance_time(0.11)
     assert wait_until(lambda: planned_requests_after(harness, 2))
     states = [state for state, _index in feedback_log]
     assert states.index("ALIGNING") < states.index("WAITING")

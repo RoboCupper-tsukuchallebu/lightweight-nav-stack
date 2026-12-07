@@ -38,9 +38,20 @@ def wait_long(predicate):
 @pytest.fixture
 def manual_rig(rig):
     mission, harness = rig
+    harness.is_path_status_enabled = True
     harness.resume_manual_client = harness.create_client(Trigger, "/lightnav/mission/resume_manual")
     assert harness.resume_manual_client.wait_for_service(timeout_sec=5.0)
     set_localization(mission, harness, LocalizationStatus.TRACKING)
+    return mission, harness
+
+
+@pytest.fixture
+def fresh_manual_rig(manual_rig, monkeypatch):
+    mission, harness = manual_rig
+    # These cases exercise manual transitions with healthy inputs, not pose aging.
+    frozen_time_s = mission._now_s()
+    monkeypatch.setattr(mission, "_now_s", lambda: frozen_time_s)
+    assert wait_long(lambda: mission._latest_pose_time_s == frozen_time_s)
     return mission, harness
 
 
@@ -65,8 +76,8 @@ def resume_manual(harness):
     return call_trigger(harness, harness.resume_manual_client)
 
 
-def test_arriving_at_a_manual_waypoint_stops_and_enters_manual(manual_rig):
-    mission, harness = manual_rig
+def test_arriving_at_a_manual_waypoint_stops_and_enters_manual(fresh_manual_rig):
+    mission, harness = fresh_manual_rig
     feedback_log = []
     start_and_enter_manual(mission, harness, manual_goal(), feedback_log)
     assert wait_long(lambda: harness.received_paths[-1].path.poses == [])
@@ -88,11 +99,11 @@ def test_manual_sends_no_path_and_does_not_abort_while_the_robot_is_driven_by_ha
     assert not goal_handle.get_result_async().done()
 
 
-def test_resume_manual_replans_from_the_current_pose_to_the_next_waypoint(manual_rig):
-    mission, harness = manual_rig
+def test_resume_manual_replans_from_the_current_pose_to_the_next_waypoint(fresh_manual_rig):
+    mission, harness = fresh_manual_rig
     goal_handle = start_and_enter_manual(mission, harness, manual_goal())
     arrive_at(harness, MANUAL_X)  # 手で動かした
-    time.sleep(0.2)
+    assert wait_long(lambda: mission._latest_pose.pose.position.x == MANUAL_X)
     response = resume_manual(harness)
     assert response.success and response.message == ""
     assert wait_long(lambda: planned_requests_after(harness, 2))
@@ -104,9 +115,9 @@ def test_resume_manual_replans_from_the_current_pose_to_the_next_waypoint(manual
     assert result.success and result.reached_count == 2
 
 
-def test_resume_service_also_leaves_manual(manual_rig):
+def test_resume_service_also_leaves_manual(fresh_manual_rig):
     """ビューアの再開（既存の resume）でも手動区間から戻せる（Issue #108 決定 2、仮）。"""
-    mission, harness = manual_rig
+    mission, harness = fresh_manual_rig
     start_and_enter_manual(mission, harness, manual_goal())
     assert call_trigger(harness, harness.resume_client).success
     assert wait_long(lambda: planned_requests_after(harness, 2))
@@ -118,8 +129,8 @@ def test_resume_service_also_leaves_manual(manual_rig):
     (LocalizationStatus.INPUT_STALE, "INPUT_STALE"),
     (LocalizationStatus.INITIALIZING, "INITIALIZING"),
 ])
-def test_resume_manual_is_refused_with_a_reason_while_localization_cannot_plan(manual_rig, localization_state, name):
-    mission, harness = manual_rig
+def test_resume_manual_is_refused_with_a_reason_while_localization_cannot_plan(fresh_manual_rig, localization_state, name):
+    mission, harness = fresh_manual_rig
     start_and_enter_manual(mission, harness, manual_goal())
     set_localization(mission, harness, localization_state)
     for client in (harness.resume_manual_client, harness.resume_client):
@@ -145,8 +156,8 @@ def test_resume_manual_is_refused_with_a_stale_pose(manual_rig):
 
 
 @pytest.mark.parametrize("state_before", ["IDLE", "FOLLOWING"])
-def test_resume_manual_is_refused_outside_manual(manual_rig, state_before):
-    mission, harness = manual_rig
+def test_resume_manual_is_refused_outside_manual(fresh_manual_rig, state_before):
+    mission, harness = fresh_manual_rig
     if state_before == "FOLLOWING":
         harness.send_waypoint_goal([waypoint(FINAL_X)])
         assert wait_long(lambda: mission._state.value == "FOLLOWING")
@@ -157,9 +168,9 @@ def test_resume_manual_is_refused_outside_manual(manual_rig, state_before):
     assert len(harness.planner_requests) == (1 if state_before == "FOLLOWING" else 0)
 
 
-def test_resume_manual_is_refused_while_paused(manual_rig):
+def test_resume_manual_is_refused_while_paused(fresh_manual_rig):
     """X は手動区間からの復帰だけ。PAUSED からの再開はビューアの resume（統括の仮の決定）。"""
-    mission, harness = manual_rig
+    mission, harness = fresh_manual_rig
     harness.send_waypoint_goal([waypoint(FINAL_X)])
     assert wait_long(lambda: mission._state.value == "FOLLOWING")
     assert call_trigger(harness, harness.pause_client).success
@@ -170,8 +181,8 @@ def test_resume_manual_is_refused_while_paused(manual_rig):
     assert mission._state.value == "PAUSED"
 
 
-def test_the_final_manual_waypoint_succeeds_after_resume_manual_without_planning(manual_rig):
-    mission, harness = manual_rig
+def test_the_final_manual_waypoint_succeeds_after_resume_manual_without_planning(fresh_manual_rig):
+    mission, harness = fresh_manual_rig
     goal_handle = harness.send_waypoint_goal([waypoint(WAYPOINT_X, arrival_action=Waypoint.ARRIVAL_MANUAL)])
     assert wait_long(lambda: harness.non_empty_paths())
     arrive_at(harness, WAYPOINT_X)
@@ -187,8 +198,8 @@ def test_the_final_manual_waypoint_succeeds_after_resume_manual_without_planning
     assert wait_long(lambda: harness.received_paths[-1].path.poses == [])
 
 
-def test_pause_is_refused_in_manual_with_a_reason(manual_rig):
-    mission, harness = manual_rig
+def test_pause_is_refused_in_manual_with_a_reason(fresh_manual_rig):
+    mission, harness = fresh_manual_rig
     start_and_enter_manual(mission, harness, manual_goal())
     path_count = len(harness.received_paths)
     response = call_trigger(harness, harness.pause_client)
@@ -199,13 +210,13 @@ def test_pause_is_refused_in_manual_with_a_reason(manual_rig):
     assert wait_long(lambda: mission._state.value == "FOLLOWING")
 
 
-def test_pause_right_after_an_accepted_resume_manual_cancels_it_and_keeps_the_robot_stopped(manual_rig):
+def test_pause_right_after_an_accepted_resume_manual_cancels_it_and_keeps_the_robot_stopped(fresh_manual_rig):
     """X を受け付けてから次の tick までに届いた Y（pause）を断らない。抜ける要求を取り消して、手動区間のまま止まる。
 
     handler を直接続けて呼ぶ（サービスの往復は tick より遅いことがある）。tick が間に入ったときは、
     抜けた直後の pause として PAUSED になる。どちらでも経路を出さずに止まっている。
     """
-    mission, harness = manual_rig
+    mission, harness = fresh_manual_rig
     start_and_enter_manual(mission, harness, manual_goal())
     resume_response = mission._on_resume_manual(Trigger.Request(), Trigger.Response())
     pause_response = mission._on_pause(Trigger.Request(), Trigger.Response())
@@ -221,8 +232,8 @@ def test_pause_right_after_an_accepted_resume_manual_cancels_it_and_keeps_the_ro
         assert wait_long(lambda: mission._state.value == "FOLLOWING")
 
 
-def test_cancel_in_manual_stops_and_is_canceled(manual_rig):
-    mission, harness = manual_rig
+def test_cancel_in_manual_stops_and_is_canceled(fresh_manual_rig):
+    mission, harness = fresh_manual_rig
     goal_handle = start_and_enter_manual(mission, harness, manual_goal())
     goal_handle.cancel_goal_async()
     result = harness.result_of(goal_handle, SLOW_EXECUTOR_TIMEOUT_S)
@@ -232,8 +243,8 @@ def test_cancel_in_manual_stops_and_is_canceled(manual_rig):
     assert not resume_manual(harness).success
 
 
-def test_a_new_goal_preempts_manual(manual_rig):
-    mission, harness = manual_rig
+def test_a_new_goal_preempts_manual(fresh_manual_rig):
+    mission, harness = fresh_manual_rig
     first_goal = start_and_enter_manual(mission, harness, manual_goal())
     harness.send_waypoint_goal([waypoint(50.0)])
     assert wait_long(lambda: mission._state.value == "FOLLOWING")
@@ -241,8 +252,8 @@ def test_a_new_goal_preempts_manual(manual_rig):
     assert not resume_manual(harness).success
 
 
-def test_deactivate_in_manual_stops_and_returns_to_idle(manual_rig):
-    mission, harness = manual_rig
+def test_deactivate_in_manual_stops_and_returns_to_idle(fresh_manual_rig):
+    mission, harness = fresh_manual_rig
     goal_handle = start_and_enter_manual(mission, harness, manual_goal())
     path_count = len(harness.received_paths)
     mission.trigger_deactivate()
@@ -252,9 +263,9 @@ def test_deactivate_in_manual_stops_and_returns_to_idle(manual_rig):
     assert not harness.result_of(goal_handle, SLOW_EXECUTOR_TIMEOUT_S).result.success
 
 
-def test_an_accepted_resume_does_not_carry_over_to_the_next_manual_waypoint(manual_rig):
+def test_an_accepted_resume_does_not_carry_over_to_the_next_manual_waypoint(fresh_manual_rig):
     """2 つ目の MANUAL の点では、また止まって X を待つ（前の要求で勝手に自動へ戻らない）。"""
-    mission, harness = manual_rig
+    mission, harness = fresh_manual_rig
     second_manual_x = 15.0
     start_and_enter_manual(mission, harness, [
         waypoint(WAYPOINT_X, arrival_action=Waypoint.ARRIVAL_MANUAL),
@@ -268,8 +279,8 @@ def test_an_accepted_resume_does_not_carry_over_to_the_next_manual_waypoint(manu
     assert mission._state.value == "MANUAL" and len(harness.planner_requests) == 2
 
 
-def test_alignment_then_manual(manual_rig):
-    mission, harness = manual_rig
+def test_alignment_then_manual(fresh_manual_rig):
+    mission, harness = fresh_manual_rig
     harness.is_turn_status_enabled = False
     goal_handle = harness.send_waypoint_goal(manual_goal(align_heading=True, heading_rad=HEADING_RAD))
     assert wait_long(lambda: harness.non_empty_paths())
@@ -287,12 +298,13 @@ def test_alignment_then_manual(manual_rig):
     assert harness.result_of(goal_handle, SLOW_EXECUTOR_TIMEOUT_S).result.success
 
 
-def test_a_large_correction_in_manual_does_not_replan(manual_rig):
-    mission, harness = manual_rig
+def test_a_large_correction_in_manual_does_not_replan(fresh_manual_rig):
+    mission, harness = fresh_manual_rig
     start_and_enter_manual(mission, harness, manual_goal())
     stops_before = len(stop_paths(harness))
     harness.localization_publisher.publish(LocalizationStatus(
         state=LocalizationStatus.TRACKING, is_large_correction=True))
+    assert wait_long(lambda: mission._was_large_correction)
     time.sleep(0.6)
     assert mission._state.value == "MANUAL" and len(harness.planner_requests) == 1
     assert len(stop_paths(harness)) == stops_before

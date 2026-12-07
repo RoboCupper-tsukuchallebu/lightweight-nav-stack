@@ -16,6 +16,7 @@ import os
 import subprocess
 import threading
 import time
+import warnings
 from pathlib import Path
 
 import pytest
@@ -43,6 +44,7 @@ WAIT_TIMEOUT_S = 20.0
 HEADING_RAD = 1.0  # controller の rotate_in_place_heading_threshold_rad（1.2 rad）より小さい向きのずれ（以前は前進してしまった）
 HEADING_TOLERANCE_RAD = 0.1
 MAX_ANGULAR_RPS = 0.4  # controller の既定の w_max
+CONTROLLER_EXIT_TIMEOUT_S = 10.0
 
 
 def wait_until(predicate, timeout_s=WAIT_TIMEOUT_S):
@@ -56,6 +58,20 @@ def wait_until(predicate, timeout_s=WAIT_TIMEOUT_S):
 
 def wrap_angle_rad(angle_rad):
     return math.atan2(math.sin(angle_rad), math.cos(angle_rad))
+
+
+def stop_controller_process(controller):
+    controller.terminate()
+    try:
+        controller.wait(timeout=CONTROLLER_EXIT_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        controller.kill()
+        controller.wait()
+        warnings.warn(
+            "controller_node did not exit after SIGTERM; killed and reaped the test process",
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
 
 class Plant(Node):
@@ -190,12 +206,12 @@ def loop():
     finally:
         with contextlib.suppress(Exception):  # 後片付けなので失敗は無視する
             mission.trigger_deactivate()
-        controller.terminate()
+        # Keep the DDS peers alive until the controller has stopped.
+        stop_controller_process(controller)
         executor.shutdown()
         thread.join(timeout=2.0)
         mission.destroy_node()
         plant.destroy_node()
-        controller.wait(timeout=10.0)
 
 
 def describe(mission, plant):
