@@ -18,7 +18,11 @@ theme:
 nav:
   - ホーム: index.md
   - アルゴリズムを学ぶ: learn/algorithms.md
+  - 因子グラフの数理: learn/factor-graphs.md
   - 運用とパラメータ: guide/lightnav-guide.md
+
+extra_css:
+  - assets/stylesheets/math.css
 
 plugins:
   - search:

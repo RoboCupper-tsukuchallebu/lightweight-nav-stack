@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 670" role="img" aria-labelledby="title description">
+  <title id="title">Pure Pursuitの目標点と追従円弧</title>
+  <desc id="description">車体から前方の目標点までの直線距離Lは1メートル、左への横ずれyは0.2メートル。前進方向に接し、目標点を通る半径2.5メートルの円弧を選ぶと、曲率は0.4毎メートル、速度0.6メートル毎秒で角速度0.24ラジアン毎秒になる。説明用の幾何図で実測軌跡ではない。</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 Z" fill="#3572a6"/>
+    </marker>
+    <style>
+      text { font-family: sans-serif; fill: #143450; font-size: 22px; }
+      .title { font-size: 28px; font-weight: 700; }
+      .small { font-size: 20px; }
+      .axis { stroke: #3572a6; stroke-width: 2; marker-end: url(#arrow); }
+      .reference { fill: none; stroke: #64748b; stroke-width: 3; stroke-dasharray: 4 8; }
+      .pursuit { fill: none; stroke: #2167ae; stroke-width: 6; }
+      .distance { stroke: #a45a13; stroke-width: 2; stroke-dasharray: 9 6; }
+      .dimension { stroke: #a45a13; stroke-width: 2; }
+    </style>
+  </defs>
+  <rect width="820" height="670" rx="16" fill="#fff"/>
+  <text class="title" x="35" y="45">Pure Pursuit：少し先の点へ向かう円弧を求める</text>
+  <text class="small" x="35" y="82">上から見た概念図。実測の走行軌跡ではありません。</text>
+  <path class="axis" d="M 120 345 H 755"/>
+  <text x="570" y="382">前進方向 x</text>
+  <path class="axis" d="M 120 345 V 145"/>
+  <text x="36" y="130">左方向</text>
+  <path class="reference" d="M 170 400 L 250 375 L 390 310 L 609.898 245 L 750 195"/>
+  <g fill="#64748b">
+    <circle cx="250" cy="375" r="5"/>
+    <circle cx="390" cy="310" r="5"/>
+    <circle cx="750" cy="195" r="5"/>
+  </g>
+  <path class="pursuit" d="M 120 345 A 1250 1250 0 0 0 609.897949 245"/>
+  <line class="distance" x1="120" y1="345" x2="609.897949" y2="245"/>
+  <text x="300" y="272" fill="#a45a13">直線距離 L = 1 m</text>
+  <line class="dimension" x1="609.897949" y1="245" x2="609.897949" y2="345"/>
+  <line class="dimension" x1="599" y1="245" x2="621" y2="245"/>
+  <line class="dimension" x1="599" y1="345" x2="621" y2="345"/>
+  <text class="small" x="630" y="293">横ずれ</text>
+  <text class="small" x="630" y="320">y = 0.2 m</text>
+  <path d="M 87 323 H 123 L 148 345 L 123 367 H 87 Z" fill="#eef6ff" stroke="#2167ae" stroke-width="3"/>
+  <circle cx="120" cy="345" r="5" fill="#143450"/>
+  <text x="36" y="405">車体位置</text>
+  <circle cx="609.897949" cy="245" r="9" fill="#fff" stroke="#2167ae" stroke-width="4"/>
+  <text x="555" y="207">前方の目標点</text>
+  <line class="pursuit" x1="40" y1="449" x2="100" y2="449"/>
+  <text x="118" y="457">追従円弧（この例の半径は 2.5 m）</text>
+  <line class="reference" x1="40" y1="487" x2="100" y2="487"/>
+  <text x="118" y="495">基準となる経路の点列</text>
+  <rect x="30" y="525" width="760" height="115" rx="12" fill="#eef6ff" stroke="#3572a6"/>
+  <text x="50" y="560">曲率 κ = 2y / L² = 0.4 m⁻¹</text>
+  <text x="50" y="597">速度 v = 0.6 m/s → 角速度 ω = vκ = 0.24 rad/s</text>
+  <text class="small" x="50" y="625">経路上の目標点を選び直しながら、この計算を繰り返します。</text>
+</svg>

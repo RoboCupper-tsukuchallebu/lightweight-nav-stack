@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 670" role="img" aria-labelledby="title description">
+  <title id="title">円弧回避で速度を上げたときの最小旋回半径</title>
+  <desc id="description">角速度上限を0.6ラジアン毎秒に固定した円弧回避の候補を、左右で同じ縮尺で比較する。速度0.25メートル毎秒では最小半径は約0.42メートル、速度0.6メートル毎秒では1メートル。速い候補ほど小回りが利かなくなる。これは円弧候補生成の説明であり、局所Aスター全体の最小旋回半径や実測軌跡を示すものではない。</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 Z" fill="#3572a6"/>
+    </marker>
+    <style>
+      text { font-family: sans-serif; fill: #143450; font-size: 22px; }
+      .title { font-size: 28px; font-weight: 700; }
+      .small { font-size: 20px; }
+      .panel { fill: #f8fbff; stroke: #bed2e5; stroke-width: 2; }
+      .arc { fill: none; stroke: #2167ae; stroke-width: 6; marker-end: url(#arrow); }
+      .radius { stroke: #a45a13; stroke-width: 2; stroke-dasharray: 7 5; }
+      .axis { stroke: #7890a6; stroke-width: 2; marker-end: url(#arrow); }
+    </style>
+  </defs>
+  <rect width="820" height="670" rx="16" fill="#fff"/>
+  <text class="title" x="35" y="45">回避速度を上げると、円弧候補は大回りになる</text>
+  <text x="35" y="84">角速度上限 w_max = 0.6 rad/s を固定</text>
+  <text class="small" x="35" y="116">左右は同じ縮尺。説明用の90°円弧で、実測軌跡ではありません。</text>
+  <rect class="panel" x="25" y="140" width="375" height="330" rx="12"/>
+  <rect class="panel" x="420" y="140" width="375" height="330" rx="12"/>
+  <text x="50" y="177">v_avoid = 0.25 m/s</text>
+  <text x="445" y="177">v_avoid = 0.6 m/s</text>
+  <path class="axis" d="M 90 410 H 340"/>
+  <path class="axis" d="M 485 410 H 755"/>
+  <path class="arc" d="M 90 410 A 79.166667 79.166667 0 0 0 169.166667 330.833333"/>
+  <path class="arc" d="M 485 410 A 190 190 0 0 0 675 220"/>
+  <line class="radius" x1="90" y1="330.833333" x2="90" y2="410"/>
+  <line class="radius" x1="485" y1="220" x2="485" y2="410"/>
+  <circle cx="90" cy="330.833333" r="5" fill="#a45a13"/>
+  <circle cx="485" cy="220" r="5" fill="#a45a13"/>
+  <text class="small" x="106" y="308">回転中心</text>
+  <text class="small" x="501" y="210">回転中心</text>
+  <text x="205" y="360">R ≈ 0.42 m</text>
+  <text x="502" y="313">R = 1 m</text>
+  <circle cx="90" cy="410" r="7" fill="#143450"/>
+  <circle cx="485" cy="410" r="7" fill="#143450"/>
+  <text class="small" x="55" y="446">出発点 → 前進方向</text>
+  <text class="small" x="450" y="446">出発点 → 前進方向</text>
+  <rect x="25" y="490" width="770" height="75" rx="12" fill="#eef6ff" stroke="#3572a6"/>
+  <text x="45" y="520">円弧候補の最小半径 R = v_avoid / w_max</text>
+  <text class="small" x="45" y="549">0.25 / 0.6 ≈ 0.42 m　　　0.6 / 0.6 = 1 m</text>
+  <text class="small" x="35" y="604">円弧候補生成での比較です。局所A*全体の最小旋回半径や、</text>
+  <text class="small" x="35" y="635">実機で通過できる幅を保証する値ではありません。</text>
+</svg>
