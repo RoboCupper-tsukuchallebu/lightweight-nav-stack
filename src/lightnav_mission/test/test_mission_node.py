@@ -245,6 +245,7 @@ def test_normal_controller_heartbeat_keeps_the_path_alive_beyond_two_watchdog_pe
     goal_handle = harness.send_goal([50.0])
     assert wait_until(lambda: harness.non_empty_paths())
     assert wait_until(lambda: mission._latest_follow_status is not None)
+    assert wait_until(lambda: mission._state.value == "FOLLOWING")
     path = harness.non_empty_paths()[0]
     result_future = goal_handle.get_result_async()
     deadline_s = time.monotonic() + 2.0 * mission._mission_parameters["plan_timeout_s"] + 0.2
