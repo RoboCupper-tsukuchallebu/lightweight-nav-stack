@@ -23,6 +23,12 @@ FINAL_X = 20.0
 HEADING_RAD = 1.0
 
 
+@pytest.fixture(autouse=True)
+def normal_controller_heartbeat(rig):
+    _mission, harness = rig
+    harness.is_path_status_enabled = True
+
+
 def waypoint(x, **fields):
     return Waypoint(x=float(x), y=0.0, **fields)
 
@@ -111,6 +117,7 @@ def test_wait_holds_the_stop_for_wait_s_then_continues(rig):
 def test_a_wait_longer_than_the_plan_timeout_does_not_trip_the_watchdog(rig):
     """FollowStatus が来なくても（停止経路を出しているので当然）、待機中は途絶として abort しない。"""
     mission, harness = rig
+    harness.is_path_status_enabled = False
     start_and_arrive(harness, two_waypoints({"arrival_action": Waypoint.ARRIVAL_WAIT, "wait_s": 3.0}))
     time.sleep(2.6)  # fixture の plan_timeout_s（2.0 s）より長い
     assert mission._state.value == "WAITING"

@@ -57,6 +57,10 @@ jobs:
           cache: true
       - run: pixi run lint
       - run: pixi run test
+        env:
+          # Hosted runners export PSModulePath even in bash. PowerShell's line-based
+          # colcon environment parser appends Pixi's ? status variable to another value.
+          COLCON_EXTENSION_BLOCKLIST: colcon_core.shell.powershell
       # `pixi run test` stops before `colcon test-result` on failure, so print which tests failed.
       - name: Show failed tests
         if: failure()

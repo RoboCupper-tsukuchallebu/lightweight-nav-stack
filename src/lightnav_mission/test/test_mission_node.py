@@ -56,6 +56,7 @@ class Harness(Node):
         self.pose_x = 0.0
         self.pose_yaw_rad = 0.0
         self.is_pose_published = True
+        self.is_path_status_enabled = False
         self.is_turn_status_enabled = True  # false: 向き合わせの経路に controller が何も返さない
         self.create_service(PlanPath, "/lightnav/planner/plan_path", self._plan, callback_group=group)
         self.create_subscription(
@@ -68,6 +69,7 @@ class Harness(Node):
         self.localization_publisher = self.create_publisher(
             LocalizationStatus, "/lightnav/localization/status", TRANSIENT_LOCAL_QOS)
         self.create_timer(0.05, self._publish_pose, callback_group=group)
+        self.create_timer(0.05, self._publish_path_status, callback_group=group)
         self.create_timer(0.05, self._publish_turn_status, callback_group=group)
         self.action_client = ActionClient(
             self, FollowWaypoints, "/lightnav/mission/follow_waypoints", callback_group=group)
@@ -85,6 +87,15 @@ class Harness(Node):
         message.pose.orientation.z = math.sin(self.pose_yaw_rad / 2.0)
         message.pose.orientation.w = math.cos(self.pose_yaw_rad / 2.0)
         self.pose_publisher.publish(message)
+
+    def _publish_path_status(self):
+        paths = list(self.received_paths)
+        if not self.is_path_status_enabled or not paths:
+            return
+        latest = paths[-1]
+        if latest.is_turn_in_place or not latest.path.poses:
+            return
+        self.publish_follow_status(latest.session_id, latest.path_id)
 
     def _publish_turn_status(self):
         """fake の controller: 最後の経路が向き合わせなら、姿勢の向きが目標の 0.1 rad 以内で AT_PATH_END を返す。"""
@@ -225,6 +236,47 @@ def test_goal_publishes_path_then_stops_on_completion(rig):
     result = harness.result_of(goal_handle).result
     assert result.success and result.reached_count == 1
     assert harness.non_empty_paths()
+    assert wait_until(lambda: harness.received_paths[-1].path.poses == [])
+
+
+def test_normal_controller_heartbeat_keeps_the_path_alive_beyond_two_watchdog_periods(rig):
+    mission, harness = rig
+    harness.is_path_status_enabled = True
+    goal_handle = harness.send_goal([50.0])
+    assert wait_until(lambda: harness.non_empty_paths())
+    assert wait_until(lambda: mission._latest_follow_status is not None)
+    path = harness.non_empty_paths()[0]
+    result_future = goal_handle.get_result_async()
+    deadline_s = time.monotonic() + 2.0 * mission._mission_parameters["plan_timeout_s"] + 0.2
+    while time.monotonic() < deadline_s:
+        assert mission._state.value == "FOLLOWING"
+        assert len(harness.planner_requests) == 1
+        assert len(harness.non_empty_paths()) == 1
+        assert not result_future.done()
+        time.sleep(0.05)
+    status = mission._latest_follow_status
+    assert (status.session_id, status.path_id) == (path.session_id, path.path_id)
+    assert status.state == FollowStatus.OK
+    harness.pose_x = 50.0
+    assert harness.result_of(goal_handle).result.success
+
+
+@pytest.mark.parametrize("mismatched_status", [False, True])
+def test_missing_or_mismatched_normal_status_resends_then_aborts(rig, mismatched_status):
+    mission, harness = rig
+    goal_handle = harness.send_goal([50.0])
+    assert wait_until(lambda: harness.non_empty_paths())
+    path = harness.non_empty_paths()[0]
+    if mismatched_status:
+        harness.create_timer(
+            0.05, lambda: harness.publish_follow_status(path.session_id, path.path_id + 1))
+    assert wait_until(lambda: len(harness.non_empty_paths()) == 2)
+    resent_path = harness.non_empty_paths()[1]
+    assert (resent_path.session_id, resent_path.path_id) == (path.session_id, path.path_id)
+    result = harness.result_of(goal_handle)
+    assert result.status == GoalStatus.STATUS_ABORTED
+    assert not result.result.success
+    assert mission._state.value == "IDLE"
     assert wait_until(lambda: harness.received_paths[-1].path.poses == [])
 
 
