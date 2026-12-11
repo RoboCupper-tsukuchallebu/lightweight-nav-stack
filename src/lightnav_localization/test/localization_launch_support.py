@@ -40,6 +40,11 @@ FLOAT32_BYTES = 4
 POINT_FIELD_NAMES = ("x", "y", "z", "time")
 LAUNCH_SIGTERM_TIMEOUT_SECONDS = 15
 LAUNCH_SIGKILL_TIMEOUT_SECONDS = 10
+# launch_testing stops the `ros2 launch` process under test with SIGINT and escalates to SIGTERM after this many
+# seconds (the ExecuteProcess default is 5). It must exceed the nested launch's own SIGTERM + SIGKILL waits, or a
+# loaded CI runner turns a clean exit into exit code -15 (seen on PR #104: the node finished cleanly, the nested
+# launch did not exit within 5 s).
+OUTER_LAUNCH_SIGTERM_TIMEOUT_SECONDS = LAUNCH_SIGTERM_TIMEOUT_SECONDS + LAUNCH_SIGKILL_TIMEOUT_SECONDS + 5
 
 
 def read_all_output_text(proc_output):
@@ -103,7 +108,9 @@ def build_launch_description(mode):
     ]
     if mode == "localization":
         command.append(f"map_file:={map_file}")
-    launch_process = launch.actions.ExecuteProcess(cmd=command, output="screen")
+    launch_process = launch.actions.ExecuteProcess(
+        cmd=command, output="screen", sigterm_timeout=str(OUTER_LAUNCH_SIGTERM_TIMEOUT_SECONDS)
+    )
     description = launch.LaunchDescription([launch_process, launch_testing.actions.ReadyToTest()])
     return description, {"launch_process": launch_process, "output_directory": output_directory}
 
